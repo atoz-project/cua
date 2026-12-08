@@ -66,15 +66,22 @@ const WOW64_SYSNATIVE_GUARD: &str = r#"if ([Environment]::Is64BitOperatingSystem
 /// Maximum `/t` seconds accepted by `shutdown.exe` (10 years).
 const MAX_SHUTDOWN_TIMEOUT_SECS: u64 = 315_360_000;
 
-/// Locale-free `wtsapi32` session probe shared by the first-boot script and
-/// `tscon-recover.ps1` (staged as `$sd\wts.cs`).
+/// Locale-free `wtsapi32` and process-token probe shared by the first-boot
+/// script and `tscon-recover.ps1` (staged as `$sd\wts.cs`).
 ///
 /// `Ids(state)` returns the `SessionId >= 1` sessions in a numeric
 /// `WTS_CONNECTSTATE_CLASS` (`WTSActive` = 0, `WTSDisconnected` = 4) and
 /// `User(id)` returns that session's `WTSUserName`, so neither the desktop
 /// session discovery nor the RDP disconnect recovery depends on the localized
 /// output of `quser.exe`.
-const WTS_CS: &str = r#"using System;using System.Collections.Generic;using System.Runtime.InteropServices;public static class CuaWts{[StructLayout(LayoutKind.Sequential)]struct S{public int Id;public IntPtr N;public int St;}[DllImport("wtsapi32.dll",CharSet=CharSet.Unicode)]static extern bool WTSEnumerateSessionsW(IntPtr h,int r,int v,out IntPtr p,out int n);[DllImport("wtsapi32.dll",CharSet=CharSet.Unicode)]static extern bool WTSQuerySessionInformationW(IntPtr h,int s,int c,out IntPtr p,out int n);[DllImport("wtsapi32.dll")]static extern void WTSFreeMemory(IntPtr p);public static int[] Ids(int st){var l=new List<int>();IntPtr p;int n;if(!WTSEnumerateSessionsW(IntPtr.Zero,0,1,out p,out n))return l.ToArray();try{int z=Marshal.SizeOf(typeof(S));for(int i=0;i<n;i++){var s=Marshal.PtrToStructure<S>(IntPtr.Add(p,i*z));if(s.St==st&&s.Id>0)l.Add(s.Id);}}finally{WTSFreeMemory(p);}return l.ToArray();}public static string User(int id){IntPtr p;int n;if(!WTSQuerySessionInformationW(IntPtr.Zero,id,5,out p,out n))return "";try{return Marshal.PtrToStringUni(p)??"";}finally{WTSFreeMemory(p);}}}"#;
+///
+/// `HasGroup(pid, sid)` reads the process token's group SIDs straight from
+/// `GetTokenInformation`. It never translates a SID to an account name, so an
+/// orphaned member of the local Administrators group cannot make it throw the
+/// way `Get-LocalGroupMember` does, and it compares the well-known
+/// `S-1-5-32-544` SID instead of the localized group name. The fixed 4 KiB
+/// token buffer covers far more groups than any shell token carries.
+const WTS_CS: &str = r#"using System;using System.Collections.Generic;using System.Runtime.InteropServices;using System.Security.Principal;public static class CuaWts{[StructLayout(LayoutKind.Sequential)]struct Session{public int SessionId;public IntPtr Station;public int State;}[DllImport("wtsapi32.dll",CharSet=CharSet.Unicode)]static extern bool WTSEnumerateSessionsW(IntPtr h,int r,int v,out IntPtr p,out int n);[DllImport("wtsapi32.dll",CharSet=CharSet.Unicode)]static extern bool WTSQuerySessionInformationW(IntPtr h,int s,int c,out IntPtr p,out int n);[DllImport("wtsapi32.dll")]static extern void WTSFreeMemory(IntPtr p);[DllImport("kernel32.dll")]static extern IntPtr OpenProcess(uint a,bool b,int c);[DllImport("kernel32.dll")]static extern bool CloseHandle(IntPtr h);[DllImport("advapi32.dll")]static extern bool OpenProcessToken(IntPtr p,uint a,out IntPtr t);[DllImport("advapi32.dll")]static extern bool GetTokenInformation(IntPtr t,int c,IntPtr b,int l,out int r);public static List<int> Ids(int state){var ids=new List<int>();IntPtr p;int n;if(!WTSEnumerateSessionsW(IntPtr.Zero,0,1,out p,out n))return ids;try{int z=Marshal.SizeOf(typeof(Session));for(int i=0;i<n;i++){var s=Marshal.PtrToStructure<Session>(IntPtr.Add(p,i*z));if(s.State==state&&s.SessionId>0)ids.Add(s.SessionId);}}finally{WTSFreeMemory(p);}return ids;}public static string User(int sessionId){IntPtr p;int n;if(!WTSQuerySessionInformationW(IntPtr.Zero,sessionId,5,out p,out n))return "";try{return Marshal.PtrToStringUni(p);}finally{WTSFreeMemory(p);}}public static bool HasGroup(int processId,string groupSid){IntPtr p=OpenProcess(0x1000,false,processId);if(p==IntPtr.Zero)return false;try{IntPtr t;if(!OpenProcessToken(p,8,out t))return false;try{IntPtr b=Marshal.AllocHGlobal(4096);try{int l;if(!GetTokenInformation(t,2,b,4096,out l))return false;int n=Marshal.ReadInt32(b);int o=IntPtr.Size;for(int i=0;i<n;i++){IntPtr s=Marshal.ReadIntPtr(b,o+i*o*2);if(s!=IntPtr.Zero&&new SecurityIdentifier(s).Value==groupSid)return true;}return false;}finally{Marshal.FreeHGlobal(b);}}finally{CloseHandle(t);}}finally{CloseHandle(p);}}}"#;
 
 /// What one Windows Direct VM's first boot needs.
 #[derive(Clone)]
@@ -190,7 +197,7 @@ struct UserDataPayloads {
     tscon_b64: String,
     reboot_wait_b64: String,
     expire_b64: Option<String>,
-    wts_b64: String,
+    wts_cs: String,
 }
 
 fn build_payloads(boot: &WindowsVmBoot<'_>) -> UserDataPayloads {
@@ -238,11 +245,11 @@ fn build_payloads(boot: &WindowsVmBoot<'_>) -> UserDataPayloads {
         tscon_b64: b64(&build_tscon_ps()),
         reboot_wait_b64: b64(&build_reboot_wait_ps()),
         expire_b64: (boot.ttl_secs > 0).then(|| b64(&build_expire_ps())),
-        wts_b64: b64(WTS_CS),
+        wts_cs: WTS_CS.to_string(),
     }
 }
 
-fn push_preamble_and_admin_setup(s: &mut String, boot: &WindowsVmBoot<'_>, p: &UserDataPayloads) {
+fn push_preamble(s: &mut String, boot: &WindowsVmBoot<'_>, p: &UserDataPayloads) {
     s.push_str(&format!(
         "$provider = {prov}\n\
          $u = {user}\n\
@@ -267,39 +274,47 @@ fn push_preamble_and_admin_setup(s: &mut String, boot: &WindowsVmBoot<'_>, p: &U
         user = ps_single_quote(&p.desktop_user),
         pw = ps_single_quote(&p.pass_b64),
     ));
-    push_session_discovery(s, p);
-    push_admin_account_setup(s);
 }
 
 /// Probes the guest for an already-active local-admin interactive desktop
-/// session and opens the reuse branch (`$reuseUser`) or the `Administrator`
-/// AutoLogon branch that follows it.
+/// session and sets `$reuseUser` when one is found. [`windows_user_data`] owns
+/// the branches that read it.
+///
+/// Alibaba Cloud `vminit` runs `UserData` in Session 0 while a pre-warmed
+/// image's Session 1 Winlogon AutoLogon is still launching `userinit.exe` ->
+/// `explorer.exe`, so one probe loses that race and the fallback would
+/// overwrite the pre-warmed `Winlogon` contract and force a reboot. When the
+/// image already auto-logs on a real user, poll until the desktop settles
+/// (15 attempts, 3 s apart); images without a pre-warmed AutoLogon probe once
+/// immediately and pay no extra latency.
 fn push_session_discovery(s: &mut String, p: &UserDataPayloads) {
     s.push_str(&format!(
-        "Put (Join-Path $sd 'wts.cs') {wts}\n\
+        "[IO.File]::WriteAllText((Join-Path $sd 'wts.cs'), {wts})\n\
          $reuseUser = $null\n\
          try {{\n\
-         \x20 $adm = @(Get-LocalGroupMember -SID 'S-1-5-32-544' -ErrorAction SilentlyContinue | ForEach-Object {{ $_.SID.Value }})\n\
          \x20 Add-Type -Path (Join-Path $sd 'wts.cs') -ErrorAction Stop\n\
-         \x20 foreach ($s in [CuaWts]::Ids(0)) {{\n\
-         \x20   $un = [CuaWts]::User([int]$s)\n\
-         \x20   if (-not $un -or $un -ieq 'defaultuser0') {{ continue }}\n\
-         \x20   $ep = Get-CimInstance Win32_Process -Filter \"Name='explorer.exe' AND SessionId=$s\" | Select-Object -First 1\n\
-         \x20   if (-not $ep) {{ continue }}\n\
-         \x20   $os = Invoke-CimMethod -InputObject $ep -MethodName GetOwnerSid\n\
-         \x20   if ($os -and $adm -contains $os.Sid) {{ $reuseUser = $un; break }}\n\
+         \x20 $wln = Get-ItemProperty 'HKLM:\\SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\Winlogon' -ErrorAction SilentlyContinue\n\
+         \x20 $dun = $wln.DefaultUserName\n\
+         \x20 $tries = 1\n\
+         \x20 if ($wln.AutoAdminLogon -eq '1' -and $dun -and $dun -ine 'defaultuser0') {{ $tries = 15 }}\n\
+         \x20 for ($t = 1; $t -le $tries -and -not $reuseUser; $t++) {{\n\
+         \x20   if ($t -gt 1) {{ Start-Sleep 3 }}\n\
+         \x20   foreach ($s in [CuaWts]::Ids(0)) {{\n\
+         \x20     $un = [CuaWts]::User([int]$s)\n\
+         \x20     if (-not $un -or $un -ieq 'defaultuser0') {{ continue }}\n\
+         \x20     $ep = Get-CimInstance Win32_Process -Filter \"Name='explorer.exe' AND SessionId=$s\" | Select-Object -First 1\n\
+         \x20     if (-not $ep) {{ continue }}\n\
+         \x20     if ([CuaWts]::HasGroup([int]$ep.ProcessId,'S-1-5-32-544')) {{ $reuseUser = $un; break }}\n\
+         \x20   }}\n\
          \x20 }}\n\
-         }} catch {{ Log ('WTS discovery failed: ' + $_.Exception.Message) }}\n\
-         if ($reuseUser) {{\n\
-         \x20 $u = $reuseUser\n\
-         \x20 Log \"reusing active local-admin desktop session $u\"\n\
-         }} else {{\n",
-        wts = ps_single_quote(&p.wts_b64),
+         }} catch {{ Log ('WTS probe failed: ' + $_.Exception.Message) }}\n",
+        wts = ps_single_quote(&p.wts_cs),
     ));
 }
 
 /// The `Administrator` fallback: resolve the account, activate it, and reset
-/// its password. Runs only when no reusable desktop session was discovered.
+/// its password. [`windows_user_data`] wraps this body in its
+/// `if (-not $reuseUser)` block.
 fn push_admin_account_setup(s: &mut String) {
     s.push_str(
         "$la = @(Get-CimInstance -ClassName Win32_UserAccount -Filter 'LocalAccount=True' -ErrorAction SilentlyContinue)\n\
@@ -310,7 +325,6 @@ fn push_admin_account_setup(s: &mut String) {
          \x20 Log \"ensuring active local admin account $u\"\n\
          \x20 if ($pwPlain) { & net.exe user $u $pwPlain /active:yes /Y | Out-Null } else { & net.exe user $u /active:yes | Out-Null }\n\
          \x20 if ($LASTEXITCODE -ne 0) { throw \"net user failed: $LASTEXITCODE\" }\n\
-         }\n\
          }\n",
     );
 }
@@ -462,14 +476,8 @@ fn push_scheduled_tasks_and_handoff(
          {ttl}\
          \x20   Start-ScheduledTask -TaskName 'cua-spacesd'\n\
          \x20 }} else {{\n\
-         \x20 $prevEap = $ErrorActionPreference\n\
-         \x20 $ErrorActionPreference = 'Continue'\n\
-         \x20 try {{\n\
-         \x20   & quser.exe $u 2>$null | Out-Null\n\
-         \x20   $hasTargetUserSession = $LASTEXITCODE -eq 0\n\
-         \x20 }} finally {{\n\
-         \x20   $ErrorActionPreference = $prevEap\n\
-         \x20 }}\n\
+         \x20 $hasTargetUserSession = $false\n\
+         \x20 try {{ foreach ($s in [CuaWts]::Ids(0)) {{ if ([CuaWts]::User([int]$s) -ieq $u) {{ $hasTargetUserSession = $true; break }} }} }} catch {{ Log 'target session probe failed' }}\n\
          \x20 $hasSession = $hasTargetUserSession -and @(Get-Process -Name explorer -ErrorAction SilentlyContinue | Where-Object {{ $_.SessionId -ge 1 }}).Count -gt 0\n\
          \x20 if ($hasSession) {{\n\
          {ttl}\
@@ -497,7 +505,17 @@ pub fn windows_user_data(boot: &WindowsVmBoot<'_>) -> String {
          $ErrorActionPreference = 'Stop'\n\
          $ProgressPreference = 'SilentlyContinue'\n"
     );
-    push_preamble_and_admin_setup(&mut s, boot, &payloads);
+    push_preamble(&mut s, boot, &payloads);
+    push_session_discovery(&mut s, &payloads);
+    s.push_str(
+        "if ($reuseUser) {\n\
+         \x20 $u = $reuseUser\n\
+         \x20 Log \"reusing active local-admin desktop session $u\"\n\
+         }\n\
+         if (-not $reuseUser) {\n",
+    );
+    push_admin_account_setup(&mut s);
+    s.push_str("}\n");
     s.push_str(
         "Log \"staging secrets for $provider\"\n\
          & icacls.exe $sd /inheritance:r /grant:r '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-544:(OI)(CI)F' \"$u`:(OI)(CI)M\" /T | Out-Null\n\

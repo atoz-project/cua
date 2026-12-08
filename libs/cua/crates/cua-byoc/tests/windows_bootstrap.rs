@@ -66,6 +66,14 @@ fn decode_put(script: &str, name: &str) -> Option<String> {
     String::from_utf8(bytes).ok()
 }
 
+fn decode_wts_cs(script: &str) -> Option<String> {
+    let needle = "[IO.File]::WriteAllText((Join-Path $sd 'wts.cs'), '";
+    let idx = script.find(needle)? + needle.len();
+    let rest = &script[idx..];
+    let end = rest.find("')")?;
+    Some(rest[..end].replace("''", "'"))
+}
+
 fn decode_dl_url(script: &str) -> Option<String> {
     let needle = "$dlUrl = [Text.Encoding]::UTF8.GetString((Dec '";
     let idx = script.find(needle)? + needle.len();
@@ -88,6 +96,14 @@ fn account_mode_windows_user_data_contract_and_size() {
         ps.len() < MAX_USER_DATA_BYTES,
         "UserData {} >= 16 KiB",
         ps.len()
+    );
+    // This is the heaviest fixture in the suite; the discovery settle loop and
+    // the wts.cs P/Invoke payload must not eat the remaining vminit budget.
+    assert!(
+        MAX_USER_DATA_BYTES - ps.len() >= 800,
+        "UserData {} leaves only {} bytes of headroom",
+        ps.len(),
+        MAX_USER_DATA_BYTES - ps.len()
     );
     assert!(!ps.contains(&j.machine_token) && !ps.contains(pw) && !ps.contains(&j.jwks_json));
 
@@ -405,16 +421,22 @@ fn oobe_explorer_does_not_suppress_target_user_autologon_reboot() {
         "AutoLogon must be limited to one boot: {ps}"
     );
     assert!(
+        !ps.contains("quser"),
+        "the handoff must not depend on localized quser output: {ps}"
+    );
+    assert!(
+        ps.contains("$hasTargetUserSession = $false"),
+        "the target-user probe must fail closed into the reboot path: {ps}"
+    );
+    assert!(
+        ps.contains(
+            "if ([CuaWts]::User([int]$s) -ieq $u) { $hasTargetUserSession = $true; break }"
+        ),
+        "the handoff must match the target user through the locale-free WTS probe: {ps}"
+    );
+    assert!(
         ps.contains(concat!(
-            "$prevEap = $ErrorActionPreference\n",
-            "  $ErrorActionPreference = 'Continue'\n",
-            "  try {\n",
-            "    & quser.exe $u 2>$null | Out-Null\n",
-            "    $hasTargetUserSession = $LASTEXITCODE -eq 0\n",
-            "  } finally {\n",
-            "    $ErrorActionPreference = $prevEap\n",
-            "  }\n",
-            "  $hasSession = $hasTargetUserSession -and ",
+            "$hasSession = $hasTargetUserSession -and ",
             "@(Get-Process -Name explorer -ErrorAction SilentlyContinue | ",
             "Where-Object { $_.SessionId -ge 1 }).Count -gt 0"
         )),
@@ -428,7 +450,7 @@ fn active_local_admin_desktop_session_is_reused_without_autologon_or_reboot() {
     let env = BTreeMap::new();
     let ps = windows_user_data(&boot_cfg(&j, &env, 8 * 3600, None, "WinPass!1234Abcd"));
 
-    let wts = decode_put(&ps, "wts.cs").expect("wts.cs P/Invoke payload");
+    let wts = decode_wts_cs(&ps).expect("wts.cs P/Invoke payload");
     for want in [
         "WTSEnumerateSessionsW",
         "WTSQuerySessionInformationW",
@@ -445,7 +467,7 @@ fn active_local_admin_desktop_session_is_reused_without_autologon_or_reboot() {
         .find("& net.exe user $u $pwPlain /active:yes /Y")
         .expect("fallback password reset");
     let winlogon_guard = ps
-        .find("if (-not $reuseUser) {")
+        .rfind("if (-not $reuseUser) {")
         .expect("Winlogon write guard");
     assert!(
         probe < net_user,
@@ -458,17 +480,28 @@ fn active_local_admin_desktop_session_is_reused_without_autologon_or_reboot() {
 
     for want in [
         "Add-Type -Path (Join-Path $sd 'wts.cs')",
-        "Get-LocalGroupMember -SID 'S-1-5-32-544'",
+        "[CuaWts]::HasGroup([int]$ep.ProcessId,'S-1-5-32-544')",
         "Name='explorer.exe' AND SessionId=$s",
-        "GetOwnerSid",
         "$un -ieq 'defaultuser0'",
     ] {
         assert!(ps.contains(want), "discovery missing {want}: {ps}");
     }
 
     let setup_reuse = ps.find("if ($reuseUser) {").expect("setup reuse branch");
-    let setup_else = setup_reuse + ps[setup_reuse..].find("} else {").unwrap();
-    let setup_reuse_body = &ps[setup_reuse..setup_else];
+    let setup_fallback = ps
+        .find("if (-not $reuseUser) {")
+        .expect("setup fallback branch");
+    assert_eq!(
+        ps.matches("if ($reuseUser) {").count(),
+        2,
+        "the reuse branch belongs to setup and the handoff only: {ps}"
+    );
+    assert_eq!(
+        ps.matches("if (-not $reuseUser) {").count(),
+        2,
+        "the account-setup and Winlogon-write guards must each open once: {ps}"
+    );
+    let setup_reuse_body = &ps[setup_reuse..setup_fallback];
     assert!(
         setup_reuse_body.contains("$u = $reuseUser"),
         "{setup_reuse_body}"
@@ -491,7 +524,7 @@ fn active_local_admin_desktop_session_is_reused_without_autologon_or_reboot() {
         assert!(winlogon_block.contains(want), "{winlogon_block}");
     }
     assert!(
-        !ps[..winlogon_guard].contains("AutoAdminLogon"),
+        !ps[..winlogon_guard].contains("Set-ItemProperty"),
         "Winlogon keys must never be written before the discovery guard: {ps}"
     );
     for want in [
@@ -547,9 +580,10 @@ fn absent_active_local_admin_session_keeps_pr31_autologon_reboot_path() {
         "OOBE defaultuser0 must be rejected: {ps}"
     );
 
-    let setup_reuse = ps.find("if ($reuseUser) {").expect("setup reuse branch");
-    let setup_else = setup_reuse + ps[setup_reuse..].find("} else {").unwrap();
-    let fallback = &ps[setup_else..];
+    let setup_fallback = ps
+        .find("if (-not $reuseUser) {")
+        .expect("setup fallback branch");
+    let fallback = &ps[setup_fallback..];
     for want in [
         "S-1-5-21-*-500",
         "& net.exe user $u $pwPlain /active:yes /Y",
@@ -565,7 +599,7 @@ fn absent_active_local_admin_session_keeps_pr31_autologon_reboot_path() {
     let handoff_else = handoff + ps[handoff..].find("} else {").unwrap();
     let handoff_fallback = &ps[handoff_else..];
     for want in [
-        "& quser.exe $u 2>$null | Out-Null",
+        "$hasTargetUserSession = $false",
         "Start-ScheduledTask -TaskName 'cua-spacesd'",
         "reboot-wait.ps1",
     ] {
@@ -574,6 +608,94 @@ fn absent_active_local_admin_session_keeps_pr31_autologon_reboot_path() {
             "fallback handoff missing {want}: {handoff_fallback}"
         );
     }
+}
+
+#[test]
+fn prewarmed_autologon_image_settles_before_overwriting_winlogon() {
+    let j = account_join();
+    let env = BTreeMap::new();
+    let ps = windows_user_data(&boot_cfg(&j, &env, 8 * 3600, None, "WinPass!1234Abcd"));
+
+    // vminit runs UserData in Session 0 while the pre-warmed Session 1
+    // AutoLogon is still launching userinit.exe -> explorer.exe, so a single
+    // probe loses that race and the fallback would overwrite the pre-warmed
+    // Winlogon contract and force a reboot.
+    let read = ps
+        .find("Get-ItemProperty 'HKLM:\\SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\Winlogon'")
+        .expect("discovery must read the pre-warmed Winlogon contract");
+    let probe = ps
+        .find("[CuaWts]::Ids(0)")
+        .expect("numeric WTSActive probe");
+    assert!(
+        read < probe,
+        "the Winlogon read must precede the probe: {ps}"
+    );
+    assert!(
+        !ps[..probe].contains("Set-ItemProperty"),
+        "the discovery may read Winlogon but must never write it: {ps}"
+    );
+
+    for want in [
+        "$wln.AutoAdminLogon -eq '1'",
+        "$wln.DefaultUserName",
+        "-ine 'defaultuser0'",
+        "$tries = 15",
+        "Start-Sleep 3",
+    ] {
+        assert!(ps.contains(want), "settle loop missing {want}: {ps}");
+    }
+    assert!(
+        ps.contains("$tries = 1"),
+        "images without a pre-warmed AutoLogon must probe once with no delay: {ps}"
+    );
+
+    let settle = ps.find("for ($t = 1; $t -le $tries").expect("settle loop");
+    let settle_end = settle + ps[settle..].find("\n} catch {").unwrap();
+    let settle_body = &ps[settle..settle_end];
+    for want in ["[CuaWts]::Ids(0)", "Name='explorer.exe' AND SessionId=$s"] {
+        assert!(
+            settle_body.contains(want),
+            "every settle attempt must re-probe {want}: {settle_body}"
+        );
+    }
+}
+
+#[test]
+fn local_admin_check_reads_explorer_token_groups_without_account_translation() {
+    let j = account_join();
+    let env = BTreeMap::new();
+    let ps = windows_user_data(&boot_cfg(&j, &env, 8 * 3600, None, "WinPass!1234Abcd"));
+
+    // Get-LocalGroupMember throws before emitting any member when the local
+    // Administrators group holds an orphaned SID, which silently empties the
+    // membership set and loses a reusable session.
+    assert!(
+        !ps.contains("Get-LocalGroupMember"),
+        "orphaned SIDs must not break the local-admin check: {ps}"
+    );
+    assert!(
+        !ps.contains("GetOwnerSid"),
+        "the token check supersedes the owner-SID lookup: {ps}"
+    );
+    assert!(
+        !ps.contains("Administrators"),
+        "the check must stay locale-free: zh-CN renames the group: {ps}"
+    );
+
+    let wts = decode_wts_cs(&ps).expect("wts.cs P/Invoke payload");
+    for want in [
+        "OpenProcess",
+        "OpenProcessToken",
+        "GetTokenInformation",
+        "SecurityIdentifier",
+    ] {
+        assert!(wts.contains(want), "wts.cs missing {want}: {wts}");
+    }
+    assert!(
+        ps.contains("[CuaWts]::HasGroup([int]$ep.ProcessId,'S-1-5-32-544')"),
+        "discovery must ask the explorer.exe token for the Administrators SID: {ps}"
+    );
+    assert!(ps.contains("$un -ieq 'defaultuser0'"), "{ps}");
 }
 
 #[test]
