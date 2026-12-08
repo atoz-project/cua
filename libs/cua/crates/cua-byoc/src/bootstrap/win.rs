@@ -6,16 +6,21 @@
 //!
 //! Runs under 64-bit PowerShell via Alibaba Cloud `vminit` (`[powershell]`),
 //! with a WOW64 -> `Sysnative` 64-bit self-relaunch guard, and:
-//! 1. Resolves the local Administrator account (matching `desktop_user` or
+//! 1. Probes the guest for an already-active local-admin interactive desktop
+//!    session (`WTSActive`, `SessionId >= 1`, `explorer.exe`, process owner in
+//!    `S-1-5-32-544`, never `defaultuser0`) through a locale-free Unicode
+//!    `wtsapi32` P/Invoke. When one exists, that user is reused as-is: no
+//!    password reset, no `Winlogon` writes, and no reboot. Otherwise it
+//!    resolves the local Administrator account (matching `desktop_user` or
 //!    falling back to built-in SID `S-1-5-21-*-500`), activates it, sets its
-//!    password with `/Y`, stages relay/environment credentials into an
+//!    password with `/Y`, stages relay/environment credentials into a
 //!    SID-ACL-restricted directory (`SYSTEM`, `Administrators`, desktop user
 //!    only), and removes temporary staging artifacts.
 //! 2. Detects pre-installed `cua-spacesd.exe` first; otherwise downloads from
 //!    the connection's custom mirror URL (or GitHub Releases by default) and
 //!    verifies SHA-256 before execution.
-//! 3. Configures unattended Windows AutoLogon and disables auto-lock,
-//!    screensaver, and sleep timeouts.
+//! 3. Configures unattended Windows AutoLogon (only when no session was
+//!    discovered) and disables auto-lock, screensaver, and sleep timeouts.
 //! 4. Registers an `AtLogOn` interactive scheduled task (`LogonType
 //!    Interactive`, `RunLevel Highest`) running `cua-spacesd.exe join` in
 //!    `SessionId >= 1` (never Session 0).
@@ -60,6 +65,16 @@ const WOW64_SYSNATIVE_GUARD: &str = r#"if ([Environment]::Is64BitOperatingSystem
 
 /// Maximum `/t` seconds accepted by `shutdown.exe` (10 years).
 const MAX_SHUTDOWN_TIMEOUT_SECS: u64 = 315_360_000;
+
+/// Locale-free `wtsapi32` session probe shared by the first-boot script and
+/// `tscon-recover.ps1` (staged as `$sd\wts.cs`).
+///
+/// `Ids(state)` returns the `SessionId >= 1` sessions in a numeric
+/// `WTS_CONNECTSTATE_CLASS` (`WTSActive` = 0, `WTSDisconnected` = 4) and
+/// `User(id)` returns that session's `WTSUserName`, so neither the desktop
+/// session discovery nor the RDP disconnect recovery depends on the localized
+/// output of `quser.exe`.
+const WTS_CS: &str = r#"using System;using System.Collections.Generic;using System.Runtime.InteropServices;public static class CuaWts{[StructLayout(LayoutKind.Sequential)]struct S{public int Id;public IntPtr N;public int St;}[DllImport("wtsapi32.dll",CharSet=CharSet.Unicode)]static extern bool WTSEnumerateSessionsW(IntPtr h,int r,int v,out IntPtr p,out int n);[DllImport("wtsapi32.dll",CharSet=CharSet.Unicode)]static extern bool WTSQuerySessionInformationW(IntPtr h,int s,int c,out IntPtr p,out int n);[DllImport("wtsapi32.dll")]static extern void WTSFreeMemory(IntPtr p);public static int[] Ids(int st){var l=new List<int>();IntPtr p;int n;if(!WTSEnumerateSessionsW(IntPtr.Zero,0,1,out p,out n))return l.ToArray();try{int z=Marshal.SizeOf(typeof(S));for(int i=0;i<n;i++){var s=Marshal.PtrToStructure<S>(IntPtr.Add(p,i*z));if(s.St==st&&s.Id>0)l.Add(s.Id);}}finally{WTSFreeMemory(p);}return l.ToArray();}public static string User(int id){IntPtr p;int n;if(!WTSQuerySessionInformationW(IntPtr.Zero,id,5,out p,out n))return "";try{return Marshal.PtrToStringUni(p)??"";}finally{WTSFreeMemory(p);}}}"#;
 
 /// What one Windows Direct VM's first boot needs.
 #[derive(Clone)]
@@ -175,6 +190,7 @@ struct UserDataPayloads {
     tscon_b64: String,
     reboot_wait_b64: String,
     expire_b64: Option<String>,
+    wts_b64: String,
 }
 
 fn build_payloads(boot: &WindowsVmBoot<'_>) -> UserDataPayloads {
@@ -222,6 +238,7 @@ fn build_payloads(boot: &WindowsVmBoot<'_>) -> UserDataPayloads {
         tscon_b64: b64(&build_tscon_ps()),
         reboot_wait_b64: b64(&build_reboot_wait_ps()),
         expire_b64: (boot.ttl_secs > 0).then(|| b64(&build_expire_ps())),
+        wts_b64: b64(WTS_CS),
     }
 }
 
@@ -245,20 +262,57 @@ fn push_preamble_and_admin_setup(s: &mut String, boot: &WindowsVmBoot<'_>, p: &U
          function Dec([string]$b) {{ [Convert]::FromBase64String($b) }}\n\
          function Put([string]$p,[string]$b) {{ [IO.File]::WriteAllBytes($p,(Dec $b)) }}\n\
          function Fetch([string]$u,[string]$o) {{ for ($i=1; $i -le 5; $i++) {{ try {{ Invoke-WebRequest -UseBasicParsing -Uri $u -OutFile $o; return }} catch {{ if ($i -eq 5) {{ throw }}; Start-Sleep -Seconds ($i*5) }} }} }}\n\
-         $pwPlain = [Text.Encoding]::UTF8.GetString((Dec {pw}))\n\
-         $la = @(Get-CimInstance -ClassName Win32_UserAccount -Filter 'LocalAccount=True' -ErrorAction SilentlyContinue)\n\
-         $ma = $la | Where-Object {{ $_.Name -eq $u }} | Select-Object -First 1\n\
-         if (-not $ma) {{ $ma = $la | Where-Object {{ $_.SID -like 'S-1-5-21-*-500' }} | Select-Object -First 1 }}\n\
-         if ($ma) {{\n\
-         \x20 $u = [string]$ma.Name\n\
-         \x20 Log \"ensuring active local admin account $u\"\n\
-         \x20 if ($pwPlain) {{ & net.exe user $u $pwPlain /active:yes /Y | Out-Null }} else {{ & net.exe user $u /active:yes | Out-Null }}\n\
-         \x20 if ($LASTEXITCODE -ne 0) {{ throw \"net user failed: $LASTEXITCODE\" }}\n\
-         }}\n",
+         $pwPlain = [Text.Encoding]::UTF8.GetString((Dec {pw}))\n",
         prov = ps_single_quote(boot.provider),
         user = ps_single_quote(&p.desktop_user),
         pw = ps_single_quote(&p.pass_b64),
     ));
+    push_session_discovery(s, p);
+    push_admin_account_setup(s);
+}
+
+/// Probes the guest for an already-active local-admin interactive desktop
+/// session and opens the reuse branch (`$reuseUser`) or the `Administrator`
+/// AutoLogon branch that follows it.
+fn push_session_discovery(s: &mut String, p: &UserDataPayloads) {
+    s.push_str(&format!(
+        "Put (Join-Path $sd 'wts.cs') {wts}\n\
+         $reuseUser = $null\n\
+         try {{\n\
+         \x20 $adm = @(Get-LocalGroupMember -SID 'S-1-5-32-544' -ErrorAction SilentlyContinue | ForEach-Object {{ $_.SID.Value }})\n\
+         \x20 Add-Type -Path (Join-Path $sd 'wts.cs') -ErrorAction Stop\n\
+         \x20 foreach ($s in [CuaWts]::Ids(0)) {{\n\
+         \x20   $un = [CuaWts]::User([int]$s)\n\
+         \x20   if (-not $un -or $un -ieq 'defaultuser0') {{ continue }}\n\
+         \x20   $ep = Get-CimInstance Win32_Process -Filter \"Name='explorer.exe' AND SessionId=$s\" | Select-Object -First 1\n\
+         \x20   if (-not $ep) {{ continue }}\n\
+         \x20   $os = Invoke-CimMethod -InputObject $ep -MethodName GetOwnerSid\n\
+         \x20   if ($os -and $adm -contains $os.Sid) {{ $reuseUser = $un; break }}\n\
+         \x20 }}\n\
+         }} catch {{ Log ('WTS discovery failed: ' + $_.Exception.Message) }}\n\
+         if ($reuseUser) {{\n\
+         \x20 $u = $reuseUser\n\
+         \x20 Log \"reusing active local-admin desktop session $u\"\n\
+         }} else {{\n",
+        wts = ps_single_quote(&p.wts_b64),
+    ));
+}
+
+/// The `Administrator` fallback: resolve the account, activate it, and reset
+/// its password. Runs only when no reusable desktop session was discovered.
+fn push_admin_account_setup(s: &mut String) {
+    s.push_str(
+        "$la = @(Get-CimInstance -ClassName Win32_UserAccount -Filter 'LocalAccount=True' -ErrorAction SilentlyContinue)\n\
+         $ma = $la | Where-Object { $_.Name -eq $u } | Select-Object -First 1\n\
+         if (-not $ma) { $ma = $la | Where-Object { $_.SID -like 'S-1-5-21-*-500' } | Select-Object -First 1 }\n\
+         if ($ma) {\n\
+         \x20 $u = [string]$ma.Name\n\
+         \x20 Log \"ensuring active local admin account $u\"\n\
+         \x20 if ($pwPlain) { & net.exe user $u $pwPlain /active:yes /Y | Out-Null } else { & net.exe user $u /active:yes | Out-Null }\n\
+         \x20 if ($LASTEXITCODE -ne 0) { throw \"net user failed: $LASTEXITCODE\" }\n\
+         }\n\
+         }\n",
+    );
 }
 
 fn push_secret_staging(s: &mut String, p: &UserDataPayloads) {
@@ -341,13 +395,15 @@ fn push_spacesd_install(s: &mut String, p: &UserDataPayloads) {
 
 fn push_autologon_and_desktop_policy(s: &mut String) {
     s.push_str(
-        "  $wl = 'HKLM:\\SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\Winlogon'\n\
+        "  if (-not $reuseUser) {\n\
+         \x20 $wl = 'HKLM:\\SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\Winlogon'\n\
          \x20 Set-ItemProperty -Path $wl -Name 'AutoAdminLogon' -Value '1' -Type String\n\
          \x20 Set-ItemProperty -Path $wl -Name 'DefaultUserName' -Value $u -Type String\n\
          \x20 Set-ItemProperty -Path $wl -Name 'DefaultDomainName' -Value $env:COMPUTERNAME -Type String\n\
          \x20 Set-ItemProperty -Path $wl -Name 'DefaultPassword' -Value $pwPlain -Type String\n\
          \x20 Set-ItemProperty -Path $wl -Name 'ForceAutoLogon' -Value '1' -Type String\n\
          \x20 Set-ItemProperty -Path $wl -Name 'AutoLogonCount' -Value 1 -Type DWord\n\
+         \x20 }\n\
          \x20 $sp = 'HKLM:\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Policies\\System'\n\
          \x20 if (-not (Test-Path -LiteralPath $sp)) { New-Item -Path $sp -Force | Out-Null }\n\
          \x20 Set-ItemProperty -Path $sp -Name 'DisableLockWorkstation' -Value 1 -Type DWord\n\
@@ -401,7 +457,12 @@ fn push_scheduled_tasks_and_handoff(
         String::new()
     };
     s.push_str(&format!(
-        "  $prevEap = $ErrorActionPreference\n\
+        "  if ($reuseUser) {{\n\
+         \x20   Log 'reusing active desktop session; no AutoLogon and no reboot'\n\
+         {ttl}\
+         \x20   Start-ScheduledTask -TaskName 'cua-spacesd'\n\
+         \x20 }} else {{\n\
+         \x20 $prevEap = $ErrorActionPreference\n\
          \x20 $ErrorActionPreference = 'Continue'\n\
          \x20 try {{\n\
          \x20   & quser.exe $u 2>$null | Out-Null\n\
@@ -411,12 +472,14 @@ fn push_scheduled_tasks_and_handoff(
          \x20 }}\n\
          \x20 $hasSession = $hasTargetUserSession -and @(Get-Process -Name explorer -ErrorAction SilentlyContinue | Where-Object {{ $_.SessionId -ge 1 }}).Count -gt 0\n\
          \x20 if ($hasSession) {{\n\
-         {session_ttl_shutdown}\
+         {ttl}\
          \x20   Start-ScheduledTask -TaskName 'cua-spacesd'\n\
          \x20 }} else {{\n\
          \x20   Log 'scheduling detached reboot after vminit POST_Main archival'\n\
          \x20   Start-Process -FilePath \"$env:SystemRoot\\System32\\WindowsPowerShell\\v1.0\\powershell.exe\" -ArgumentList '-NoProfile','-NonInteractive','-ExecutionPolicy','Bypass','-File',(Join-Path $sd 'reboot-wait.ps1') -WindowStyle Hidden | Out-Null\n\
+         \x20 }}\n\
          \x20 }}\n",
+        ttl = session_ttl_shutdown,
     ));
 }
 
@@ -499,15 +562,11 @@ fn build_tscon_ps() -> String {
      \x20 $sid = $xml.Event.UserData.EventXML.SessionID\n\
      }\n\
      if (-not $sid -or [int]$sid -lt 1) {\n\
-     \x20 $prevEap = $ErrorActionPreference\n\
-     \x20 $ErrorActionPreference = 'Continue'\n\
      \x20 try {\n\
-     \x20   foreach ($l in (& \"$env:SystemRoot\\System32\\quser.exe\" 2>$null)) {\n\
-     \x20     if ($l -match '\\s+(\\d+)\\s+Disc\\b') { $sid = $Matches[1]; break }\n\
-     \x20   }\n\
-     \x20 } finally {\n\
-     \x20   $ErrorActionPreference = $prevEap\n\
-     \x20 }\n\
+     \x20   Add-Type -Path 'C:\\ProgramData\\cua\\spacesd\\wts.cs' -ErrorAction Stop\n\
+     \x20   $d = @([CuaWts]::Ids(4))\n\
+     \x20   if ($d.Count -gt 0) { $sid = $d[0] }\n\
+     \x20 } catch {}\n\
      }\n\
      if ($sid -and [int]$sid -ge 1) {\n\
      \x20 & \"$env:SystemRoot\\System32\\tscon.exe\" $sid /dest:console\n\

@@ -167,7 +167,11 @@ fn account_mode_windows_user_data_contract_and_size() {
 
     let tscon = decode_put(&ps, "tscon-recover.ps1").unwrap();
     assert!(tscon.contains("tscon.exe") && tscon.contains("/dest:console"));
-    assert!(tscon.contains("$ErrorActionPreference = 'Continue'") && tscon.contains("quser.exe"));
+    assert!(tscon.contains("Add-Type -Path") && tscon.contains("[CuaWts]::Ids(4)"));
+    assert!(
+        !tscon.contains("quser.exe"),
+        "tscon must not parse quser: {tscon}"
+    );
     assert!(decode_put(&ps, "expire-check.ps1").is_some());
 }
 
@@ -416,4 +420,183 @@ fn oobe_explorer_does_not_suppress_target_user_autologon_reboot() {
         )),
         "OOBE Explorer must not suppress the target user's AutoLogon reboot: {ps}"
     );
+}
+
+#[test]
+fn active_local_admin_desktop_session_is_reused_without_autologon_or_reboot() {
+    let j = account_join();
+    let env = BTreeMap::new();
+    let ps = windows_user_data(&boot_cfg(&j, &env, 8 * 3600, None, "WinPass!1234Abcd"));
+
+    let wts = decode_put(&ps, "wts.cs").expect("wts.cs P/Invoke payload");
+    for want in [
+        "WTSEnumerateSessionsW",
+        "WTSQuerySessionInformationW",
+        "CharSet=CharSet.Unicode",
+        "WTSFreeMemory",
+    ] {
+        assert!(wts.contains(want), "wts.cs missing {want}: {wts}");
+    }
+
+    let probe = ps
+        .find("[CuaWts]::Ids(0)")
+        .expect("numeric WTSActive probe");
+    let net_user = ps
+        .find("& net.exe user $u $pwPlain /active:yes /Y")
+        .expect("fallback password reset");
+    let winlogon_guard = ps
+        .find("if (-not $reuseUser) {")
+        .expect("Winlogon write guard");
+    assert!(
+        probe < net_user,
+        "session discovery must precede the password reset: {ps}"
+    );
+    assert!(
+        probe < winlogon_guard,
+        "session discovery must precede the Winlogon writes: {ps}"
+    );
+
+    for want in [
+        "Add-Type -Path (Join-Path $sd 'wts.cs')",
+        "Get-LocalGroupMember -SID 'S-1-5-32-544'",
+        "Name='explorer.exe' AND SessionId=$s",
+        "GetOwnerSid",
+        "$un -ieq 'defaultuser0'",
+    ] {
+        assert!(ps.contains(want), "discovery missing {want}: {ps}");
+    }
+
+    let setup_reuse = ps.find("if ($reuseUser) {").expect("setup reuse branch");
+    let setup_else = setup_reuse + ps[setup_reuse..].find("} else {").unwrap();
+    let setup_reuse_body = &ps[setup_reuse..setup_else];
+    assert!(
+        setup_reuse_body.contains("$u = $reuseUser"),
+        "{setup_reuse_body}"
+    );
+    assert!(
+        !setup_reuse_body.contains("net.exe user"),
+        "reused session must not reset a password: {setup_reuse_body}"
+    );
+
+    let desktop_policy = ps
+        .find("DisableLockWorkstation")
+        .expect("desktop lock policy");
+    let winlogon_block = &ps[winlogon_guard..desktop_policy];
+    for want in [
+        "AutoAdminLogon",
+        "DefaultUserName",
+        "DefaultPassword",
+        "AutoLogonCount",
+    ] {
+        assert!(winlogon_block.contains(want), "{winlogon_block}");
+    }
+    assert!(
+        !ps[..winlogon_guard].contains("AutoAdminLogon"),
+        "Winlogon keys must never be written before the discovery guard: {ps}"
+    );
+    for want in [
+        "DisableLockWorkstation",
+        "NoLockScreen",
+        "ScreenSaveActive",
+        "standby-timeout-ac 0",
+        "monitor-timeout-ac 0",
+        "hibernate-timeout-ac 0",
+    ] {
+        assert!(ps.contains(want), "desktop stability missing {want}: {ps}");
+    }
+
+    let handoff = ps.rfind("if ($reuseUser) {").expect("handoff reuse branch");
+    let handoff_else = handoff + ps[handoff..].find("} else {").unwrap();
+    let handoff_reuse = &ps[handoff..handoff_else];
+    assert!(
+        handoff_reuse.contains("Start-ScheduledTask -TaskName 'cua-spacesd'"),
+        "{handoff_reuse}"
+    );
+    assert!(
+        handoff_reuse.contains("shutdown.exe /s /t 28800"),
+        "reused session keeps the TTL backstop: {handoff_reuse}"
+    );
+    assert!(
+        !handoff_reuse.contains("reboot-wait.ps1"),
+        "reused session must not reboot: {handoff_reuse}"
+    );
+
+    for want in [
+        "Register-ScheduledTask -TaskName 'cua-spacesd'",
+        "Register-ScheduledTask -TaskName 'cua-tscon-recover'",
+        "Register-ScheduledTask -TaskName 'cua-expire'",
+        "New-ScheduledTaskTrigger -AtLogOn -User $u",
+        "-UserId $u -LogonType Interactive -RunLevel Highest",
+    ] {
+        assert!(ps.contains(want), "missing {want}: {ps}");
+    }
+}
+
+#[test]
+fn absent_active_local_admin_session_keeps_pr31_autologon_reboot_path() {
+    let j = static_join();
+    let env = BTreeMap::new();
+    let ps = windows_user_data(&boot_cfg(&j, &env, 8 * 3600, None, "WinPass!1234Abcd"));
+
+    assert!(
+        ps.contains("$reuseUser = $null"),
+        "discovery must fail closed into the fallback: {ps}"
+    );
+    assert!(
+        ps.contains("$un -ieq 'defaultuser0'"),
+        "OOBE defaultuser0 must be rejected: {ps}"
+    );
+
+    let setup_reuse = ps.find("if ($reuseUser) {").expect("setup reuse branch");
+    let setup_else = setup_reuse + ps[setup_reuse..].find("} else {").unwrap();
+    let fallback = &ps[setup_else..];
+    for want in [
+        "S-1-5-21-*-500",
+        "& net.exe user $u $pwPlain /active:yes /Y",
+        "Set-ItemProperty -Path $wl -Name 'AutoLogonCount' -Value 1 -Type DWord",
+    ] {
+        assert!(
+            fallback.contains(want),
+            "fallback missing {want}: {fallback}"
+        );
+    }
+
+    let handoff = ps.rfind("if ($reuseUser) {").expect("handoff reuse branch");
+    let handoff_else = handoff + ps[handoff..].find("} else {").unwrap();
+    let handoff_fallback = &ps[handoff_else..];
+    for want in [
+        "& quser.exe $u 2>$null | Out-Null",
+        "Start-ScheduledTask -TaskName 'cua-spacesd'",
+        "reboot-wait.ps1",
+    ] {
+        assert!(
+            handoff_fallback.contains(want),
+            "fallback handoff missing {want}: {handoff_fallback}"
+        );
+    }
+}
+
+#[test]
+fn tscon_recover_fallback_uses_locale_free_wts_disconnected_state() {
+    let j = static_join();
+    let env = BTreeMap::new();
+    let ps = windows_user_data(&boot_cfg(&j, &env, 0, None, "WinPass!1234Abcd"));
+    let tscon = decode_put(&ps, "tscon-recover.ps1").unwrap();
+
+    assert!(tscon.contains("EventID=24"), "{tscon}");
+    assert!(
+        tscon.contains("Add-Type -Path 'C:\\ProgramData\\cua\\spacesd\\wts.cs'"),
+        "{tscon}"
+    );
+    assert!(
+        tscon.contains("[CuaWts]::Ids(4)"),
+        "must probe numeric WTSDisconnected: {tscon}"
+    );
+    assert!(tscon.contains("tscon.exe") && tscon.contains("/dest:console"));
+    for forbidden in ["quser", "Disc", "-match"] {
+        assert!(
+            !tscon.contains(forbidden),
+            "locale-dependent {forbidden:?} in {tscon}"
+        );
+    }
 }
