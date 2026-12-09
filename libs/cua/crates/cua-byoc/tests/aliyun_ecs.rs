@@ -2536,12 +2536,88 @@ fn decode_b64_str(raw: &str) -> String {
     .expect("valid utf8")
 }
 
+/// Decodes one staged asset from the first-boot script: `Put` ships it base64,
+/// `PutT` ships it verbatim inside a single-quoted here-string.
 fn decode_ps_put(script: &str, name: &str) -> Option<String> {
+    let put_t = format!("'{name}') @'\n");
+    if let Some(idx) = script.find(&put_t) {
+        let rest = &script[idx + put_t.len()..];
+        let end = rest.find("\n'@")?;
+        return Some(rest[..end].to_string());
+    }
     let needle = format!("'{name}') '");
     let idx = script.find(&needle)? + needle.len();
     let rest = &script[idx..];
     let end = rest.find('\'')?;
     Some(decode_b64_str(&rest[..end]))
+}
+
+#[tokio::test]
+async fn oversized_user_data_is_refused_before_any_cloud_call() {
+    let _env_lock = ENV_LOCK.lock().await;
+    let _env = EnvGuard::set(None, None);
+
+    let (api, s, store) = start(None).await;
+    store.save("LTAI_TEST_AK:secret123").unwrap();
+    let c = conn(&api);
+
+    // Alibaba Cloud ECS `RunInstances` accepts 32 KiB of raw (pre-Base64) UserData.
+    const ALIYUN_RAW_LIMIT: usize = 32 * 1024;
+    let spec = ProvisionSpec {
+        name: "cua-aliyun-ecs-toobig".into(),
+        family: "linux".into(),
+        image: HERMETIC_LINUX_IMAGE.into(),
+        kind: "container".into(),
+        machine_type: "ecs.e-c1m2.large".into(),
+        disk_gb: 40,
+        user_data: "x".repeat(ALIYUN_RAW_LIMIT + 1),
+        tags: model::tags("owner1", "sb-big", "cloud-big", 0),
+        ttl_secs: 3600,
+        arch: "amd64".into(),
+        runtime: "docker".into(),
+        ..Default::default()
+    };
+    let err = api.provision(&c, &spec).await.unwrap_err();
+    assert!(
+        matches!(err, cua_sandbox_core::Error::InvalidArgument(_)),
+        "{err:?}"
+    );
+    let msg = err.to_string();
+    assert!(
+        msg.contains(&format!("{} bytes", ALIYUN_RAW_LIMIT + 1))
+            && msg.contains(&format!("{ALIYUN_RAW_LIMIT} byte limit")),
+        "expected actual size and limit in the refusal, got: {msg}"
+    );
+    assert!(
+        s.lock().unwrap().calls.is_empty(),
+        "an oversized UserData must be refused before ANY cloud API call"
+    );
+
+    // Exactly at the limit still reaches RunInstances, so the guard is not off by one.
+    let mut at_limit = spec.clone();
+    at_limit.user_data = "x".repeat(ALIYUN_RAW_LIMIT);
+    api.provision(&c, &at_limit).await.unwrap();
+    assert!(
+        s.lock()
+            .unwrap()
+            .calls
+            .iter()
+            .any(|call| call.action == "RunInstances")
+    );
+
+    // A realistic production payload sits between the 16 KiB bootstrap regression
+    // ceiling and the 32 KiB API limit; it must not be refused.
+    let mut over_bootstrap_ceiling = spec.clone();
+    over_bootstrap_ceiling.name = "cua-aliyun-ecs-over-16k".into();
+    over_bootstrap_ceiling.user_data = "x".repeat(20 * 1024);
+    let calls_before = s.lock().unwrap().calls.len();
+    api.provision(&c, &over_bootstrap_ceiling).await.unwrap();
+    assert!(
+        s.lock().unwrap().calls[calls_before..]
+            .iter()
+            .any(|call| call.action == "RunInstances"),
+        "a 20 KiB payload is under the 32 KiB Aliyun limit and must reach RunInstances"
+    );
 }
 
 #[tokio::test]

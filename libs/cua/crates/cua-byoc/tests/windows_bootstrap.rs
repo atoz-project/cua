@@ -55,7 +55,15 @@ fn boot_cfg<'a>(
     }
 }
 
+/// Decodes one staged asset from the first-boot script: `Put` ships it base64,
+/// `PutT` ships it verbatim inside a single-quoted here-string.
 fn decode_put(script: &str, name: &str) -> Option<String> {
+    let put_t = format!("'{name}') @'\n");
+    if let Some(idx) = script.find(&put_t) {
+        let rest = &script[idx + put_t.len()..];
+        let end = rest.find("\n'@")?;
+        return Some(rest[..end].to_string());
+    }
     let needle = format!("'{name}') '");
     let idx = script.find(&needle)? + needle.len();
     let rest = &script[idx..];
@@ -64,6 +72,40 @@ fn decode_put(script: &str, name: &str) -> Option<String> {
         .decode(raw_b64)
         .ok()?;
     String::from_utf8(bytes).ok()
+}
+
+fn decode_wts_cs(script: &str) -> Option<String> {
+    decode_put(script, "wts.cs")
+}
+
+/// The top-level `if ($reuseUser) { ... } else { ... }` that chooses between a
+/// discovered desktop session and the `Administrator` fallback.
+fn setup_branches(ps: &str) -> (&str, &str) {
+    let open = ps
+        .find("\nif ($reuseUser) {\n")
+        .expect("setup reuse branch");
+    let els = open
+        + ps[open..]
+            .find("\n} else {\n")
+            .expect("setup fallback branch");
+    let close = els
+        + ps[els..]
+            .find("\n}\nLog \"staging secrets")
+            .expect("setup block end");
+    (&ps[open..els], &ps[els..close])
+}
+
+/// The `if ($hasSession) { ... } else { ... }` that starts the relay task or
+/// schedules the AutoLogon reboot.
+fn handoff_branches(ps: &str) -> (&str, &str) {
+    let open = ps
+        .find("\n  if ($hasSession) {\n")
+        .expect("handoff session branch");
+    let els = open
+        + ps[open..]
+            .find("\n  } else {\n")
+            .expect("handoff reboot branch");
+    (&ps[open..els], &ps[els..])
 }
 
 fn decode_dl_url(script: &str) -> Option<String> {
@@ -89,16 +131,27 @@ fn account_mode_windows_user_data_contract_and_size() {
         "UserData {} >= 16 KiB",
         ps.len()
     );
+    // This is the heaviest fixture in the suite; the discovery settle loop and
+    // the wts.cs P/Invoke payload must not eat the remaining vminit budget.
+    println!(
+        "account_mode: {} bytes, headroom {} bytes",
+        ps.len(),
+        MAX_USER_DATA_BYTES - ps.len()
+    );
+    assert!(
+        MAX_USER_DATA_BYTES - ps.len() >= 1200,
+        "UserData {} leaves only {} bytes of headroom",
+        ps.len(),
+        MAX_USER_DATA_BYTES - ps.len()
+    );
     assert!(!ps.contains(&j.machine_token) && !ps.contains(pw) && !ps.contains(&j.jwks_json));
 
     assert!(ps.contains("*S-1-5-18:(OI)(CI)F"), "{ps}");
     assert!(ps.contains("*S-1-5-32-544:(OI)(CI)F"), "{ps}");
-    let icacls_pos = ps.find("& icacls.exe $sd /inheritance:r").unwrap();
-    assert!(ps[icacls_pos..].contains(" /T "), "{ps}");
-    let dd_create_pos = ps
-        .find("New-Item -ItemType Directory -Force -Path $dd")
-        .unwrap();
-    assert!(dd_create_pos > icacls_pos);
+    assert!(
+        ps.contains("New-Item -ItemType Directory -Force -Path $sd,$sys,$dd,$ld,$bd,$stg"),
+        "{ps}"
+    );
     assert!(!ps.contains("Put (Join-Path $stg 'relay-token')"));
     assert!(!ps.contains("Move-Item -LiteralPath $_.FullName -Destination (Join-Path $sd"));
     for f in ["relay-token", "machine-id", "host-policy.json", "jwks.json"] {
@@ -167,7 +220,11 @@ fn account_mode_windows_user_data_contract_and_size() {
 
     let tscon = decode_put(&ps, "tscon-recover.ps1").unwrap();
     assert!(tscon.contains("tscon.exe") && tscon.contains("/dest:console"));
-    assert!(tscon.contains("$ErrorActionPreference = 'Continue'") && tscon.contains("quser.exe"));
+    assert!(tscon.contains("Add-Type -Path") && tscon.contains("[CuaWts]::Ids(4)"));
+    assert!(
+        !tscon.contains("quser.exe"),
+        "tscon must not parse quser: {tscon}"
+    );
     assert!(decode_put(&ps, "expire-check.ps1").is_some());
 }
 
@@ -401,19 +458,520 @@ fn oobe_explorer_does_not_suppress_target_user_autologon_reboot() {
         "AutoLogon must be limited to one boot: {ps}"
     );
     assert!(
-        ps.contains(concat!(
-            "$prevEap = $ErrorActionPreference\n",
-            "  $ErrorActionPreference = 'Continue'\n",
-            "  try {\n",
-            "    & quser.exe $u 2>$null | Out-Null\n",
-            "    $hasTargetUserSession = $LASTEXITCODE -eq 0\n",
-            "  } finally {\n",
-            "    $ErrorActionPreference = $prevEap\n",
-            "  }\n",
-            "  $hasSession = $hasTargetUserSession -and ",
-            "@(Get-Process -Name explorer -ErrorAction SilentlyContinue | ",
-            "Where-Object { $_.SessionId -ge 1 }).Count -gt 0"
-        )),
-        "OOBE Explorer must not suppress the target user's AutoLogon reboot: {ps}"
+        !ps.contains("quser"),
+        "the handoff must not depend on localized quser output: {ps}"
     );
+    assert!(
+        ps.contains("$hasSession = [bool]$reuseUser"),
+        "the target-user probe must fail closed into the reboot path: {ps}"
+    );
+    assert!(
+        ps.contains("if ([CuaWts]::User([int]$s) -ine $u) { continue }"),
+        "the handoff must match the target user through the locale-free WTS probe: {ps}"
+    );
+    assert!(
+        ps.contains("if (@(ExpPids $s).Count -gt 0) { $hasSession = $true; break }"),
+        "explorer.exe must be bound to the matched WTS session: {ps}"
+    );
+    assert!(
+        ps.contains("Where-Object { $_.SessionId -eq $s }"),
+        "the shared probe must filter on the matched WTS session: {ps}"
+    );
+    assert!(
+        !ps.contains("$_.SessionId -ge 1"),
+        "an unrelated session's explorer.exe must not suppress the reboot: {ps}"
+    );
+}
+
+#[test]
+fn active_local_admin_desktop_session_is_reused_without_autologon_or_reboot() {
+    let j = account_join();
+    let env = BTreeMap::new();
+    let ps = windows_user_data(&boot_cfg(&j, &env, 8 * 3600, None, "WinPass!1234Abcd"));
+
+    let wts = decode_wts_cs(&ps).expect("wts.cs P/Invoke payload");
+    for want in [
+        "WTSEnumerateSessionsW",
+        "WTSQuerySessionInformationW",
+        "CharSet=CharSet.Unicode",
+        "WTSFreeMemory",
+    ] {
+        assert!(wts.contains(want), "wts.cs missing {want}: {wts}");
+    }
+
+    let probe = ps
+        .find("[CuaWts]::Ids(0)")
+        .expect("numeric WTSActive probe");
+    let net_user = ps
+        .find("& net.exe user $u $pwPlain /active:yes /Y")
+        .expect("fallback password reset");
+    let winlogon_guard = ps
+        .find("if (-not $reuseUser) {")
+        .expect("Winlogon write guard");
+    assert!(
+        probe < net_user,
+        "session discovery must precede the password reset: {ps}"
+    );
+    assert!(
+        probe < winlogon_guard,
+        "session discovery must precede the Winlogon writes: {ps}"
+    );
+
+    for want in [
+        "Add-Type -Path (Join-Path $sys 'wts.cs')",
+        "[CuaWts]::HasGroup($ep,'S-1-5-32-544')",
+        "ExpPids $s | Select-Object -First 1",
+        "$un -ieq 'defaultuser0'",
+    ] {
+        assert!(ps.contains(want), "discovery missing {want}: {ps}");
+    }
+
+    // One top-level branch decides between a discovered session and the
+    // Administrator fallback; the Winlogon writes stay behind their own guard.
+    let (setup_reuse, setup_fallback) = setup_branches(&ps);
+    assert!(setup_reuse.contains("$u = $reuseUser"), "{setup_reuse}");
+    assert!(
+        !setup_reuse.contains("net.exe user"),
+        "reused session must not reset a password: {setup_reuse}"
+    );
+    assert!(
+        setup_fallback.contains("net.exe user") && setup_fallback.contains("S-1-5-21-*-500"),
+        "{setup_fallback}"
+    );
+
+    let desktop_policy = ps
+        .find("DisableLockWorkstation")
+        .expect("desktop lock policy");
+    let winlogon_block = &ps[winlogon_guard..desktop_policy];
+    for want in [
+        "AutoAdminLogon",
+        "DefaultUserName",
+        "DefaultPassword",
+        "AutoLogonCount",
+    ] {
+        assert!(winlogon_block.contains(want), "{winlogon_block}");
+    }
+    assert!(
+        !ps[..winlogon_guard].contains("Set-ItemProperty"),
+        "Winlogon keys must never be written before the discovery guard: {ps}"
+    );
+    for want in [
+        "DisableLockWorkstation",
+        "NoLockScreen",
+        "ScreenSaveActive",
+        "standby-timeout-ac 0",
+        "monitor-timeout-ac 0",
+        "hibernate-timeout-ac 0",
+    ] {
+        assert!(ps.contains(want), "desktop stability missing {want}: {ps}");
+    }
+
+    let (handoff_reuse, handoff_fallback) = handoff_branches(&ps);
+    assert!(
+        handoff_reuse.contains("Start-ScheduledTask -TaskName 'cua-spacesd'"),
+        "{handoff_reuse}"
+    );
+    assert!(
+        handoff_reuse.contains("shutdown.exe /s /t 28800"),
+        "reused session keeps the TTL backstop: {handoff_reuse}"
+    );
+    assert!(
+        !handoff_reuse.contains("reboot-wait.ps1"),
+        "reused session must not reboot: {handoff_reuse}"
+    );
+    assert!(
+        handoff_fallback.contains("reboot-wait.ps1"),
+        "{handoff_fallback}"
+    );
+
+    for want in [
+        "Register-ScheduledTask -TaskName 'cua-spacesd'",
+        "Register-ScheduledTask -TaskName 'cua-tscon-recover'",
+        "Register-ScheduledTask -TaskName 'cua-expire'",
+        "New-ScheduledTaskTrigger -AtLogOn -User $u",
+        "-UserId $u -LogonType Interactive -RunLevel Highest",
+    ] {
+        assert!(ps.contains(want), "missing {want}: {ps}");
+    }
+}
+
+#[test]
+fn absent_active_local_admin_session_keeps_pr31_autologon_reboot_path() {
+    let j = static_join();
+    let env = BTreeMap::new();
+    let ps = windows_user_data(&boot_cfg(&j, &env, 8 * 3600, None, "WinPass!1234Abcd"));
+
+    assert!(
+        ps.contains("$reuseUser = $null"),
+        "discovery must fail closed into the fallback: {ps}"
+    );
+    assert!(
+        ps.contains("$un -ieq 'defaultuser0'"),
+        "OOBE defaultuser0 must be rejected: {ps}"
+    );
+
+    let (setup_reuse, setup_fallback) = setup_branches(&ps);
+    assert!(
+        setup_fallback.contains("S-1-5-21-*-500")
+            && setup_fallback.contains("& net.exe user $u $pwPlain /active:yes /Y"),
+        "{setup_fallback}"
+    );
+    assert!(
+        !setup_reuse.contains("net.exe user"),
+        "a reused session must never reset a password: {setup_reuse}"
+    );
+    assert!(
+        ps.contains("Set-ItemProperty -Path $wl -Name 'AutoLogonCount' -Value 1 -Type DWord"),
+        "the fallback must still arm AutoLogon: {ps}"
+    );
+
+    let (handoff_reuse, handoff_fallback) = handoff_branches(&ps);
+    assert!(
+        handoff_fallback.contains("reboot-wait.ps1"),
+        "an absent session must schedule the AutoLogon reboot: {handoff_fallback}"
+    );
+    assert!(
+        !handoff_fallback.contains("Start-ScheduledTask -TaskName 'cua-spacesd'")
+            && !handoff_reuse.contains("reboot-wait.ps1"),
+        "the two handoff outcomes must stay mutually exclusive: {ps}"
+    );
+    assert!(
+        ps.contains("Register-ScheduledTask -TaskName 'cua-spacesd'"),
+        "the relay task is registered before the handoff decides how to start it: {ps}"
+    );
+}
+
+#[test]
+fn prewarmed_autologon_image_settles_before_overwriting_winlogon() {
+    let j = account_join();
+    let env = BTreeMap::new();
+    let ps = windows_user_data(&boot_cfg(&j, &env, 8 * 3600, None, "WinPass!1234Abcd"));
+
+    // vminit runs UserData in Session 0 while the pre-warmed Session 1
+    // AutoLogon is still launching userinit.exe -> explorer.exe, so a single
+    // probe loses that race and the fallback would overwrite the pre-warmed
+    // Winlogon contract and force a reboot.
+    let read = ps
+        .find("Get-ItemProperty 'HKLM:\\SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\Winlogon'")
+        .expect("discovery must read the pre-warmed Winlogon contract");
+    let probe = ps
+        .find("[CuaWts]::Ids(0)")
+        .expect("numeric WTSActive probe");
+    assert!(
+        read < probe,
+        "the Winlogon read must precede the probe: {ps}"
+    );
+    assert!(
+        !ps[..probe].contains("Set-ItemProperty"),
+        "the discovery may read Winlogon but must never write it: {ps}"
+    );
+
+    for want in [
+        "$wln.AutoAdminLogon -eq '1'",
+        "$wln.DefaultUserName",
+        "-ine 'defaultuser0'",
+        "$tries = 15",
+        "Start-Sleep 3",
+    ] {
+        assert!(ps.contains(want), "settle loop missing {want}: {ps}");
+    }
+    assert!(
+        ps.contains("$tries = 1"),
+        "images without a pre-warmed AutoLogon must probe once with no delay: {ps}"
+    );
+
+    let settle = ps.find("for ($t = 1; $t -le $tries").expect("settle loop");
+    let settle_end = settle + ps[settle..].find("\n} catch {").unwrap();
+    let settle_body = &ps[settle..settle_end];
+    for want in ["[CuaWts]::Ids(0)", "ExpPids $s"] {
+        assert!(
+            settle_body.contains(want),
+            "every settle attempt must re-probe {want}: {settle_body}"
+        );
+    }
+}
+
+#[test]
+fn discovery_poll_isolates_each_attempt_and_skips_wmi() {
+    let j = account_join();
+    let env = BTreeMap::new();
+    let ps = windows_user_data(&boot_cfg(&j, &env, 8 * 3600, None, "WinPass!1234Abcd"));
+
+    assert!(
+        !ps.contains("Get-CimInstance Win32_Process"),
+        "WMI is often still starting when vminit runs: {ps}"
+    );
+    assert!(
+        !ps.contains("Name='explorer.exe'"),
+        "the WQL explorer filter must be gone: {ps}"
+    );
+
+    let loop_open = ps.find("for ($t = 1; $t -le $tries").expect("settle loop");
+    let loop_close = loop_open
+        + ps[loop_open..]
+            .find("\n} catch {")
+            .expect("outer probe catch");
+    let body = &ps[loop_open..loop_close];
+    for want in [
+        "ExpPids $s | Select-Object -First 1",
+        "[CuaWts]::HasGroup($ep,'S-1-5-32-544')",
+        "Log ('session probe attempt failed: ' + $_.Exception.Message)",
+    ] {
+        assert!(body.contains(want), "settle attempt missing {want}: {body}");
+    }
+    let attempt_try = body.find("\n    try {\n").expect("per-attempt try");
+    let probe = body
+        .find("foreach ($s in [CuaWts]::Ids(0))")
+        .expect("per-attempt probe");
+    assert!(
+        attempt_try < probe,
+        "one transient failure must cost one attempt, not the whole poll: {body}"
+    );
+
+    // The shared probe enumerates through .NET (WMI is often still starting
+    // when vminit runs) and releases every native handle it opened.
+    let helper = ps.find("function ExpPids(").expect("explorer probe helper");
+    let helper_body = &ps[helper..helper + ps[helper..].find('\n').unwrap()];
+    for want in [
+        "[Diagnostics.Process]::GetProcessesByName('explorer')",
+        "Where-Object { $_.SessionId -eq $s }",
+        "$eps | ForEach-Object { $_.Dispose() }",
+    ] {
+        assert!(
+            helper_body.contains(want),
+            "ExpPids missing {want}: {helper_body}"
+        );
+    }
+}
+
+#[test]
+fn stage_acl_is_locked_before_wts_cs_is_written_and_sys_stays_system_only() {
+    let j = account_join();
+    let env = BTreeMap::new();
+    let ps = windows_user_data(&boot_cfg(&j, &env, 8 * 3600, None, "WinPass!1234Abcd"));
+
+    let lock_sd = ps.find("\nLock $sd\n").expect("stage lockdown");
+    let wts_write = ps
+        .find("PutT (Join-Path $sys 'wts.cs')")
+        .expect("wts.cs write");
+    let add_type = ps
+        .find("Add-Type -Path (Join-Path $sys 'wts.cs')")
+        .expect("Add-Type compile");
+    assert!(
+        lock_sd < wts_write,
+        "the stage directory must be locked before SYSTEM writes into it: {ps}"
+    );
+    assert!(wts_write < add_type, "{ps}");
+
+    let grant = ps
+        .find(r#"& icacls.exe $sd /grant:r "$u`:(OI)(CI)M" /T"#)
+        .expect("desktop user Modify grant");
+    let strip = ps
+        .find(r#"& icacls.exe $sys /remove:g "$u" /T"#)
+        .expect("SYSTEM-only grant strip");
+    let lock_sys = ps.rfind("\nLock $sys\n").expect("SYSTEM-only lockdown");
+    assert!(
+        grant < strip && strip < lock_sys,
+        "icacls /T writes an EXPLICIT $u ACE into $sys, and /grant:r only replaces \
+         the two well-known SIDs, so the grant must be stripped before the re-lock: {ps}"
+    );
+    assert!(
+        !ps.contains("$sys /grant"),
+        "$sys must never receive the desktop user's Modify grant: {ps}"
+    );
+
+    let lock = ps.find("function Lock(").expect("Lock helper");
+    let lock_body = &ps[lock..lock + ps[lock..].find('\n').unwrap()];
+    for want in [
+        "/inheritance:r",
+        "/grant:r",
+        "*S-1-5-18:(OI)(CI)F",
+        "*S-1-5-32-544:(OI)(CI)F",
+        "/T",
+    ] {
+        assert!(
+            lock_body.contains(want),
+            "Lock helper missing {want}: {lock_body}"
+        );
+    }
+}
+
+#[test]
+fn system_only_helper_scripts_ship_as_ascii_here_strings() {
+    let j = account_join();
+    let env = BTreeMap::new();
+    let ps = windows_user_data(&boot_cfg(&j, &env, 8 * 3600, None, "WinPass!1234Abcd"));
+
+    for name in [
+        "wts.cs",
+        "tscon-recover.ps1",
+        "reboot-wait.ps1",
+        "expire-check.ps1",
+    ] {
+        let body = decode_put(&ps, name).unwrap_or_else(|| panic!("missing {name}"));
+        assert!(
+            body.is_ascii(),
+            "{name} must stay ASCII inside a single-quoted here-string"
+        );
+        for line in body.lines() {
+            assert!(
+                !line.starts_with("'@"),
+                "{name} would terminate its here-string early: {line}"
+            );
+        }
+    }
+    assert!(
+        ps.contains("Put (Join-Path $sd 'launch-spacesd.ps1')"),
+        "launch-spacesd.ps1 interpolates dynamic relay values, so it stays base64: {ps}"
+    );
+}
+
+/// Prints the exact `UserData` size of every fixture shape this suite builds.
+/// `account_mode_windows_user_data_contract_and_size` owns the >= 1200 byte
+/// headroom floor; this only proves no combination outgrows the vminit budget.
+#[test]
+fn every_suite_fixture_fits_the_vminit_budget() {
+    let account = account_join();
+    let stat = static_join();
+    let hex = "ab".repeat(32);
+    let pinned = format!("https://mirror.example.com/cua-spacesd.exe#sha256={hex}");
+    let env_full = BTreeMap::from([
+        (
+            "CUA_ENV_TOKEN".to_string(),
+            "env_secret_static_42".to_string(),
+        ),
+        ("GREETING".to_string(), "你好世界".to_string()),
+    ]);
+    let env_empty = BTreeMap::new();
+
+    for (label, ps) in [
+        (
+            "account_mode_ttl",
+            windows_user_data(&boot_cfg(
+                &account,
+                &env_full,
+                8 * 3600,
+                None,
+                "WinPass!1234Abcd",
+            )),
+        ),
+        (
+            "account_mode_no_ttl",
+            windows_user_data(&boot_cfg(&account, &env_empty, 0, None, "WinPass!1234Abcd")),
+        ),
+        (
+            "static_mode_pinned_mirror",
+            windows_user_data(&boot_cfg(
+                &stat,
+                &env_full,
+                0,
+                Some(&pinned),
+                "WinPass!1234Abcd",
+            )),
+        ),
+        (
+            "static_mode_ttl",
+            windows_user_data(&boot_cfg(
+                &stat,
+                &env_empty,
+                8 * 3600,
+                None,
+                "WinPass!1234Abcd",
+            )),
+        ),
+    ] {
+        println!(
+            "{label}: {} bytes, headroom {} bytes",
+            ps.len(),
+            MAX_USER_DATA_BYTES - ps.len()
+        );
+        assert!(
+            ps.len() < MAX_USER_DATA_BYTES,
+            "{label} UserData {} >= 16 KiB",
+            ps.len()
+        );
+    }
+}
+
+#[test]
+fn local_admin_check_reads_explorer_token_groups_without_account_translation() {
+    let j = account_join();
+    let env = BTreeMap::new();
+    let ps = windows_user_data(&boot_cfg(&j, &env, 8 * 3600, None, "WinPass!1234Abcd"));
+
+    // Get-LocalGroupMember throws before emitting any member when the local
+    // Administrators group holds an orphaned SID, which silently empties the
+    // membership set and loses a reusable session.
+    assert!(
+        !ps.contains("Get-LocalGroupMember"),
+        "orphaned SIDs must not break the local-admin check: {ps}"
+    );
+    assert!(
+        !ps.contains("GetOwnerSid"),
+        "the token check supersedes the owner-SID lookup: {ps}"
+    );
+    assert!(
+        !ps.contains("Administrators"),
+        "the check must stay locale-free: zh-CN renames the group: {ps}"
+    );
+
+    let wts = decode_wts_cs(&ps).expect("wts.cs P/Invoke payload");
+    for want in [
+        "OpenProcess",
+        "OpenProcessToken",
+        "GetTokenInformation",
+        "SecurityIdentifier",
+    ] {
+        assert!(wts.contains(want), "wts.cs missing {want}: {wts}");
+    }
+    assert!(
+        !wts.contains("4096"),
+        "a fixed buffer truncates a token carrying many group SIDs: {wts}"
+    );
+    assert!(
+        wts.contains("GetTokenInformation(t,2,IntPtr.Zero,0,out len);"),
+        "the buffer must be sized from the token itself: {wts}"
+    );
+    assert!(
+        wts.contains("Marshal.AllocHGlobal(len)") && wts.contains("Marshal.FreeHGlobal(b)"),
+        "{wts}"
+    );
+    assert!(
+        wts.contains("Marshal.ReadIntPtr(b,o+i*o*2)"),
+        "SID_AND_ATTRIBUTES strides at IntPtr.Size * 2 on x64 and x86: {wts}"
+    );
+    assert!(
+        !wts.contains('\''),
+        "zero single quotes: the payload sits in a PowerShell here-string: {wts}"
+    );
+    assert!(
+        ps.contains("[CuaWts]::HasGroup($ep,'S-1-5-32-544')"),
+        "discovery must ask the explorer.exe token for the Administrators SID: {ps}"
+    );
+    assert!(ps.contains("$un -ieq 'defaultuser0'"), "{ps}");
+}
+
+#[test]
+fn tscon_recover_fallback_uses_locale_free_wts_disconnected_state() {
+    let j = static_join();
+    let env = BTreeMap::new();
+    let ps = windows_user_data(&boot_cfg(&j, &env, 0, None, "WinPass!1234Abcd"));
+    let tscon = decode_put(&ps, "tscon-recover.ps1").unwrap();
+
+    assert!(tscon.contains("EventID=24"), "{tscon}");
+    assert!(
+        tscon.contains("Add-Type -Path (Join-Path $PSScriptRoot 'wts.cs')"),
+        "tscon-recover.ps1 must compile the sibling wts.cs: {tscon}"
+    );
+    assert!(
+        tscon.contains("[CuaWts]::Ids(4)"),
+        "must probe numeric WTSDisconnected: {tscon}"
+    );
+    assert!(tscon.contains("tscon.exe") && tscon.contains("/dest:console"));
+    for forbidden in ["quser", "Disc", "-match"] {
+        assert!(
+            !tscon.contains(forbidden),
+            "locale-dependent {forbidden:?} in {tscon}"
+        );
+    }
 }
