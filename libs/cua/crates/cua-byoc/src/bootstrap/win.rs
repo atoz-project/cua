@@ -53,7 +53,8 @@ pub fn default_windows_spacesd_url() -> String {
     )
 }
 
-/// Maximum raw `UserData` length accepted by Alibaba Cloud ECS (16 KiB).
+/// Cross-cloud regression ceiling for generated first-boot `UserData` (16 KiB),
+/// kept well under the per-provider API limits.
 pub const MAX_USER_DATA_BYTES: usize = 16 * 1024;
 
 /// Line-1 header required by Alibaba Cloud `vminit` (`Plugin_Main_CloudinitUserData`).

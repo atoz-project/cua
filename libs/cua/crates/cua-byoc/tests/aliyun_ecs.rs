@@ -2561,7 +2561,8 @@ async fn oversized_user_data_is_refused_before_any_cloud_call() {
     store.save("LTAI_TEST_AK:secret123").unwrap();
     let c = conn(&api);
 
-    let limit = cua_byoc::bootstrap::win::MAX_USER_DATA_BYTES;
+    // Alibaba Cloud ECS `RunInstances` accepts 32 KiB of raw (pre-Base64) UserData.
+    const ALIYUN_RAW_LIMIT: usize = 32 * 1024;
     let spec = ProvisionSpec {
         name: "cua-aliyun-ecs-toobig".into(),
         family: "linux".into(),
@@ -2569,7 +2570,7 @@ async fn oversized_user_data_is_refused_before_any_cloud_call() {
         kind: "container".into(),
         machine_type: "ecs.e-c1m2.large".into(),
         disk_gb: 40,
-        user_data: "x".repeat(limit + 1),
+        user_data: "x".repeat(ALIYUN_RAW_LIMIT + 1),
         tags: model::tags("owner1", "sb-big", "cloud-big", 0),
         ttl_secs: 3600,
         arch: "amd64".into(),
@@ -2583,8 +2584,8 @@ async fn oversized_user_data_is_refused_before_any_cloud_call() {
     );
     let msg = err.to_string();
     assert!(
-        msg.contains(&format!("{} bytes", limit + 1))
-            && msg.contains(&format!("{limit} byte limit")),
+        msg.contains(&format!("{} bytes", ALIYUN_RAW_LIMIT + 1))
+            && msg.contains(&format!("{ALIYUN_RAW_LIMIT} byte limit")),
         "expected actual size and limit in the refusal, got: {msg}"
     );
     assert!(
@@ -2594,7 +2595,7 @@ async fn oversized_user_data_is_refused_before_any_cloud_call() {
 
     // Exactly at the limit still reaches RunInstances, so the guard is not off by one.
     let mut at_limit = spec.clone();
-    at_limit.user_data = "x".repeat(limit);
+    at_limit.user_data = "x".repeat(ALIYUN_RAW_LIMIT);
     api.provision(&c, &at_limit).await.unwrap();
     assert!(
         s.lock()
@@ -2602,6 +2603,20 @@ async fn oversized_user_data_is_refused_before_any_cloud_call() {
             .calls
             .iter()
             .any(|call| call.action == "RunInstances")
+    );
+
+    // A realistic production payload sits between the 16 KiB bootstrap regression
+    // ceiling and the 32 KiB API limit; it must not be refused.
+    let mut over_bootstrap_ceiling = spec.clone();
+    over_bootstrap_ceiling.name = "cua-aliyun-ecs-over-16k".into();
+    over_bootstrap_ceiling.user_data = "x".repeat(20 * 1024);
+    let calls_before = s.lock().unwrap().calls.len();
+    api.provision(&c, &over_bootstrap_ceiling).await.unwrap();
+    assert!(
+        s.lock().unwrap().calls[calls_before..]
+            .iter()
+            .any(|call| call.action == "RunInstances"),
+        "a 20 KiB payload is under the 32 KiB Aliyun limit and must reach RunInstances"
     );
 }
 

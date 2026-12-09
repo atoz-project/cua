@@ -66,6 +66,14 @@ use net::{NetLocks, NetworkConfig};
 /// Default Alibaba Cloud region when neither `--region` nor a CLI profile specifies one.
 pub const DEFAULT_REGION: &str = "cn-hangzhou";
 
+/// Maximum raw `UserData` length accepted by Alibaba Cloud ECS `RunInstances`:
+/// 32 KB (`32 * 1024` bytes) of raw UTF-8, counted before Base64 encoding.
+///
+/// This is the runtime guard for the provider. `bootstrap::win::MAX_USER_DATA_BYTES`
+/// stays at the tighter 16 KiB regression ceiling the cross-cloud bootstrap tests
+/// assert against, so a payload between the two is still provisionable here.
+const ALIYUN_MAX_USER_DATA_BYTES: usize = 32 * 1024;
+
 /// Alibaba Cloud ECS provider (`--on aliyun-ecs`).
 pub struct AliyunEcs {
     pub(crate) http: reqwest::Client,
@@ -531,11 +539,11 @@ impl CloudApi for AliyunEcs {
         // Alibaba Cloud truncates an oversized `UserData` at `RunInstances` instead
         // of rejecting it, which would boot a VM with a half-written first-boot
         // script. Fail before any cloud call so the caller can shrink the payload.
-        if spec.user_data.len() > crate::bootstrap::win::MAX_USER_DATA_BYTES {
+        if spec.user_data.len() > ALIYUN_MAX_USER_DATA_BYTES {
             return Err(Error::InvalidArgument(format!(
                 "aliyun-ecs: UserData is {} bytes, over the {} byte limit",
                 spec.user_data.len(),
-                crate::bootstrap::win::MAX_USER_DATA_BYTES
+                ALIYUN_MAX_USER_DATA_BYTES
             )));
         }
         let owner = spec
