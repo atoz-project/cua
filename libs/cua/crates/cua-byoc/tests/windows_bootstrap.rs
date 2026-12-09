@@ -172,6 +172,32 @@ fn account_mode_windows_user_data_contract_and_size() {
 }
 
 #[test]
+fn account_discovery_retries_and_fails_closed() {
+    let j = account_join();
+    let env = BTreeMap::new();
+    let ps = windows_user_data(&boot_cfg(&j, &env, 0, None, "WinPass!1234Abcd"));
+    let retry_and_failure = concat!(
+        "$ma = $null\n",
+        "for ($attempt = 1; $attempt -le 30 -and -not $ma; $attempt++) {\n",
+        "  $la = @(Get-CimInstance -ClassName Win32_UserAccount -Filter 'LocalAccount=True' -ErrorAction SilentlyContinue)\n",
+        "  $ma = $la | Where-Object { $_.Name -eq $u } | Select-Object -First 1\n",
+        "  if (-not $ma) { $ma = $la | Where-Object { $_.SID -like 'S-1-5-21-*-500' } | Select-Object -First 1 }\n",
+        "  if (-not $ma -and $attempt -lt 30) { Start-Sleep -Seconds 2 }\n",
+        "}\n",
+        "if (-not $ma) { throw \"local administrator account not found after 30 attempts\" }\n",
+    );
+    let discovery = ps.find(retry_and_failure);
+    assert!(
+        discovery.is_some(),
+        "generated UserData must retry account discovery and fail closed"
+    );
+    assert!(
+        discovery.unwrap() < ps.find("Log \"staging secrets").unwrap(),
+        "account discovery must fail before staging secrets, AutoLogon, or reboot"
+    );
+}
+
+#[test]
 fn static_mode_custom_mirror_sha256_and_no_ttl() {
     let j = static_join();
     let env = BTreeMap::from([("CUA_ENV_TOKEN".into(), "env_secret_static_42".into())]);
