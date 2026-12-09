@@ -528,6 +528,16 @@ impl CloudApi for AliyunEcs {
 
     async fn provision(&self, conn: &Connection, spec: &ProvisionSpec) -> Result<Vec<Resource>> {
         Self::validate_family_runtime(spec)?;
+        // Alibaba Cloud truncates an oversized `UserData` at `RunInstances` instead
+        // of rejecting it, which would boot a VM with a half-written first-boot
+        // script. Fail before any cloud call so the caller can shrink the payload.
+        if spec.user_data.len() > crate::bootstrap::win::MAX_USER_DATA_BYTES {
+            return Err(Error::InvalidArgument(format!(
+                "aliyun-ecs: UserData is {} bytes, over the {} byte limit",
+                spec.user_data.len(),
+                crate::bootstrap::win::MAX_USER_DATA_BYTES
+            )));
+        }
         let owner = spec
             .tags
             .get(tag::OWNER)

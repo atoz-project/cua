@@ -32,8 +32,7 @@
 
 use std::collections::BTreeMap;
 
-use base64::Engine as _;
-
+use super::b64;
 use crate::relay::Join;
 
 /// Windows x86_64 release asset filename appended to trailing-slash mirror URLs.
@@ -66,22 +65,87 @@ const WOW64_SYSNATIVE_GUARD: &str = r#"if ([Environment]::Is64BitOperatingSystem
 /// Maximum `/t` seconds accepted by `shutdown.exe` (10 years).
 const MAX_SHUTDOWN_TIMEOUT_SECS: u64 = 315_360_000;
 
-/// Locale-free `wtsapi32` and process-token probe shared by the first-boot
-/// script and `tscon-recover.ps1` (staged as `$sd\wts.cs`).
+/// The `wts.cs` source, kept formatted and commented for review and stripped
+/// to a single line at render time ([`wts_cs`]).
+const WTS_CS_SRC: &str = include_str!("wts.cs");
+
+/// Renders [`WTS_CS_SRC`] as the `Add-Type` payload `UserData` ships.
 ///
-/// `Ids(state)` returns the `SessionId >= 1` sessions in a numeric
-/// `WTS_CONNECTSTATE_CLASS` (`WTSActive` = 0, `WTSDisconnected` = 4) and
-/// `User(id)` returns that session's `WTSUserName`, so neither the desktop
-/// session discovery nor the RDP disconnect recovery depends on the localized
-/// output of `quser.exe`.
-///
-/// `HasGroup(pid, sid)` reads the process token's group SIDs straight from
-/// `GetTokenInformation`. It never translates a SID to an account name, so an
-/// orphaned member of the local Administrators group cannot make it throw the
-/// way `Get-LocalGroupMember` does, and it compares the well-known
-/// `S-1-5-32-544` SID instead of the localized group name. The fixed 4 KiB
-/// token buffer covers far more groups than any shell token carries.
-const WTS_CS: &str = r#"using System;using System.Collections.Generic;using System.Runtime.InteropServices;using System.Security.Principal;public static class CuaWts{[StructLayout(LayoutKind.Sequential)]struct Session{public int SessionId;public IntPtr Station;public int State;}[DllImport("wtsapi32.dll",CharSet=CharSet.Unicode)]static extern bool WTSEnumerateSessionsW(IntPtr h,int r,int v,out IntPtr p,out int n);[DllImport("wtsapi32.dll",CharSet=CharSet.Unicode)]static extern bool WTSQuerySessionInformationW(IntPtr h,int s,int c,out IntPtr p,out int n);[DllImport("wtsapi32.dll")]static extern void WTSFreeMemory(IntPtr p);[DllImport("kernel32.dll")]static extern IntPtr OpenProcess(uint a,bool b,int c);[DllImport("kernel32.dll")]static extern bool CloseHandle(IntPtr h);[DllImport("advapi32.dll")]static extern bool OpenProcessToken(IntPtr p,uint a,out IntPtr t);[DllImport("advapi32.dll")]static extern bool GetTokenInformation(IntPtr t,int c,IntPtr b,int l,out int r);public static List<int> Ids(int state){var ids=new List<int>();IntPtr p;int n;if(!WTSEnumerateSessionsW(IntPtr.Zero,0,1,out p,out n))return ids;try{int z=Marshal.SizeOf(typeof(Session));for(int i=0;i<n;i++){var s=Marshal.PtrToStructure<Session>(IntPtr.Add(p,i*z));if(s.State==state&&s.SessionId>0)ids.Add(s.SessionId);}}finally{WTSFreeMemory(p);}return ids;}public static string User(int sessionId){IntPtr p;int n;if(!WTSQuerySessionInformationW(IntPtr.Zero,sessionId,5,out p,out n))return "";try{return Marshal.PtrToStringUni(p);}finally{WTSFreeMemory(p);}}public static bool HasGroup(int processId,string groupSid){IntPtr p=OpenProcess(0x1000,false,processId);if(p==IntPtr.Zero)return false;try{IntPtr t;if(!OpenProcessToken(p,8,out t))return false;try{IntPtr b=Marshal.AllocHGlobal(4096);try{int l;if(!GetTokenInformation(t,2,b,4096,out l))return false;int n=Marshal.ReadInt32(b);int o=IntPtr.Size;for(int i=0;i<n;i++){IntPtr s=Marshal.ReadIntPtr(b,o+i*o*2);if(s!=IntPtr.Zero&&new SecurityIdentifier(s).Value==groupSid)return true;}return false;}finally{Marshal.FreeHGlobal(b);}}finally{CloseHandle(t);}}finally{CloseHandle(p);}}}"#;
+/// Drops `//` and `/* */` comments and every run of whitespace outside string
+/// literals, keeping at most one space and only where two C# tokens would
+/// otherwise merge. String literals are copied through verbatim, so a `//` or a
+/// double space inside one survives.
+fn wts_cs() -> String {
+    let src: Vec<char> = WTS_CS_SRC.chars().collect();
+    let mut out = String::with_capacity(WTS_CS_SRC.len());
+    let mut space = false;
+    let mut i = 0;
+    while i < src.len() {
+        let c = src[i];
+        let next = src.get(i + 1).copied();
+        if c == '"' {
+            push_cs_gap(&mut out, &mut space, c);
+            out.push(c);
+            i += 1;
+            while i < src.len() {
+                let d = src[i];
+                out.push(d);
+                i += 1;
+                if d == '\\' && i < src.len() {
+                    out.push(src[i]);
+                    i += 1;
+                } else if d == '"' {
+                    break;
+                }
+            }
+        } else if c == '/' && next == Some('/') {
+            while i < src.len() && src[i] != '\n' {
+                i += 1;
+            }
+            space = true;
+        } else if c == '/' && next == Some('*') {
+            i += 2;
+            while i + 1 < src.len() && !(src[i] == '*' && src[i + 1] == '/') {
+                i += 1;
+            }
+            i = (i + 2).min(src.len());
+            space = true;
+        } else if c.is_whitespace() {
+            space = true;
+            i += 1;
+        } else {
+            push_cs_gap(&mut out, &mut space, c);
+            out.push(c);
+            i += 1;
+        }
+    }
+    out
+}
+
+/// Emits the single space separating the previous token from `next`, unless the
+/// two cannot merge into one C# token either way.
+fn push_cs_gap(out: &mut String, space: &mut bool, next: char) {
+    if !*space {
+        return;
+    }
+    *space = false;
+    let Some(prev) = out.chars().next_back() else {
+        return;
+    };
+    const AFTER: &str = "{([;,})]";
+    const BEFORE: &str = "})];,.{(";
+    const OPERATORS: &str = "=!<>&|*/%+-^?:";
+    let word = |c: char| c.is_alphanumeric() || c == '_';
+    if AFTER.contains(prev) || BEFORE.contains(next) {
+        return;
+    }
+    // Two adjacent operator characters may spell one token (`==`, `=>`, `++`,
+    // `??`) or open a comment (`//`, `/*`), so they stay apart; so do two word
+    // characters, which would otherwise fuse into one identifier or keyword.
+    if (OPERATORS.contains(prev) && OPERATORS.contains(next)) || (word(prev) && word(next)) {
+        out.push(' ');
+    }
+}
 
 /// What one Windows Direct VM's first boot needs.
 #[derive(Clone)]
@@ -165,10 +229,6 @@ pub fn split_download_url(raw: Option<&str>) -> (String, Option<&str>) {
     }
 }
 
-fn b64(s: &str) -> String {
-    base64::engine::general_purpose::STANDARD.encode(s.as_bytes())
-}
-
 fn ps_single_quote(s: &str) -> String {
     if s.is_ascii() && !s.chars().any(|c| c.is_control()) {
         format!("'{}'", s.replace('\'', "''"))
@@ -194,10 +254,7 @@ struct UserDataPayloads {
     extra_env_b64: Option<String>,
     pass_b64: String,
     launcher_b64: String,
-    tscon_b64: String,
-    reboot_wait_b64: String,
-    expire_b64: Option<String>,
-    wts_cs: String,
+    has_expire: bool,
 }
 
 fn build_payloads(boot: &WindowsVmBoot<'_>) -> UserDataPayloads {
@@ -242,10 +299,7 @@ fn build_payloads(boot: &WindowsVmBoot<'_>) -> UserDataPayloads {
             env_token.is_some(),
             has_extra_env,
         )),
-        tscon_b64: b64(&build_tscon_ps()),
-        reboot_wait_b64: b64(&build_reboot_wait_ps()),
-        expire_b64: (boot.ttl_secs > 0).then(|| b64(&build_expire_ps())),
-        wts_cs: WTS_CS.to_string(),
+        has_expire: boot.ttl_secs > 0,
     }
 }
 
@@ -254,13 +308,12 @@ fn push_preamble(s: &mut String, boot: &WindowsVmBoot<'_>, p: &UserDataPayloads)
         "$provider = {prov}\n\
          $u = {user}\n\
          $sd = 'C:\\ProgramData\\cua\\spacesd'\n\
+         $sys = Join-Path $sd 'sys'\n\
          $dd = Join-Path $sd 'data'\n\
          $ld = 'C:\\ProgramData\\cua\\logs'\n\
          $bd = Join-Path $env:ProgramFiles 'Cua\\spacesd'\n\
          $stg = Join-Path $env:TEMP ('cua-stg-' + [Guid]::NewGuid().ToString('N'))\n\
-         $dlTmp = $null\n\
-         $sumTmp = $null\n\
-         New-Item -ItemType Directory -Force -Path $sd,$ld,$bd,$stg | Out-Null\n\
+         New-Item -ItemType Directory -Force -Path $sd,$sys,$dd,$ld,$bd,$stg | Out-Null\n\
          function Log([string]$m) {{\n\
          \x20 $ln = \"[cua-win-boot] $((Get-Date).ToUniversalTime().ToString('o')) $m\"\n\
          \x20 Add-Content -LiteralPath (Join-Path $ld 'boot.log') -Value $ln -Encoding UTF8\n\
@@ -268,12 +321,45 @@ fn push_preamble(s: &mut String, boot: &WindowsVmBoot<'_>, p: &UserDataPayloads)
          }}\n\
          function Dec([string]$b) {{ [Convert]::FromBase64String($b) }}\n\
          function Put([string]$p,[string]$b) {{ [IO.File]::WriteAllBytes($p,(Dec $b)) }}\n\
+         function PutT([string]$p,[string]$t) {{ [IO.File]::WriteAllText($p,$t) }}\n\
+         function Act([string]$f) {{ New-ScheduledTaskAction -Execute 'powershell.exe' -Argument \"-NoProfile -NonInteractive -ExecutionPolicy Bypass -WindowStyle Hidden -File `\"$f`\"\" }}\n\
+         function ExpPids([int]$s) {{ $eps = [Diagnostics.Process]::GetProcessesByName('explorer'); try {{ return @($eps | Where-Object {{ $_.SessionId -eq $s }} | ForEach-Object {{ $_.Id }}) }} finally {{ $eps | ForEach-Object {{ $_.Dispose() }} }} }}\n\
+         function Chk {{ if ($LASTEXITCODE -ne 0) {{ throw \"icacls failed: $LASTEXITCODE\" }} }}\n\
+         function Lock([string]$t) {{ & icacls.exe $t /inheritance:r /grant:r '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-544:(OI)(CI)F' /T | Out-Null; Chk }}\n\
          function Fetch([string]$u,[string]$o) {{ for ($i=1; $i -le 5; $i++) {{ try {{ Invoke-WebRequest -UseBasicParsing -Uri $u -OutFile $o; return }} catch {{ if ($i -eq 5) {{ throw }}; Start-Sleep -Seconds ($i*5) }} }} }}\n\
          $pwPlain = [Text.Encoding]::UTF8.GetString((Dec {pw}))\n",
         prov = ps_single_quote(boot.provider),
         user = ps_single_quote(&p.desktop_user),
         pw = ps_single_quote(&p.pass_b64),
     ));
+}
+
+/// Locks `$sd` (and everything already under it) to `SYSTEM` + `Administrators`
+/// before anything is written there and before `Add-Type` compiles `wts.cs` as
+/// `SYSTEM`. Default `C:\ProgramData` lets `BUILTIN\Users` create directories it
+/// owns, so an image that pre-created `C:\ProgramData\cua` would otherwise
+/// leave a `SYSTEM`-compiled file writable by a medium-integrity process.
+fn push_stage_lockdown(s: &mut String) {
+    s.push_str("Lock $sd\n");
+}
+
+/// Grants the resolved desktop user Modify on `$sd` (the relay files, `data`,
+/// and `launch-spacesd.ps1` its `cua-spacesd` task reads), then strips that
+/// grant back out of `$sys`.
+///
+/// `icacls /T` walks into `$sys` and writes an *explicit* `$u` ACE there, and
+/// `Lock $sys` only replaces the two well-known SIDs — it never drops a third
+/// explicit ACE. Without the `/remove:g` pass, `$u` keeps Modify on the
+/// `SYSTEM`-only scripts and on `wts.cs`, which the `cua-tscon-recover` task
+/// compiles as `SYSTEM`.
+fn push_user_grant(s: &mut String) {
+    s.push_str(
+        "& icacls.exe $sd /grant:r \"$u`:(OI)(CI)M\" /T | Out-Null\n\
+         Chk\n\
+         & icacls.exe $sys /remove:g \"$u\" /T | Out-Null\n\
+         Chk\n\
+         Lock $sys\n",
+    );
 }
 
 /// Probes the guest for an already-active local-admin interactive desktop
@@ -286,29 +372,33 @@ fn push_preamble(s: &mut String, boot: &WindowsVmBoot<'_>, p: &UserDataPayloads)
 /// overwrite the pre-warmed `Winlogon` contract and force a reboot. When the
 /// image already auto-logs on a real user, poll until the desktop settles
 /// (15 attempts, 3 s apart); images without a pre-warmed AutoLogon probe once
-/// immediately and pay no extra latency.
-fn push_session_discovery(s: &mut String, p: &UserDataPayloads) {
+/// immediately and pay no extra latency. Each attempt has its own `try/catch`,
+/// so one transient failure costs one attempt instead of the whole poll, and
+/// `explorer.exe` is enumerated through .NET rather than WMI, which is often
+/// still starting when `vminit` runs.
+fn push_session_discovery(s: &mut String) {
     s.push_str(&format!(
-        "[IO.File]::WriteAllText((Join-Path $sd 'wts.cs'), {wts})\n\
+        "PutT (Join-Path $sys 'wts.cs') @'\n{wts}\n'@\n\
          $reuseUser = $null\n\
          try {{\n\
-         \x20 Add-Type -Path (Join-Path $sd 'wts.cs') -ErrorAction Stop\n\
+         \x20 Add-Type -Path (Join-Path $sys 'wts.cs') -ErrorAction Stop\n\
          \x20 $wln = Get-ItemProperty 'HKLM:\\SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\Winlogon' -ErrorAction SilentlyContinue\n\
          \x20 $dun = $wln.DefaultUserName\n\
          \x20 $tries = 1\n\
          \x20 if ($wln.AutoAdminLogon -eq '1' -and $dun -and $dun -ine 'defaultuser0') {{ $tries = 15 }}\n\
          \x20 for ($t = 1; $t -le $tries -and -not $reuseUser; $t++) {{\n\
          \x20   if ($t -gt 1) {{ Start-Sleep 3 }}\n\
-         \x20   foreach ($s in [CuaWts]::Ids(0)) {{\n\
-         \x20     $un = [CuaWts]::User([int]$s)\n\
-         \x20     if (-not $un -or $un -ieq 'defaultuser0') {{ continue }}\n\
-         \x20     $ep = Get-CimInstance Win32_Process -Filter \"Name='explorer.exe' AND SessionId=$s\" | Select-Object -First 1\n\
-         \x20     if (-not $ep) {{ continue }}\n\
-         \x20     if ([CuaWts]::HasGroup([int]$ep.ProcessId,'S-1-5-32-544')) {{ $reuseUser = $un; break }}\n\
-         \x20   }}\n\
+         \x20   try {{\n\
+         \x20     foreach ($s in [CuaWts]::Ids(0)) {{\n\
+         \x20       $un = [CuaWts]::User([int]$s)\n\
+         \x20       if (-not $un -or $un -ieq 'defaultuser0') {{ continue }}\n\
+         \x20       $ep = ExpPids $s | Select-Object -First 1\n\
+         \x20       if ($ep -and [CuaWts]::HasGroup($ep,'S-1-5-32-544')) {{ $reuseUser = $un; break }}\n\
+         \x20     }}\n\
+         \x20   }} catch {{ Log ('session probe attempt failed: ' + $_.Exception.Message) }}\n\
          \x20 }}\n\
          }} catch {{ Log ('WTS probe failed: ' + $_.Exception.Message) }}\n",
-        wts = ps_single_quote(&p.wts_cs),
+        wts = wts_cs(),
     ));
 }
 
@@ -357,12 +447,14 @@ fn push_secret_staging(s: &mut String, p: &UserDataPayloads) {
         ));
     }
     s.push_str(&format!(
-        "  Put (Join-Path $sd 'launch-spacesd.ps1') {launcher}\n\
-         \x20 Put (Join-Path $sd 'tscon-recover.ps1') {tscon}\n\
-         \x20 Put (Join-Path $sd 'reboot-wait.ps1') {reboot_wait}\n",
+        "  Put (Join-Path $sd 'launch-spacesd.ps1') {launcher}\n",
         launcher = ps_single_quote(&p.launcher_b64),
-        tscon = ps_single_quote(&p.tscon_b64),
-        reboot_wait = ps_single_quote(&p.reboot_wait_b64),
+    ));
+    s.push_str(&format!(
+        "  PutT (Join-Path $sys 'tscon-recover.ps1') @'\n{tscon}'@\n\
+         \x20 PutT (Join-Path $sys 'reboot-wait.ps1') @'\n{reboot_wait}'@\n",
+        tscon = build_tscon_ps(),
+        reboot_wait = build_reboot_wait_ps(),
     ));
 }
 
@@ -438,7 +530,7 @@ fn push_scheduled_tasks_and_handoff(
     p: &UserDataPayloads,
 ) {
     s.push_str(
-        "  $act = New-ScheduledTaskAction -Execute 'powershell.exe' -Argument \"-NoProfile -NonInteractive -ExecutionPolicy Bypass -WindowStyle Hidden -File `\"$sd\\launch-spacesd.ps1`\"\"\n\
+        "  $act = Act (Join-Path $sd 'launch-spacesd.ps1')\n\
          \x20 $trg = New-ScheduledTaskTrigger -AtLogOn -User $u\n\
          \x20 $prn = New-ScheduledTaskPrincipal -UserId $u -LogonType Interactive -RunLevel Highest\n\
          \x20 $set = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -StartWhenAvailable -ExecutionTimeLimit ([TimeSpan]::Zero) -RestartCount 999 -RestartInterval (New-TimeSpan -Minutes 1) -MultipleInstances IgnoreNew\n\
@@ -447,21 +539,21 @@ fn push_scheduled_tasks_and_handoff(
          \x20 $et = New-CimInstance -CimClass $tc -ClientOnly\n\
          \x20 $et.Enabled = $true\n\
          \x20 $et.Subscription = \"<QueryList><Query Id='0' Path='Microsoft-Windows-TerminalServices-LocalSessionManager/Operational'><Select Path='Microsoft-Windows-TerminalServices-LocalSessionManager/Operational'>*[System[(EventID=24)]]</Select></Query></QueryList>\"\n\
-         \x20 $tAct = New-ScheduledTaskAction -Execute 'powershell.exe' -Argument \"-NoProfile -NonInteractive -ExecutionPolicy Bypass -WindowStyle Hidden -File `\"$sd\\tscon-recover.ps1`\"\"\n\
+         \x20 $tAct = Act (Join-Path $sys 'tscon-recover.ps1')\n\
          \x20 $tPrn = New-ScheduledTaskPrincipal -UserId 'NT AUTHORITY\\SYSTEM' -LogonType ServiceAccount -RunLevel Highest\n\
          \x20 $tSet = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit (New-TimeSpan -Minutes 5) -MultipleInstances Queue\n\
          \x20 Register-ScheduledTask -TaskName 'cua-tscon-recover' -Action $tAct -Trigger $et -Principal $tPrn -Settings $tSet -Force | Out-Null\n",
     );
-    if let Some(exp_b64) = &p.expire_b64 {
+    if p.has_expire {
         s.push_str(&format!(
-            "  Set-Content -LiteralPath 'C:\\ProgramData\\cua\\expires' -Value '{expires}' -NoNewline -Encoding ASCII\n\
-             \x20 Put (Join-Path $sd 'expire-check.ps1') {exp_script}\n\
-             \x20 $eAct = New-ScheduledTaskAction -Execute 'powershell.exe' -Argument \"-NoProfile -NonInteractive -ExecutionPolicy Bypass -WindowStyle Hidden -File `\"$sd\\expire-check.ps1`\"\"\n\
+            "  PutT 'C:\\ProgramData\\cua\\expires' '{expires}'\n\
+             \x20 PutT (Join-Path $sys 'expire-check.ps1') @'\n{exp_script}'@\n\
+             \x20 $eAct = Act (Join-Path $sys 'expire-check.ps1')\n\
              \x20 $eTrg = New-ScheduledTaskTrigger -AtStartup\n\
              \x20 $eTrg.Repetition = (New-ScheduledTaskTrigger -Once -At (Get-Date) -RepetitionInterval (New-TimeSpan -Minutes 2) -RepetitionDuration (New-TimeSpan -Days 3650)).Repetition\n\
              \x20 Register-ScheduledTask -TaskName 'cua-expire' -Action $eAct -Trigger $eTrg -Principal $tPrn -Settings $set -Force | Out-Null\n",
             expires = boot.expires,
-            exp_script = ps_single_quote(exp_b64),
+            exp_script = build_expire_ps(),
         ));
     }
     let session_ttl_shutdown = if boot.ttl_secs > 0 {
@@ -471,21 +563,22 @@ fn push_scheduled_tasks_and_handoff(
         String::new()
     };
     s.push_str(&format!(
-        "  if ($reuseUser) {{\n\
-         \x20   Log 'reusing active desktop session; no AutoLogon and no reboot'\n\
-         {ttl}\
-         \x20   Start-ScheduledTask -TaskName 'cua-spacesd'\n\
-         \x20 }} else {{\n\
-         \x20 $hasTargetUserSession = $false\n\
-         \x20 try {{ foreach ($s in [CuaWts]::Ids(0)) {{ if ([CuaWts]::User([int]$s) -ieq $u) {{ $hasTargetUserSession = $true; break }} }} }} catch {{ Log 'target session probe failed' }}\n\
-         \x20 $hasSession = $hasTargetUserSession -and @(Get-Process -Name explorer -ErrorAction SilentlyContinue | Where-Object {{ $_.SessionId -ge 1 }}).Count -gt 0\n\
+        "  $hasSession = [bool]$reuseUser\n\
+         \x20 if (-not $hasSession) {{\n\
+         \x20   try {{\n\
+         \x20     foreach ($s in [CuaWts]::Ids(0)) {{\n\
+         \x20       if ([CuaWts]::User([int]$s) -ine $u) {{ continue }}\n\
+         \x20       if (@(ExpPids $s).Count -gt 0) {{ $hasSession = $true; break }}\n\
+         \x20     }}\n\
+         \x20   }} catch {{ Log 'target session probe failed' }}\n\
+         \x20 }}\n\
          \x20 if ($hasSession) {{\n\
+         \x20   Log 'starting cua-spacesd in the active desktop session'\n\
          {ttl}\
          \x20   Start-ScheduledTask -TaskName 'cua-spacesd'\n\
          \x20 }} else {{\n\
          \x20   Log 'scheduling detached reboot after vminit POST_Main archival'\n\
-         \x20   Start-Process -FilePath \"$env:SystemRoot\\System32\\WindowsPowerShell\\v1.0\\powershell.exe\" -ArgumentList '-NoProfile','-NonInteractive','-ExecutionPolicy','Bypass','-File',(Join-Path $sd 'reboot-wait.ps1') -WindowStyle Hidden | Out-Null\n\
-         \x20 }}\n\
+         \x20   Start-Process -FilePath \"$env:SystemRoot\\System32\\WindowsPowerShell\\v1.0\\powershell.exe\" -ArgumentList '-NoProfile','-NonInteractive','-ExecutionPolicy','Bypass','-File',(Join-Path $sys 'reboot-wait.ps1') -WindowStyle Hidden | Out-Null\n\
          \x20 }}\n",
         ttl = session_ttl_shutdown,
     ));
@@ -506,23 +599,19 @@ pub fn windows_user_data(boot: &WindowsVmBoot<'_>) -> String {
          $ProgressPreference = 'SilentlyContinue'\n"
     );
     push_preamble(&mut s, boot, &payloads);
-    push_session_discovery(&mut s, &payloads);
+    push_stage_lockdown(&mut s);
+    push_session_discovery(&mut s);
     s.push_str(
         "if ($reuseUser) {\n\
          \x20 $u = $reuseUser\n\
          \x20 Log \"reusing active local-admin desktop session $u\"\n\
-         }\n\
-         if (-not $reuseUser) {\n",
+         } else {\n",
     );
     push_admin_account_setup(&mut s);
     s.push_str("}\n");
-    s.push_str(
-        "Log \"staging secrets for $provider\"\n\
-         & icacls.exe $sd /inheritance:r /grant:r '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-544:(OI)(CI)F' \"$u`:(OI)(CI)M\" /T | Out-Null\n\
-         if ($LASTEXITCODE -ne 0) { throw \"icacls failed: $LASTEXITCODE\" }\n\
-         New-Item -ItemType Directory -Force -Path $dd | Out-Null\n\
-         try {\n",
-    );
+    s.push_str("Log \"staging secrets for $provider\"\n");
+    push_user_grant(&mut s);
+    s.push_str("try {\n");
     push_secret_staging(&mut s, &payloads);
     push_spacesd_install(&mut s, &payloads);
     push_autologon_and_desktop_policy(&mut s);
@@ -571,6 +660,9 @@ fn build_launcher_ps(
     ps
 }
 
+/// The three `SYSTEM`-only helper scripts are emitted verbatim into
+/// single-quoted PowerShell here-strings, so each stays ASCII and must never
+/// contain a line starting with `'@`.
 fn build_tscon_ps() -> String {
     "$ErrorActionPreference = 'Stop'\n\
      $sid = $null\n\
@@ -581,7 +673,7 @@ fn build_tscon_ps() -> String {
      }\n\
      if (-not $sid -or [int]$sid -lt 1) {\n\
      \x20 try {\n\
-     \x20   Add-Type -Path 'C:\\ProgramData\\cua\\spacesd\\wts.cs' -ErrorAction Stop\n\
+     \x20   Add-Type -Path (Join-Path $PSScriptRoot 'wts.cs') -ErrorAction Stop\n\
      \x20   $d = @([CuaWts]::Ids(4))\n\
      \x20   if ($d.Count -gt 0) { $sid = $d[0] }\n\
      \x20 } catch {}\n\
@@ -654,5 +746,38 @@ mod tests {
             )
         );
         assert_eq!(q_sha, None);
+    }
+
+    #[test]
+    fn wts_cs_strips_comments_and_whitespace_without_fusing_tokens() {
+        let cs = wts_cs();
+        assert!(!cs.contains('\n'), "rendered C# must be one line");
+        assert!(!cs.contains("  "), "no double spaces survive");
+        assert!(
+            !cs.contains("//") && !cs.contains("/*"),
+            "comments are dropped"
+        );
+        assert!(
+            !cs.contains('\''),
+            "zero single quotes: the payload sits in a PowerShell here-string"
+        );
+        // Keyword and identifier boundaries must survive compaction.
+        for token in [
+            "using System;",
+            "using System.Security.Principal;",
+            "public static class CuaWts{",
+            "static extern bool WTSEnumerateSessionsW(IntPtr h,int r,int v,out IntPtr p,out int n);",
+            "public static List<int>Ids(int state){",
+            "public static bool HasGroup(int processId,string groupSid){",
+            "int len=0;",
+            "IntPtr b=Marshal.AllocHGlobal(len);",
+        ] {
+            assert!(cs.contains(token), "missing {token:?} in {cs}");
+        }
+        assert!(!cs.contains("usingSystem"), "identifier fusion regression");
+        assert!(!cs.contains("publicstatic"), "keyword fusion regression");
+        // String literals survive verbatim, including their inner double spaces.
+        assert!(cs.contains("\"wtsapi32.dll\""));
+        assert!(cs.contains("\"advapi32.dll\""));
     }
 }

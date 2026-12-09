@@ -2536,12 +2536,73 @@ fn decode_b64_str(raw: &str) -> String {
     .expect("valid utf8")
 }
 
+/// Decodes one staged asset from the first-boot script: `Put` ships it base64,
+/// `PutT` ships it verbatim inside a single-quoted here-string.
 fn decode_ps_put(script: &str, name: &str) -> Option<String> {
+    let put_t = format!("'{name}') @'\n");
+    if let Some(idx) = script.find(&put_t) {
+        let rest = &script[idx + put_t.len()..];
+        let end = rest.find("\n'@")?;
+        return Some(rest[..end].to_string());
+    }
     let needle = format!("'{name}') '");
     let idx = script.find(&needle)? + needle.len();
     let rest = &script[idx..];
     let end = rest.find('\'')?;
     Some(decode_b64_str(&rest[..end]))
+}
+
+#[tokio::test]
+async fn oversized_user_data_is_refused_before_any_cloud_call() {
+    let _env_lock = ENV_LOCK.lock().await;
+    let _env = EnvGuard::set(None, None);
+
+    let (api, s, store) = start(None).await;
+    store.save("LTAI_TEST_AK:secret123").unwrap();
+    let c = conn(&api);
+
+    let limit = cua_byoc::bootstrap::win::MAX_USER_DATA_BYTES;
+    let spec = ProvisionSpec {
+        name: "cua-aliyun-ecs-toobig".into(),
+        family: "linux".into(),
+        image: HERMETIC_LINUX_IMAGE.into(),
+        kind: "container".into(),
+        machine_type: "ecs.e-c1m2.large".into(),
+        disk_gb: 40,
+        user_data: "x".repeat(limit + 1),
+        tags: model::tags("owner1", "sb-big", "cloud-big", 0),
+        ttl_secs: 3600,
+        arch: "amd64".into(),
+        runtime: "docker".into(),
+        ..Default::default()
+    };
+    let err = api.provision(&c, &spec).await.unwrap_err();
+    assert!(
+        matches!(err, cua_sandbox_core::Error::InvalidArgument(_)),
+        "{err:?}"
+    );
+    let msg = err.to_string();
+    assert!(
+        msg.contains(&format!("{} bytes", limit + 1))
+            && msg.contains(&format!("{limit} byte limit")),
+        "expected actual size and limit in the refusal, got: {msg}"
+    );
+    assert!(
+        s.lock().unwrap().calls.is_empty(),
+        "an oversized UserData must be refused before ANY cloud API call"
+    );
+
+    // Exactly at the limit still reaches RunInstances, so the guard is not off by one.
+    let mut at_limit = spec.clone();
+    at_limit.user_data = "x".repeat(limit);
+    api.provision(&c, &at_limit).await.unwrap();
+    assert!(
+        s.lock()
+            .unwrap()
+            .calls
+            .iter()
+            .any(|call| call.action == "RunInstances")
+    );
 }
 
 #[tokio::test]
