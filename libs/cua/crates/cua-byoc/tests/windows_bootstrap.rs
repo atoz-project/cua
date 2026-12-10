@@ -176,10 +176,14 @@ fn account_discovery_retries_and_fails_closed() {
     let j = account_join();
     let env = BTreeMap::new();
     let ps = windows_user_data(&boot_cfg(&j, &env, 0, None, "WinPass!1234Abcd"));
+    assert!(
+        !ps.contains("Win32_UserAccount"),
+        "generated UserData must not use WMI for local account discovery"
+    );
     let retry_and_failure = concat!(
         "$ma = $null\n",
         "for ($attempt = 1; $attempt -le 30 -and -not $ma; $attempt++) {\n",
-        "  $la = @(Get-CimInstance -ClassName Win32_UserAccount -Filter 'LocalAccount=True' -ErrorAction SilentlyContinue)\n",
+        "  $la = @(Get-LocalUser -ErrorAction SilentlyContinue)\n",
         "  $ma = $la | Where-Object { $_.Name -eq $u } | Select-Object -First 1\n",
         "  if (-not $ma) { $ma = $la | Where-Object { $_.SID -like 'S-1-5-21-*-500' } | Select-Object -First 1 }\n",
         "  if (-not $ma -and $attempt -lt 30) { Start-Sleep -Seconds 2 }\n",
