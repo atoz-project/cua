@@ -248,7 +248,7 @@ fn push_preamble_and_admin_setup(s: &mut String, boot: &WindowsVmBoot<'_>, p: &U
          $pwPlain = [Text.Encoding]::UTF8.GetString((Dec {pw}))\n\
          $ma = $null\n\
          for ($attempt = 1; $attempt -le 30 -and -not $ma; $attempt++) {{\n\
-         \x20 $la = @(Get-CimInstance -ClassName Win32_UserAccount -Filter 'LocalAccount=True' -ErrorAction SilentlyContinue)\n\
+         \x20 $la = @(Get-LocalUser -ErrorAction SilentlyContinue)\n\
          \x20 $ma = $la | Where-Object {{ $_.Name -eq $u }} | Select-Object -First 1\n\
          \x20 if (-not $ma) {{ $ma = $la | Where-Object {{ $_.SID -like 'S-1-5-21-*-500' }} | Select-Object -First 1 }}\n\
          \x20 if (-not $ma -and $attempt -lt 30) {{ Start-Sleep -Seconds 2 }}\n\
