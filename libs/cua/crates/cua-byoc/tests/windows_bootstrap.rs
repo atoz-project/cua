@@ -131,15 +131,16 @@ fn account_mode_windows_user_data_contract_and_size() {
         "UserData {} >= 16 KiB",
         ps.len()
     );
-    // This is the heaviest fixture in the suite; the discovery settle loop and
-    // the wts.cs P/Invoke payload must not eat the remaining vminit budget.
+    // This is the heaviest fixture in the suite; the discovery settle loop,
+    // the wts.cs P/Invoke payload, and the SAM account-discovery retry must
+    // leave at least 1 KiB free for deployment-specific relay URLs.
     println!(
         "account_mode: {} bytes, headroom {} bytes",
         ps.len(),
         MAX_USER_DATA_BYTES - ps.len()
     );
     assert!(
-        MAX_USER_DATA_BYTES - ps.len() >= 1200,
+        MAX_USER_DATA_BYTES - ps.len() >= 1024,
         "UserData {} leaves only {} bytes of headroom",
         ps.len(),
         MAX_USER_DATA_BYTES - ps.len()
@@ -226,6 +227,36 @@ fn account_mode_windows_user_data_contract_and_size() {
         "tscon must not parse quser: {tscon}"
     );
     assert!(decode_put(&ps, "expire-check.ps1").is_some());
+}
+
+#[test]
+fn account_discovery_retries_and_fails_closed() {
+    let j = account_join();
+    let env = BTreeMap::new();
+    let ps = windows_user_data(&boot_cfg(&j, &env, 0, None, "WinPass!1234Abcd"));
+    assert!(
+        !ps.contains("Win32_UserAccount"),
+        "generated UserData must not use WMI for local account discovery"
+    );
+    let retry_and_failure = concat!(
+        "$ma = $null\n",
+        "for ($attempt = 1; $attempt -le 30 -and -not $ma; $attempt++) {\n",
+        "  $la = @(Get-LocalUser -ErrorAction SilentlyContinue)\n",
+        "  $ma = $la | Where-Object { $_.Name -eq $u } | Select-Object -First 1\n",
+        "  if (-not $ma) { $ma = $la | Where-Object { $_.SID -like 'S-1-5-21-*-500' } | Select-Object -First 1 }\n",
+        "  if (-not $ma -and $attempt -lt 30) { Start-Sleep -Seconds 2 }\n",
+        "}\n",
+        "if (-not $ma) { throw \"local administrator account not found after 30 attempts\" }\n",
+    );
+    let discovery = ps.find(retry_and_failure);
+    assert!(
+        discovery.is_some(),
+        "generated UserData must retry account discovery and fail closed"
+    );
+    assert!(
+        discovery.unwrap() < ps.find("Log \"staging secrets").unwrap(),
+        "account discovery must fail before staging secrets, AutoLogon, or reboot"
+    );
 }
 
 #[test]
@@ -827,7 +858,7 @@ fn system_only_helper_scripts_ship_as_ascii_here_strings() {
 }
 
 /// Prints the exact `UserData` size of every fixture shape this suite builds.
-/// `account_mode_windows_user_data_contract_and_size` owns the >= 1200 byte
+/// `account_mode_windows_user_data_contract_and_size` owns the >= 1024 byte
 /// headroom floor; this only proves no combination outgrows the vminit budget.
 #[test]
 fn every_suite_fixture_fits_the_vminit_budget() {

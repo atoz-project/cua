@@ -408,9 +408,14 @@ fn push_session_discovery(s: &mut String) {
 /// `if (-not $reuseUser)` block.
 fn push_admin_account_setup(s: &mut String) {
     s.push_str(
-        "$la = @(Get-CimInstance -ClassName Win32_UserAccount -Filter 'LocalAccount=True' -ErrorAction SilentlyContinue)\n\
-         $ma = $la | Where-Object { $_.Name -eq $u } | Select-Object -First 1\n\
-         if (-not $ma) { $ma = $la | Where-Object { $_.SID -like 'S-1-5-21-*-500' } | Select-Object -First 1 }\n\
+        "$ma = $null\n\
+         for ($attempt = 1; $attempt -le 30 -and -not $ma; $attempt++) {\n\
+         \x20 $la = @(Get-LocalUser -ErrorAction SilentlyContinue)\n\
+         \x20 $ma = $la | Where-Object { $_.Name -eq $u } | Select-Object -First 1\n\
+         \x20 if (-not $ma) { $ma = $la | Where-Object { $_.SID -like 'S-1-5-21-*-500' } | Select-Object -First 1 }\n\
+         \x20 if (-not $ma -and $attempt -lt 30) { Start-Sleep -Seconds 2 }\n\
+         }\n\
+         if (-not $ma) { throw \"local administrator account not found after 30 attempts\" }\n\
          if ($ma) {\n\
          \x20 $u = [string]$ma.Name\n\
          \x20 Log \"ensuring active local admin account $u\"\n\
