@@ -583,6 +583,7 @@ impl CloudApi for AliyunEcs {
         }
 
         let net_cfg = NetworkConfig::from_connection(&effective_conn)?;
+        let net_started = tokio::time::Instant::now();
         let net = net::prepare_network_with_stock(
             self,
             &effective_conn,
@@ -594,6 +595,12 @@ impl CloudApi for AliyunEcs {
             spec.candidate_zones.as_deref(),
         )
         .await?;
+        let network_ms = net_started.elapsed().as_millis() as u64;
+        let machine = spec
+            .tags
+            .get(tag::MACHINE)
+            .map(String::as_str)
+            .unwrap_or("");
 
         if net.candidates.is_empty() {
             net::rollback_made(self, &effective_conn, &net.made).await;
@@ -687,6 +694,33 @@ impl CloudApi for AliyunEcs {
             }
             params.extend(net::tag_params(&spec.tags));
 
+            let run_instances_started = tokio::time::Instant::now();
+            tracing::info!(
+                stage = "run_instances_request",
+                provider = "aliyun-ecs",
+                family = %spec.family,
+                machine,
+                region = %region,
+                zone = %cand.zone_id,
+                attempt = idx + 1,
+                network_ms,
+                "sending ECS RunInstances request"
+            );
+
+            let log_response = |outcome: &str, resource: Option<&str>| {
+                tracing::info!(
+                    stage = "run_instances_response",
+                    provider = "aliyun-ecs",
+                    family = %spec.family,
+                    machine, resource,
+                    region = %region,
+                    zone = %cand.zone_id,
+                    attempt = idx + 1,
+                    elapsed_ms = run_instances_started.elapsed().as_millis() as u64,
+                    outcome,
+                    "ECS RunInstances finished"
+                );
+            };
             match self
                 .call_raw(
                     &ecs_ep,
@@ -700,6 +734,7 @@ impl CloudApi for AliyunEcs {
             {
                 Ok((status, body)) if status.is_success() => {
                     let ApiBody::Json(v) = body else {
+                        log_response("invalid_response", None);
                         if let Some(ref vsw) = made_vsw {
                             let _ =
                                 net::delete_part_owned(self, &effective_conn, vsw, Some(&owner))
@@ -719,6 +754,7 @@ impl CloudApi for AliyunEcs {
                         .map(str::trim)
                         .filter(|s| !s.is_empty())
                     else {
+                        log_response("invalid_response", None);
                         if let Some(ref vsw) = made_vsw {
                             let _ =
                                 net::delete_part_owned(self, &effective_conn, vsw, Some(&owner))
@@ -731,6 +767,7 @@ impl CloudApi for AliyunEcs {
                             "RunInstances returned no InstanceId",
                         ));
                     };
+                    log_response("ok", Some(inst_id));
 
                     let mut r = Resource {
                         provider: "aliyun-ecs".into(),
@@ -779,12 +816,21 @@ impl CloudApi for AliyunEcs {
                         ApiBody::Json(v) => api_error_code_message(v).0.to_string(),
                         ApiBody::Text(_) => String::new(),
                     };
+                    let zone_retry = is_zone_capacity_error(&code);
+                    log_response(
+                        if zone_retry {
+                            "zone_capacity_retry"
+                        } else {
+                            "http_error"
+                        },
+                        None,
+                    );
                     let err = map_api_error("RunInstances", ECS_API_VERSION, status, &body);
                     if let Some(ref vsw) = made_vsw {
                         let _ =
                             net::delete_part_owned(self, &effective_conn, vsw, Some(&owner)).await;
                     }
-                    if is_zone_capacity_error(&code) {
+                    if zone_retry {
                         tried.push(format!("{} ({vswitch_id}): {err}", cand.zone_id));
                         continue;
                     }
@@ -792,6 +838,7 @@ impl CloudApi for AliyunEcs {
                     return Err(err);
                 }
                 Err(e) => {
+                    log_response("error", None);
                     if let Some(ref vsw) = made_vsw {
                         let _ =
                             net::delete_part_owned(self, &effective_conn, vsw, Some(&owner)).await;

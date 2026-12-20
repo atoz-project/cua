@@ -343,6 +343,10 @@ impl ConnectionRelay {
     }
 
     /// Waits until `machine` is reachable on this relay.
+    ///
+    /// Shared by both sandbox creation (`CloudSandboxes::create`) and resume
+    /// (`CloudSandboxes::start`). Account mode keeps [`RelayAccess::wait_online`]
+    /// unchanged; Static mode uses [`wait_static_online`].
     pub async fn wait_online<F, Fut>(
         &self,
         home: Option<&std::path::Path>,
@@ -372,7 +376,15 @@ impl ConnectionRelay {
                         &owned_tok
                     }
                 };
-                wait_static_online(&self.machine_url(machine), tok, timeout, alive).await
+                wait_static_online(
+                    provider,
+                    machine,
+                    &self.machine_url(machine),
+                    tok,
+                    timeout,
+                    alive,
+                )
+                .await
             }
         }
     }
@@ -523,57 +535,165 @@ pub(crate) async fn probe_relay_check(
     }
 }
 
+const STATIC_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
+const STATIC_POLL_PROMPT_SLEEP: Duration = Duration::from_secs(1);
+const STATIC_POLL_SLOW_SLEEP: Duration = Duration::from_secs(2);
+const STATIC_SLOW_PROBE_THRESHOLD: Duration = Duration::from_secs(1);
+const STATIC_ALIVE_INTERVAL: Duration = Duration::from_secs(8);
+
 /// Waits until a Static Relay Mode machine answers authenticated
 /// `GetCapabilities` through `<relay_url>/m/<machine_id>` with `Bearer <env_token>`.
-/// Fails fast on `Unauthenticated` (wrong or rejected `env_token`).
+///
+/// Used by both sandbox creation (`CloudSandboxes::create`) and resume
+/// (`CloudSandboxes::start`, via [`ConnectionRelay::wait_online`]). Account Relay
+/// Mode keeps its separate cadence in [`RelayAccess::wait_online`].
+///
+/// Fails fast on `Unauthenticated` (wrong or rejected `env_token`). Prompt
+/// offline probe failures (`< 1s`) sleep `1s` before retrying; slow probes
+/// (`>= 1s`) sleep `2s` so sluggish links do not receive extra poll traffic.
+/// Cloud `alive()` checks run on the first failure and at most once every `8s`
+/// of elapsed time rather than scaling with retry count. Both probes and
+/// `alive()` are bounded to the remaining online budget, and no extra probe
+/// starts once the deadline is reached.
+///
+/// See `libs/cua/crates/cua-byoc/docs/windows-launch-timing.md` for how these
+/// client tracing stages correlate with guest `boot.log` timestamps.
 pub(crate) async fn wait_static_online<F, Fut>(
+    provider: &str,
+    machine: &str,
     machine_url: &str,
     env_token: &str,
     timeout: Duration,
-    mut alive: F,
+    alive: F,
 ) -> Result<()>
 where
     F: FnMut() -> Fut,
     Fut: Future<Output = Result<()>>,
 {
-    let deadline = tokio::time::Instant::now() + timeout;
-    let mut polls = 0u32;
-    let mut opts = cua_spacesd_client::ConnectOptions::parse(machine_url)
+    let mut base_opts = cua_spacesd_client::ConnectOptions::parse(machine_url)
         .map_err(|e| Error::InvalidArgument(e.to_string()))?;
-    opts.gateway = None;
-    opts.token = Some(env_token.to_string());
-    opts.probe = true;
-    opts.probe_timeout = Duration::from_secs(5);
-    loop {
-        let last_error = match cua_spacesd_client::SpacesdClient::connect(opts.clone()).await {
-            Ok(_) => return Ok(()),
-            Err(cua_spacesd_client::Error::Unauthenticated(d)) => {
-                return Err(Error::Cloud(format!(
-                    "static relay rejected environment token at {machine_url}: {d}"
-                )));
+    base_opts.gateway = None;
+    base_opts.token = Some(env_token.to_string());
+    base_opts.probe = true;
+    base_opts.probe_timeout = STATIC_PROBE_TIMEOUT;
+    wait_static_online_with(
+        provider,
+        machine,
+        machine_url,
+        timeout,
+        move |remaining| {
+            let mut opts = base_opts.clone();
+            opts.probe_timeout = opts.probe_timeout.min(remaining);
+            opts.connect_timeout = opts.connect_timeout.min(remaining);
+            async move {
+                cua_spacesd_client::SpacesdClient::connect(opts)
+                    .await
+                    .map(|_| ())
             }
-            Err(e) => Some(e.to_string()),
+        },
+        alive,
+    )
+    .await
+}
+
+async fn wait_static_online_with<P, PFut, F, Fut>(
+    provider: &str,
+    machine: &str,
+    machine_url: &str,
+    timeout: Duration,
+    mut probe: P,
+    mut alive: F,
+) -> Result<()>
+where
+    P: FnMut(Duration) -> PFut,
+    PFut: Future<Output = std::result::Result<(), cua_spacesd_client::Error>>,
+    F: FnMut() -> Fut,
+    Fut: Future<Output = Result<()>>,
+{
+    use tokio::time::{Instant, sleep_until, timeout_at};
+
+    let start = Instant::now();
+    let deadline = start + timeout;
+    let mut next_alive = start;
+    let mut attempts = 0u32;
+    let mut alive_checks = 0u32;
+    let mut last_error = None;
+
+    tracing::info!(
+        stage = "static_relay_wait_start",
+        provider,
+        machine,
+        timeout_ms = timeout.as_millis() as u64,
+        "waiting for authenticated GetCapabilities"
+    );
+
+    // Use the same absolute deadline for both transports and the cloud check.
+    // A failed probe's backoff includes the time spent checking the instance.
+    let completed = loop {
+        let started = Instant::now();
+        if started >= deadline {
+            break None;
+        }
+        attempts += 1;
+        let response = timeout_at(deadline, probe(deadline - started)).await;
+        let ended = Instant::now();
+        if ended >= deadline {
+            break None;
+        }
+        match response {
+            Ok(Ok(())) => break Some(("ok", Ok(()))),
+            Ok(Err(cua_spacesd_client::Error::Unauthenticated(detail))) => {
+                let error = Error::Cloud(format!(
+                    "static relay rejected environment token at {machine_url}: {detail}"
+                ));
+                break Some(("unauthenticated", Err(error)));
+            }
+            Ok(Err(error)) => last_error = Some(error.to_string()),
+            Err(_) => break None,
+        }
+
+        let delay = if ended - started >= STATIC_SLOW_PROBE_THRESHOLD {
+            STATIC_POLL_SLOW_SLEEP
+        } else {
+            STATIC_POLL_PROMPT_SLEEP
         };
-        if tokio::time::Instant::now() >= deadline {
-            return Err(Error::Timeout(match last_error {
-                Some(e) => format!(
-                    "{machine_url} did not become reachable over the static relay within {}s \
-                     (last error: {e})",
-                    timeout.as_secs()
-                ),
-                None => format!(
-                    "{machine_url} did not become reachable over the static relay within {}s",
-                    timeout.as_secs()
-                ),
-            }));
+        if ended >= next_alive {
+            alive_checks += 1;
+            match timeout_at(deadline, alive()).await {
+                Ok(Ok(())) => next_alive = Instant::now() + STATIC_ALIVE_INTERVAL,
+                Ok(Err(error)) => break Some(("instance_dead", Err(error))),
+                Err(_) => break None,
+            }
         }
-        polls += 1;
-        if polls == 1 || polls.is_multiple_of(4) {
-            alive().await?;
-        }
-        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-        tokio::time::sleep(remaining.min(Duration::from_secs(2))).await;
-    }
+        sleep_until(deadline.min(ended + delay)).await;
+    };
+
+    let (outcome, result) = completed.unwrap_or_else(|| {
+        let suffix = last_error
+            .map(|e| format!(" (last error: {e})"))
+            .unwrap_or_default();
+        let error = Error::Timeout(format!(
+            "{machine_url} did not become reachable over the static relay within {}s{suffix}",
+            timeout.as_secs()
+        ));
+        ("timeout", Err(error))
+    });
+    let stage = if result.is_ok() {
+        "static_relay_first_observed_success"
+    } else {
+        "static_relay_wait_end"
+    };
+    tracing::info!(
+        stage,
+        provider,
+        machine,
+        attempts,
+        alive_checks,
+        outcome,
+        elapsed_ms = start.elapsed().as_millis() as u64,
+        "static relay readiness check finished"
+    );
+    result
 }
 
 #[cfg(test)]
@@ -649,5 +769,161 @@ mod tests {
             ConnectionRelay::for_optional(Some(&conn), Some(&default_relay)),
             Some(ConnectionRelay::Static { .. })
         ));
+    }
+
+    fn transient_probe_err() -> cua_spacesd_client::Error {
+        cua_spacesd_client::Error::SpacesdNotAvailable {
+            endpoint: "https://relay.secret.internal/m/cloud-test".into(),
+            reason: "HTTP 502 Bad Gateway: secret_backend_detail".into(),
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn static_retries_depend_on_probe_latency_and_stop_on_success() {
+        let start = tokio::time::Instant::now();
+        let mut attempts = Vec::new();
+        let mut checks = 0;
+        wait_static_online_with(
+            "aliyun-ecs",
+            "vm",
+            "https://relay.example/m/vm",
+            Duration::from_secs(10),
+            |_| {
+                attempts.push(start.elapsed().as_millis());
+                let attempt = attempts.len();
+                async move {
+                    match attempt {
+                        1 => tokio::time::sleep(Duration::from_millis(50)).await,
+                        2 => tokio::time::sleep(Duration::from_millis(1500)).await,
+                        _ => return Ok(()),
+                    }
+                    Err(transient_probe_err())
+                }
+            },
+            || {
+                checks += 1;
+                async {
+                    tokio::time::sleep(Duration::from_millis(200)).await;
+                    Ok(())
+                }
+            },
+        )
+        .await
+        .unwrap();
+        // The cloud check fits inside the first retry delay.
+        assert_eq!(attempts, [0, 1050, 4550]);
+        assert_eq!(checks, 1);
+        assert_eq!(start.elapsed().as_millis(), 4550);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn cloud_liveness_is_independent_of_probe_count_and_stops_at_deadline() {
+        for budget in [0, 20_000, 20_500] {
+            let start = tokio::time::Instant::now();
+            let mut probes = 0;
+            let mut checks = Vec::new();
+            let err = wait_static_online_with(
+                "aliyun-ecs",
+                "vm",
+                "https://relay.example/m/vm",
+                Duration::from_millis(budget),
+                |_| {
+                    probes += 1;
+                    async { Err(transient_probe_err()) }
+                },
+                || {
+                    checks.push(start.elapsed().as_secs());
+                    async { Ok(()) }
+                },
+            )
+            .await
+            .unwrap_err();
+            assert!(matches!(err, Error::Timeout(_)), "{err:?}");
+            assert_eq!(start.elapsed(), Duration::from_millis(budget));
+            assert_eq!(probes, budget.div_ceil(1000));
+            if budget == 0 {
+                assert!(checks.is_empty());
+            } else {
+                assert_eq!(checks, [0, 8, 16]);
+            }
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn static_authentication_and_dead_instances_fail_immediately() {
+        let start = tokio::time::Instant::now();
+        let auth = wait_static_online_with(
+            "aliyun-ecs",
+            "vm",
+            "https://relay.example/m/vm",
+            Duration::from_secs(30),
+            |_| async {
+                Err(cua_spacesd_client::Error::Unauthenticated(
+                    cua_spacesd_client::ErrorDetails {
+                        code: 16,
+                        message: "rejected".into(),
+                        metadata: Default::default(),
+                    },
+                ))
+            },
+            || async { panic!("authentication refusal must skip the cloud check") },
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(auth, Error::Cloud(ref m) if m.contains("static relay rejected environment token"))
+        );
+        let dead = wait_static_online_with(
+            "aliyun-ecs",
+            "vm",
+            "https://relay.example/m/vm",
+            Duration::from_secs(30),
+            |_| async { Err(transient_probe_err()) },
+            || async { Err(Error::Cloud("instance stopped".into())) },
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(dead, Error::Cloud(ref m) if m == "instance stopped"));
+        assert_eq!(start.elapsed(), Duration::ZERO);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn static_probe_and_cloud_check_share_one_deadline() {
+        for slow_cloud in [false, true] {
+            let start = tokio::time::Instant::now();
+            let mut budgets = Vec::new();
+            let err = wait_static_online_with(
+                "aliyun-ecs",
+                "vm",
+                "https://relay.example/m/vm",
+                Duration::from_millis(1500),
+                |remaining| {
+                    budgets.push(remaining.as_millis());
+                    let first = budgets.len() == 1;
+                    async move {
+                        if first {
+                            return Err(transient_probe_err());
+                        }
+                        tokio::time::sleep(Duration::from_secs(1)).await;
+                        Ok(())
+                    }
+                },
+                || async {
+                    if slow_cloud {
+                        std::future::pending::<()>().await;
+                    }
+                    Ok(())
+                },
+            )
+            .await
+            .unwrap_err();
+            assert!(matches!(err, Error::Timeout(_)), "{err:?}");
+            assert_eq!(start.elapsed().as_millis(), 1500);
+            if slow_cloud {
+                assert_eq!(budgets, [1500]);
+            } else {
+                assert_eq!(budgets, [1500, 500]);
+            }
+        }
     }
 }

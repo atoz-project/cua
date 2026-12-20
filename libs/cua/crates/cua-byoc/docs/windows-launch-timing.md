@@ -1,0 +1,53 @@
+# Timing a Windows BYOC launch
+
+On a connected Aliyun account with a Static Relay, run the CLI in embedded
+mode to see the current build's timings on stderr. Creating a VM incurs
+charges. Set a TTL and remove the sandbox after testing.
+
+```sh
+CUA_LOG=warn,cua_byoc=info cua --embedded sb create windows --on aliyun-ecs --runtime native --name boot-test --ttl 1800
+```
+
+When using a daemon, set the log filter on the daemon and read its logs.
+Group events by `machine`. Use elapsed times from the same clock for each
+interval. Client and guest UTC timestamps may differ due to clock skew.
+
+## Client measurements
+
+| Stage | Interpretation |
+| --- | --- |
+| `pre_launch` | Elapsed time since the provider began handling create. Includes `prepare_provision_ms` and `prepare_join_ms`. |
+| `run_instances_request`, `run_instances_response` | One ECS launch attempt per candidate zone. `network_ms` measures network preparation. Response `elapsed_ms` measures the API call, including internal retries. |
+| `provision` | Duration of the cloud provision call, including network work, launch attempts, and the follow-up metadata request. |
+| `static_relay_wait_start` | Start of the authenticated readiness check and its time budget. |
+| `static_relay_first_observed_success`, `static_relay_wait_end` | First successful authenticated `GetCapabilities` or failed wait. Includes elapsed time, probe attempts, cloud liveness checks and outcome. Polling can observe success after the guest joins. |
+| `create_complete` | Provider total on success or after rollback. `wait_online_ms` is present when provisioning succeeded. `rollback_ms` includes evidence collection on readiness failure. |
+
+A provider launch can fail during validation before it reaches these stages.
+Avoid adding nested durations together. For example, the ECS request time
+already contributes to `provision_ms`.
+
+## Guest measurements
+
+Read `C:\ProgramData\cua\logs\boot.log` inside the sandbox. The
+`[cua-win-boot]` lines record UTC time. UserData lines also include
+milliseconds since the PowerShell bootstrap started.
+
+- `userdata start` and `wts compiled` separate guest initialization and C# compilation.
+- `session probe start` gives the wait budget. `session probe done` gives the
+  outcome, attempt count and elapsed time. Bare images probe once. Prewarmed
+  images probe immediately, then sleep up to 500 ms between attempts for up to
+  42 seconds. One attempt means the retry interval contributed no delay.
+- `starting cua-spacesd in the active desktop session` precedes task dispatch.
+  The separate launcher writes `task start sid=…` just before running
+  `cua-spacesd join`. This marker is best effort. Check the process start time
+  if the log file was unavailable.
+
+Static Relay creation and resume share the same retry policy. Failed probes
+that take less than one second wait one second before retry. Slower failures
+wait two seconds. The cloud state check runs on the first failure and then at
+least eight seconds after the previous check finishes. It can overlap the
+retry delay. Account Relay keeps its own polling schedule.
+
+See the [cold-start comparison procedure](../../../../../tests/e2e/aliyun-ecs-byoc/README.md#comparing-windows-cold-starts)
+for fresh VM measurements, Windows event 6005 and cleanup.
