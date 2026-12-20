@@ -79,7 +79,12 @@ runs:
             --pattern "$ASSET" --dir "$tmp" --clobber
         fi
         mkdir -p "$DIR"
-        unzip -q -o "${tmp}/${ASSET}" -d "$DIR"
+        if command -v cygpath >/dev/null 2>&1; then
+          # Git Bash on Windows runners can lack unzip; System32 bsdtar reads zip archives.
+          "$(cygpath -u -S)/tar.exe" -xf "$(cygpath -w "${tmp}/${ASSET}")" -C "$DIR"
+        else
+          unzip -q -o "${tmp}/${ASSET}" -d "$DIR"
+        fi
         chmod +x "$DIR/bin/protoc"* 2>/dev/null || true
     - name: Add protoc to PATH
       shell: bash
