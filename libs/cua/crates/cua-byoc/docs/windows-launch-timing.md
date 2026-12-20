@@ -47,7 +47,11 @@ Static Relay creation and resume share the same retry policy. Failed probes
 that take less than one second wait one second before retry. Slower failures
 wait two seconds. The cloud state check runs on the first failure and then at
 least eight seconds after the previous check finishes. It can overlap the
-retry delay. Account Relay keeps its own polling schedule.
+retry delay. When creating a Windows VM on Aliyun with Static Relay, the first
+cloud check can see a temporary `stopped` state before the instance starts.
+This logs `alive_deferred` and continues probing for an authenticated reply.
+A later `stopped` result still fails the wait. Resume and Account Relay do
+not use this exception. Account Relay keeps its own polling schedule.
 
 See the [cold-start comparison procedure](../../../../../tests/e2e/aliyun-ecs-byoc/README.md#comparing-windows-cold-starts)
 for fresh VM measurements, Windows event 6005 and cleanup.
