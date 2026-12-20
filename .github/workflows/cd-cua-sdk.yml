@@ -696,6 +696,9 @@ jobs:
           else
             echo "::notice::$GITHUB_REPOSITORY is not trycua/cua: npm publish --dry-run (nothing reaches the registry)"
             flags+=(--dry-run)
+            # Fork staging versions (e.g. 0.31.906) can be lower than upstream npm latest (0.32.0+);
+            # npm refuses implicit latest even on --dry-run without an explicit dist-tag.
+            [[ "$VERSION" == *-* ]] || flags+=(--tag staging)
           fi
           # Native packages first. A version already on the registry (a
           # re-run) is skipped; any other failure stops before the root
