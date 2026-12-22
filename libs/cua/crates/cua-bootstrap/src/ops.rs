@@ -77,10 +77,18 @@ pub struct LaunchedSpacesdRecord {
 }
 
 /// One live `cua-spacesd.exe` candidate observed in the OS process table with
-/// full identity and parsed `join` arguments.
+/// full identity, parent-process provenance, and parsed `join` arguments.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LiveSpacesdProcess {
     pub identity: ProcessIdentity,
+    /// Parent process ID from the OS process snapshot (`th32ParentProcessID` on
+    /// Windows). Used solely to prove whether a short-lived helper child was
+    /// spawned by the validated `cua-spacesd join` target PID.
+    pub parent_pid: Option<u32>,
+    /// `true` only when the live command line was readable and contained solely
+    /// `argv[0]` matching `identity.exe_path` (no subcommand or arguments,
+    /// matching `cua-spacesd`'s `Isolation::current_exe` encoder probe child).
+    pub bare_exe_cmdline: bool,
     /// Parsed `join --machine-id <id>` from the live process command line.
     pub join_machine_id: Option<String>,
     /// Parsed `join --data-dir <dir>` from the live process command line.
@@ -99,6 +107,17 @@ pub enum SpacesdMatchOutcome {
     /// Exactly one live process matching exe, session, owner SID, `join --machine-id`,
     /// and `data-dir` (adoptable when a pre-marker crash left no recorded PID yet).
     AdoptedValid(LiveSpacesdProcess),
+    /// Exactly one validated `cua-spacesd join` target is running, overlapped
+    /// solely by bare-executable child helper process(es) spawned by that target
+    /// PID (e.g., `cua-spacesd`'s startup hardware encoder probe child).
+    ///
+    /// Callers must NOT adopt, mutate state, or relaunch on this snapshot; they
+    /// may wait boundedly for the helper child(ren) to exit and confirm a clean
+    /// single-process snapshot, failing closed if the overlap persists.
+    TransientHelperOverlap {
+        target: LiveSpacesdProcess,
+        helper_pids: Vec<u32>,
+    },
     /// A live `cua-spacesd` exists with mismatched exe, session, owner, mode, or machine ID.
     WrongIdentity { pid: u32, reason: &'static str },
     /// More than one `cua-spacesd` process is running (fail closed).
@@ -363,6 +382,18 @@ pub fn extract_spacesd_join_args(cmdline: &str) -> Option<(String, Option<String
     machine_id.filter(|m| !m.is_empty()).map(|m| (m, data_dir))
 }
 
+/// Returns `true` when `cmdline` invokes solely `exe_path` with no subcommand
+/// or flags (matching `cua-spacesd`'s `Isolation::current_exe` hardware encoder
+/// probe child, which spawns `std::env::current_exe()` with empty arguments).
+pub fn is_bare_exe_cmdline(cmdline: &str, exe_path: &str) -> bool {
+    let want = normalize_exe_path(exe_path);
+    if want.is_empty() {
+        return false;
+    }
+    let args = parse_windows_cmdline(cmdline);
+    args.len() == 1 && normalize_exe_path(&args[0]) == want
+}
+
 /// Normalizes Windows/Unix paths for case-insensitive identity comparison.
 pub fn normalize_exe_path(path: &str) -> String {
     let trimmed = path.trim();
@@ -370,32 +401,15 @@ pub fn normalize_exe_path(path: &str) -> String {
     stripped.replace('/', "\\").to_ascii_lowercase()
 }
 
-/// Validates observed live `cua-spacesd` processes against full executable path,
-/// session ID, owner SID, actual `join --machine-id` + `--data-dir`, and optional
-/// recorded durable `ProcessIdentity` (`pid` + `creation_time_100ns`).
-///
-/// Never treats matching process name alone as proof; fails closed on wrong
-/// identity or multiple instances.
-pub fn validate_live_spacesd(
-    candidates: &[LiveSpacesdProcess],
-    expected_exe: &Path,
+fn validate_single_spacesd(
+    cand: &LiveSpacesdProcess,
+    want_exe: &str,
     expected_session_id: Option<u32>,
     expected_owner_sid: Option<&str>,
     expected_machine_id: &str,
-    expected_data_dir: &Path,
+    want_data_dir: &str,
     recorded_identity: Option<&ProcessIdentity>,
 ) -> SpacesdMatchOutcome {
-    if candidates.is_empty() {
-        return SpacesdMatchOutcome::None;
-    }
-    if candidates.len() > 1 {
-        let mut pids: Vec<u32> = candidates.iter().map(|c| c.identity.pid).collect();
-        pids.sort_unstable();
-        return SpacesdMatchOutcome::MultipleInstances(pids);
-    }
-
-    let cand = &candidates[0];
-    let want_exe = normalize_exe_path(&expected_exe.to_string_lossy());
     if normalize_exe_path(&cand.identity.exe_path) != want_exe {
         return SpacesdMatchOutcome::WrongIdentity {
             pid: cand.identity.pid,
@@ -453,8 +467,7 @@ pub fn validate_live_spacesd(
     }
     match cand.join_data_dir.as_deref() {
         Some(actual_data) => {
-            let want_data = normalize_exe_path(&expected_data_dir.to_string_lossy());
-            if normalize_exe_path(actual_data) != want_data {
+            if normalize_exe_path(actual_data) != want_data_dir {
                 return SpacesdMatchOutcome::WrongIdentity {
                     pid: cand.identity.pid,
                     reason: "data_dir_mismatch",
@@ -492,6 +505,113 @@ pub fn validate_live_spacesd(
     }
 
     SpacesdMatchOutcome::AdoptedValid(cand.clone())
+}
+
+fn is_verified_child_helper(
+    helper: &LiveSpacesdProcess,
+    parent: &LiveSpacesdProcess,
+    want_exe: &str,
+) -> bool {
+    parent.identity.pid != 0
+        && helper.identity.pid != 0
+        && helper.identity.pid != parent.identity.pid
+        && normalize_exe_path(&helper.identity.exe_path) == want_exe
+        && helper.identity.session_id >= 1
+        && helper.identity.session_id == parent.identity.session_id
+        && helper
+            .identity
+            .owner_sid
+            .eq_ignore_ascii_case(&parent.identity.owner_sid)
+        && helper.identity.creation_time_100ns != 0
+        && helper.identity.creation_time_100ns >= parent.identity.creation_time_100ns
+        && helper.parent_pid == Some(parent.identity.pid)
+        && helper.bare_exe_cmdline
+        && helper.join_machine_id.is_none()
+        && helper.join_data_dir.is_none()
+}
+
+/// Validates observed live `cua-spacesd` processes against full executable path,
+/// session ID, owner SID, actual `join --machine-id` + `--data-dir`, and optional
+/// recorded durable `ProcessIdentity` (`pid` + `creation_time_100ns`).
+///
+/// Never treats matching process name alone as proof; fails closed on wrong
+/// identity or multiple instances. Only distinguishes a single validated target
+/// overlapped strictly by its own bare-executable child helper(s) as
+/// [`SpacesdMatchOutcome::TransientHelperOverlap`] so callers can wait boundedly
+/// for a clean single-process snapshot without adopting on an ambiguous view.
+pub fn validate_live_spacesd(
+    candidates: &[LiveSpacesdProcess],
+    expected_exe: &Path,
+    expected_session_id: Option<u32>,
+    expected_owner_sid: Option<&str>,
+    expected_machine_id: &str,
+    expected_data_dir: &Path,
+    recorded_identity: Option<&ProcessIdentity>,
+) -> SpacesdMatchOutcome {
+    if candidates.is_empty() {
+        return SpacesdMatchOutcome::None;
+    }
+
+    let want_exe = normalize_exe_path(&expected_exe.to_string_lossy());
+    let want_data_dir = normalize_exe_path(&expected_data_dir.to_string_lossy());
+
+    if candidates.len() == 1 {
+        return validate_single_spacesd(
+            &candidates[0],
+            &want_exe,
+            expected_session_id,
+            expected_owner_sid,
+            expected_machine_id,
+            &want_data_dir,
+            recorded_identity,
+        );
+    }
+
+    let mut all_pids: Vec<u32> = candidates.iter().map(|c| c.identity.pid).collect();
+    all_pids.sort_unstable();
+
+    let mut target_idx: Option<usize> = None;
+    for (idx, cand) in candidates.iter().enumerate() {
+        if matches!(
+            validate_single_spacesd(
+                cand,
+                &want_exe,
+                expected_session_id,
+                expected_owner_sid,
+                expected_machine_id,
+                &want_data_dir,
+                recorded_identity,
+            ),
+            SpacesdMatchOutcome::ExactMatch(_) | SpacesdMatchOutcome::AdoptedValid(_)
+        ) {
+            if target_idx.is_some() {
+                return SpacesdMatchOutcome::MultipleInstances(all_pids);
+            }
+            target_idx = Some(idx);
+        }
+    }
+
+    let Some(target_idx) = target_idx else {
+        return SpacesdMatchOutcome::MultipleInstances(all_pids);
+    };
+    let target = &candidates[target_idx];
+
+    let mut helper_pids = Vec::with_capacity(candidates.len() - 1);
+    for (idx, other) in candidates.iter().enumerate() {
+        if idx == target_idx {
+            continue;
+        }
+        if !is_verified_child_helper(other, target, &want_exe) {
+            return SpacesdMatchOutcome::MultipleInstances(all_pids);
+        }
+        helper_pids.push(other.identity.pid);
+    }
+    helper_pids.sort_unstable();
+
+    SpacesdMatchOutcome::TransientHelperOverlap {
+        target: target.clone(),
+        helper_pids,
+    }
 }
 
 /// Outcome of evaluating `C:\ProgramData\cua\expires`.

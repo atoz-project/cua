@@ -21,6 +21,7 @@
 //! - Task Scheduler 2.0 XML registration & execution via native `schtasks.exe`
 //! - Native `tscon.exe` and `shutdown.exe` execution
 
+use std::collections::BTreeSet;
 use std::ffi::{OsStr, OsString, c_void};
 use std::fs;
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
@@ -80,7 +81,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindow
 use crate::engine::SystemOps;
 use crate::ops::{
     BootstrapPaths, LiveSpacesdProcess, ProcessIdentity, SpacesdInvocation,
-    extract_spacesd_join_args,
+    extract_spacesd_join_args, is_bare_exe_cmdline,
 };
 use crate::session::{
     EXPECTED_SESSION_ACCOUNT, ExplorerCandidate, ForegroundDesktopInfo, LOCAL_ADMIN_SID,
@@ -99,12 +100,23 @@ const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
 const SE_GROUP_ENABLED: u32 = 0x0000_0004;
 const SE_GROUP_USE_FOR_DENY_ONLY: u32 = 0x0000_0010;
 const ERROR_SHUTDOWN_IS_SCHEDULED: i32 = 1190;
+const PROCESS_BASIC_INFORMATION_CLASS: u32 = 0;
 const PROCESS_COMMAND_LINE_INFORMATION: u32 = 60;
 const STATUS_BUFFER_TOO_SMALL: i32 = -1073741789; // 0xC0000023
 const STATUS_INFO_LENGTH_MISMATCH: i32 = -1073741820; // 0xC0000004
 
 /// Protected SDDL granting Full Access ONLY to `SYSTEM` (`SY`) and `Administrators` (`BA`).
 const SDDL_SYSTEM_ADMIN_ONLY: &str = "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)";
+
+#[repr(C)]
+struct ProcessBasicInformation {
+    exit_status: i32,
+    peb_base_address: *mut c_void,
+    affinity_mask: usize,
+    base_priority: i32,
+    unique_process_id: usize,
+    inherited_from_unique_process_id: usize,
+}
 
 #[repr(C)]
 struct UnicodeString {
@@ -222,17 +234,27 @@ impl SystemOps for WindowsPlatform {
 
     fn list_live_spacesd_processes(&self) -> Vec<LiveSpacesdProcess> {
         let mut found = Vec::new();
-        for (pid, exe_name) in enumerate_processes() {
-            if !exe_name.eq_ignore_ascii_case("cua-spacesd.exe") {
+        let mut seen_pids = BTreeSet::new();
+        for proc in enumerate_processes() {
+            if !proc.exe_name.eq_ignore_ascii_case("cua-spacesd.exe") {
                 continue;
             }
-            let Some(sid) = process_session_id(pid) else {
+            if !seen_pids.insert(proc.pid) {
                 continue;
+            }
+            let sid = match process_session_id(proc.pid) {
+                Some(sid) if sid < 1 => continue,
+                Some(sid) => sid,
+                None => {
+                    let err = std::io::Error::last_os_error().raw_os_error().unwrap_or(0) as u32;
+                    if err == ERROR_ACCESS_DENIED {
+                        found.push(inaccessible_spacesd_placeholder(proc.pid, 0));
+                    }
+                    continue;
+                }
             };
-            if sid < 1 {
-                continue;
-            }
-            if let Some(info) = inspect_live_spacesd_process(pid, sid) {
+            let snapshot_parent_pid = (proc.parent_pid != 0).then_some(proc.parent_pid);
+            if let Some(info) = inspect_live_spacesd_process(proc.pid, snapshot_parent_pid, sid) {
                 found.push(info);
             }
         }
@@ -812,7 +834,13 @@ fn query_wts_string(session_id: u32, info_class: i32) -> String {
     }
 }
 
-fn enumerate_processes() -> Vec<(u32, String)> {
+struct EnumeratedProcess {
+    pid: u32,
+    parent_pid: u32,
+    exe_name: String,
+}
+
+fn enumerate_processes() -> Vec<EnumeratedProcess> {
     let mut out = Vec::new();
     unsafe {
         let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
@@ -823,7 +851,11 @@ fn enumerate_processes() -> Vec<(u32, String)> {
         entry.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as u32;
         if Process32FirstW(snap, &mut entry) != 0 {
             loop {
-                out.push((entry.th32ProcessID, from_wide_slice(&entry.szExeFile)));
+                out.push(EnumeratedProcess {
+                    pid: entry.th32ProcessID,
+                    parent_pid: entry.th32ParentProcessID,
+                    exe_name: from_wide_slice(&entry.szExeFile),
+                });
                 if Process32NextW(snap, &mut entry) == 0 {
                     break;
                 }
@@ -849,20 +881,20 @@ fn enumerate_session_processes_and_explorers() -> (Vec<ExplorerCandidate>, Vec<S
 
     let mut explorers = Vec::new();
     let mut procs = Vec::new();
-    for (pid, exe_name) in enumerate_processes() {
-        let Some(sid) = process_session_id(pid) else {
+    for proc in enumerate_processes() {
+        let Some(sid) = process_session_id(proc.pid) else {
             continue;
         };
         if sid < 1 {
             continue;
         }
-        if exe_name.eq_ignore_ascii_case("explorer.exe")
-            && let Some(cand) = inspect_explorer_process(pid, sid, &expected_explorer)
+        if proc.exe_name.eq_ignore_ascii_case("explorer.exe")
+            && let Some(cand) = inspect_explorer_process(proc.pid, sid, &expected_explorer)
         {
             explorers.push(cand);
         }
-        if is_setup_check_exe(&exe_name) {
-            procs.push(inspect_session_process_info(pid, sid, exe_name));
+        if is_setup_check_exe(&proc.exe_name) {
+            procs.push(inspect_session_process_info(proc.pid, sid, proc.exe_name));
         }
     }
     (explorers, procs)
@@ -1007,12 +1039,69 @@ fn inspect_explorer_process(
     }
 }
 
-fn inspect_live_spacesd_process(pid: u32, session_id: u32) -> Option<LiveSpacesdProcess> {
+fn inaccessible_spacesd_placeholder(pid: u32, session_id: u32) -> LiveSpacesdProcess {
+    LiveSpacesdProcess {
+        identity: ProcessIdentity {
+            pid,
+            creation_time_100ns: 0,
+            exe_path: String::new(),
+            session_id,
+            owner_sid: String::new(),
+        },
+        parent_pid: None,
+        bare_exe_cmdline: false,
+        join_machine_id: None,
+        join_data_dir: None,
+    }
+}
+
+unsafe fn process_confirmed_exited(proc: HANDLE) -> bool {
+    let mut exit_code: u32 = 0;
+    unsafe { GetExitCodeProcess(proc, &mut exit_code) != 0 && exit_code != STILL_ACTIVE as u32 }
+}
+
+unsafe fn query_process_parent_pid(proc: HANDLE, expected_pid: u32) -> Option<u32> {
+    let mut info: ProcessBasicInformation = unsafe { std::mem::zeroed() };
+    let mut returned: u32 = 0;
+    let status = unsafe {
+        NtQueryInformationProcess(
+            proc,
+            PROCESS_BASIC_INFORMATION_CLASS,
+            (&mut info as *mut ProcessBasicInformation).cast(),
+            std::mem::size_of::<ProcessBasicInformation>() as u32,
+            &mut returned,
+        )
+    };
+    if status != 0 || info.unique_process_id != expected_pid as usize {
+        return None;
+    }
+    let ppid = u32::try_from(info.inherited_from_unique_process_id).ok()?;
+    (ppid != 0).then_some(ppid)
+}
+
+fn inspect_live_spacesd_process(
+    pid: u32,
+    snapshot_parent_pid: Option<u32>,
+    session_id: u32,
+) -> Option<LiveSpacesdProcess> {
     unsafe {
         let proc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
         if proc.is_null() {
+            let err = std::io::Error::last_os_error().raw_os_error().unwrap_or(0) as u32;
+            return (err == ERROR_ACCESS_DENIED)
+                .then(|| inaccessible_spacesd_placeholder(pid, session_id));
+        }
+        // Skip already-terminated processes whose handle is still open in a parent
+        // (e.g., an exited encoder-probe child before try_wait() reaps it).
+        if process_confirmed_exited(proc) {
+            CloseHandle(proc);
             return None;
         }
+        // Cross-check parent PID directly from the opened process handle against
+        // the ToolHelp32 snapshot so PID recycling between snapshot and OpenProcess
+        // cannot spoof parent provenance.
+        let handle_parent_pid = query_process_parent_pid(proc, pid);
+        let verified_parent_pid = handle_parent_pid.filter(|&hp| snapshot_parent_pid == Some(hp));
         let exe_path = query_full_image_name(proc);
         let creation_time_100ns = query_process_creation_time(proc);
         let cmdline = query_process_command_line(proc);
@@ -1025,8 +1114,18 @@ fn inspect_live_spacesd_process(pid: u32, session_id: u32) -> Option<LiveSpacesd
         } else {
             None
         };
+        // Re-check after reading PEB/cmdline so a process torn down mid-inspection
+        // is not reported as a live process with missing command-line metadata.
+        if process_confirmed_exited(proc) {
+            CloseHandle(proc);
+            return None;
+        }
         CloseHandle(proc);
 
+        let exe_path_str = exe_path.unwrap_or_default();
+        let bare_exe_cmdline = cmdline
+            .as_deref()
+            .is_some_and(|cmd| is_bare_exe_cmdline(cmd, &exe_path_str));
         let (join_machine_id, join_data_dir) = cmdline
             .as_deref()
             .and_then(extract_spacesd_join_args)
@@ -1037,10 +1136,12 @@ fn inspect_live_spacesd_process(pid: u32, session_id: u32) -> Option<LiveSpacesd
             identity: ProcessIdentity {
                 pid,
                 creation_time_100ns: creation_time_100ns.unwrap_or(0),
-                exe_path: exe_path.unwrap_or_default(),
+                exe_path: exe_path_str,
                 session_id,
                 owner_sid: owner_sid.unwrap_or_default(),
             },
+            parent_pid: verified_parent_pid,
+            bare_exe_cmdline,
             join_machine_id,
             join_data_dir,
         })

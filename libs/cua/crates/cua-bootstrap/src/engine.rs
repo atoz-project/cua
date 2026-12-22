@@ -518,7 +518,14 @@ pub fn run_launch_spacesd_with_budgets(
         }
     };
 
-    let mut spec = match verify_launch_gate(paths, current_session_id, sys, clock, &logger)? {
+    let mut spec = match verify_launch_gate(
+        paths,
+        current_session_id,
+        sys,
+        clock,
+        launch_budgets,
+        &logger,
+    )? {
         LaunchGateDecision::AlreadyRunning(identity) => return Ok(identity),
         LaunchGateDecision::ReadyToLaunch(spec) => spec,
     };
@@ -564,7 +571,14 @@ pub fn run_launch_spacesd_with_budgets(
         clock.sleep(launch_budgets.desktop_poll_interval.min(rem));
 
         // Re-check protected state, expiry, and live processes after each sleep.
-        spec = match verify_launch_gate(paths, current_session_id, sys, clock, &logger)? {
+        spec = match verify_launch_gate(
+            paths,
+            current_session_id,
+            sys,
+            clock,
+            launch_budgets,
+            &logger,
+        )? {
             LaunchGateDecision::AlreadyRunning(identity) => return Ok(identity),
             LaunchGateDecision::ReadyToLaunch(spec) => spec,
         };
@@ -572,7 +586,14 @@ pub fn run_launch_spacesd_with_budgets(
 
     // Final gate check immediately before spawning (catches expiry or state changes
     // right as the desktop cleared).
-    spec = match verify_launch_gate(paths, current_session_id, sys, clock, &logger)? {
+    spec = match verify_launch_gate(
+        paths,
+        current_session_id,
+        sys,
+        clock,
+        launch_budgets,
+        &logger,
+    )? {
         LaunchGateDecision::AlreadyRunning(identity) => return Ok(identity),
         LaunchGateDecision::ReadyToLaunch(spec) => spec,
     };
@@ -634,6 +655,7 @@ fn verify_launch_gate(
     current_session_id: u32,
     sys: &dyn SystemOps,
     clock: &dyn Clock,
+    launch_budgets: &LaunchBudgets,
     logger: &MilestoneLogger,
 ) -> Result<LaunchGateDecision, String> {
     reject_if_reparse_or_symlink(&paths.launch_spec_file())
@@ -732,69 +754,115 @@ fn verify_launch_gate(
     }
     let recorded_identity = state.spacesd_identity.as_ref().or(launcher_rec.as_ref());
 
-    let live = sys.list_live_spacesd_processes();
     let expected_exe = Path::new(&spec.spacesd_exe);
-    match validate_live_spacesd(
-        &live,
-        expected_exe,
-        Some(current_session_id),
-        Some(&spec.owner_sid),
-        &spec.machine_id,
-        &paths.spacesd_data_dir,
-        recorded_identity,
-    ) {
-        SpacesdMatchOutcome::ExactMatch(proc_info)
-        | SpacesdMatchOutcome::AdoptedValid(proc_info) => {
-            let _ = persist_launcher_record(paths, &spec.machine_id, &proc_info.identity);
-            logger.log(
-                now,
-                clock.monotonic_elapsed(),
-                "launch_spacesd_adopted_existing",
-                &[
-                    ("session_id", &current_session_id.to_string()),
-                    ("spacesd_pid", &proc_info.identity.pid.to_string()),
-                ],
-            );
-            Ok(LaunchGateDecision::AlreadyRunning(proc_info.identity))
+    let overlap_start = clock.monotonic_elapsed();
+    let overlap_poll = launch_budgets
+        .desktop_poll_interval
+        .max(Duration::from_millis(1));
+    let mut saw_helper_overlap = false;
+    loop {
+        let check_now = clock.now_unix();
+        if check_now >= spec.expires {
+            return Err("launch_expired".into());
         }
-        SpacesdMatchOutcome::WrongIdentity { pid, reason } => {
-            logger.log(
-                now,
-                clock.monotonic_elapsed(),
-                "launch_spacesd_wrong_identity",
-                &[("pid", &pid.to_string()), ("reason", reason)],
-            );
-            Err(format!("spacesd_wrong_identity:{reason}"))
-        }
-        SpacesdMatchOutcome::MultipleInstances(pids) => {
-            logger.log(
-                now,
-                clock.monotonic_elapsed(),
-                "launch_spacesd_multiple_instances",
-                &[("count", &pids.len().to_string())],
-            );
-            Err("multiple_spacesd_instances".into())
-        }
-        SpacesdMatchOutcome::None => {
-            if state.phase == BootstrapPhase::HandedOff {
+        let live = sys.list_live_spacesd_processes();
+        match validate_live_spacesd(
+            &live,
+            expected_exe,
+            Some(current_session_id),
+            Some(&spec.owner_sid),
+            &spec.machine_id,
+            &paths.spacesd_data_dir,
+            recorded_identity,
+        ) {
+            SpacesdMatchOutcome::ExactMatch(proc_info)
+            | SpacesdMatchOutcome::AdoptedValid(proc_info) => {
+                let done_now = clock.now_unix();
+                if done_now >= spec.expires {
+                    return Err("launch_expired".into());
+                }
+                let _ = persist_launcher_record(paths, &spec.machine_id, &proc_info.identity);
                 logger.log(
-                    now,
+                    done_now,
                     clock.monotonic_elapsed(),
-                    "launch_spacesd_refused_consumed_handoff",
-                    &[],
+                    "launch_spacesd_adopted_existing",
+                    &[
+                        ("session_id", &current_session_id.to_string()),
+                        ("spacesd_pid", &proc_info.identity.pid.to_string()),
+                    ],
                 );
-                return Err("launch_handed_off_already_consumed".into());
+                return Ok(LaunchGateDecision::AlreadyRunning(proc_info.identity));
             }
-            if state.spacesd_identity.is_some() || launcher_rec.is_some() {
+            SpacesdMatchOutcome::TransientHelperOverlap {
+                target,
+                helper_pids,
+            } => {
+                if !saw_helper_overlap {
+                    saw_helper_overlap = true;
+                    logger.log(
+                        check_now,
+                        clock.monotonic_elapsed(),
+                        "launch_spacesd_helper_overlap_wait",
+                        &[
+                            ("spacesd_pid", &target.identity.pid.to_string()),
+                            ("helper_count", &helper_pids.len().to_string()),
+                        ],
+                    );
+                }
+                let elapsed = clock.monotonic_elapsed().saturating_sub(overlap_start);
+                if elapsed >= launch_budgets.desktop_wait_budget {
+                    let total_count = helper_pids.len() + 1;
+                    logger.log(
+                        check_now,
+                        clock.monotonic_elapsed(),
+                        "launch_spacesd_multiple_instances",
+                        &[("count", &total_count.to_string())],
+                    );
+                    return Err("multiple_spacesd_instances".into());
+                }
+                let rem = launch_budgets.desktop_wait_budget.saturating_sub(elapsed);
+                clock.sleep(overlap_poll.min(rem));
+            }
+            SpacesdMatchOutcome::WrongIdentity { pid, reason } => {
                 logger.log(
-                    now,
+                    check_now,
                     clock.monotonic_elapsed(),
-                    "launch_spacesd_refused_exited_record",
-                    &[],
+                    "launch_spacesd_wrong_identity",
+                    &[("pid", &pid.to_string()), ("reason", reason)],
                 );
-                return Err("launch_already_consumed_exited".into());
+                return Err(format!("spacesd_wrong_identity:{reason}"));
             }
-            Ok(LaunchGateDecision::ReadyToLaunch(spec))
+            SpacesdMatchOutcome::MultipleInstances(pids) => {
+                logger.log(
+                    check_now,
+                    clock.monotonic_elapsed(),
+                    "launch_spacesd_multiple_instances",
+                    &[("count", &pids.len().to_string())],
+                );
+                return Err("multiple_spacesd_instances".into());
+            }
+            SpacesdMatchOutcome::None => {
+                if state.phase == BootstrapPhase::HandedOff {
+                    logger.log(
+                        check_now,
+                        clock.monotonic_elapsed(),
+                        "launch_spacesd_refused_consumed_handoff",
+                        &[],
+                    );
+                    return Err("launch_handed_off_already_consumed".into());
+                }
+                if state.spacesd_identity.is_some() || launcher_rec.is_some() || saw_helper_overlap
+                {
+                    logger.log(
+                        check_now,
+                        clock.monotonic_elapsed(),
+                        "launch_spacesd_refused_exited_record",
+                        &[],
+                    );
+                    return Err("launch_already_consumed_exited".into());
+                }
+                return Ok(LaunchGateDecision::ReadyToLaunch(spec));
+            }
         }
     }
 }
@@ -893,7 +961,15 @@ enum LiveCheck {
     Adopted(LiveSpacesdProcess),
 }
 
-fn check_live_spacesd(
+enum LiveSnapshot {
+    Resolved(LiveCheck),
+    TransientHelperOverlap {
+        target_pid: u32,
+        helper_count: usize,
+    },
+}
+
+fn check_live_spacesd_once(
     ctx: &RunContext<'_>,
     cfg: &Config,
     expected_session_id: Option<u32>,
@@ -901,7 +977,7 @@ fn check_live_spacesd(
     recorded_identity: Option<&ProcessIdentity>,
     event_prefix: &str,
     record_sticky_on_conflict: bool,
-) -> Result<LiveCheck, BootstrapError> {
+) -> Result<LiveSnapshot, BootstrapError> {
     let live = ctx.sys.list_live_spacesd_processes();
     match validate_live_spacesd(
         &live,
@@ -912,9 +988,16 @@ fn check_live_spacesd(
         &ctx.paths.spacesd_data_dir,
         recorded_identity,
     ) {
-        SpacesdMatchOutcome::None => Ok(LiveCheck::None),
-        SpacesdMatchOutcome::ExactMatch(p) => Ok(LiveCheck::Exact(p)),
-        SpacesdMatchOutcome::AdoptedValid(p) => Ok(LiveCheck::Adopted(p)),
+        SpacesdMatchOutcome::None => Ok(LiveSnapshot::Resolved(LiveCheck::None)),
+        SpacesdMatchOutcome::ExactMatch(p) => Ok(LiveSnapshot::Resolved(LiveCheck::Exact(p))),
+        SpacesdMatchOutcome::AdoptedValid(p) => Ok(LiveSnapshot::Resolved(LiveCheck::Adopted(p))),
+        SpacesdMatchOutcome::TransientHelperOverlap {
+            target,
+            helper_pids,
+        } => Ok(LiveSnapshot::TransientHelperOverlap {
+            target_pid: target.identity.pid,
+            helper_count: helper_pids.len(),
+        }),
         SpacesdMatchOutcome::WrongIdentity { pid, reason } => {
             if record_sticky_on_conflict {
                 record_rejection_under_lock(ctx, Some(cfg), reason);
@@ -938,6 +1021,86 @@ fn check_live_spacesd(
             Err(BootstrapError::PermanentRejection(
                 "multiple_spacesd_instances".into(),
             ))
+        }
+    }
+}
+
+fn check_live_spacesd(
+    ctx: &RunContext<'_>,
+    cfg: &Config,
+    expected_session_id: Option<u32>,
+    expected_owner_sid: Option<&str>,
+    recorded_identity: Option<&ProcessIdentity>,
+    event_prefix: &str,
+    record_sticky_on_conflict: bool,
+) -> Result<LiveCheck, BootstrapError> {
+    let start = ctx.clock.monotonic_elapsed();
+    let poll_interval = ctx
+        .budgets
+        .spacesd_spawn_poll_interval
+        .max(Duration::from_millis(1));
+    let mut logged_overlap = false;
+    loop {
+        if cfg.is_expired(ctx.clock.now_unix()) {
+            if record_sticky_on_conflict {
+                record_rejection_under_lock(ctx, Some(cfg), "expired");
+            }
+            ctx.log(&format!("{event_prefix}_expired"), &[]);
+            return Err(BootstrapError::PermanentRejection("expired".into()));
+        }
+        match check_live_spacesd_once(
+            ctx,
+            cfg,
+            expected_session_id,
+            expected_owner_sid,
+            recorded_identity,
+            event_prefix,
+            record_sticky_on_conflict,
+        )? {
+            LiveSnapshot::Resolved(resolved) => {
+                if cfg.is_expired(ctx.clock.now_unix()) {
+                    if record_sticky_on_conflict {
+                        record_rejection_under_lock(ctx, Some(cfg), "expired");
+                    }
+                    ctx.log(&format!("{event_prefix}_expired"), &[]);
+                    return Err(BootstrapError::PermanentRejection("expired".into()));
+                }
+                return Ok(resolved);
+            }
+            LiveSnapshot::TransientHelperOverlap {
+                target_pid,
+                helper_count,
+            } => {
+                if !logged_overlap {
+                    logged_overlap = true;
+                    ctx.log(
+                        &format!("{event_prefix}_helper_overlap_wait"),
+                        &[
+                            ("spacesd_pid", &target_pid.to_string()),
+                            ("helper_count", &helper_count.to_string()),
+                        ],
+                    );
+                }
+                let elapsed = ctx.clock.monotonic_elapsed().saturating_sub(start);
+                if elapsed >= ctx.budgets.spacesd_spawn_wait_budget {
+                    let total_count = helper_count + 1;
+                    if record_sticky_on_conflict {
+                        record_rejection_under_lock(ctx, Some(cfg), "multiple_spacesd_instances");
+                    }
+                    ctx.log(
+                        &format!("{event_prefix}_multiple_spacesd"),
+                        &[("count", &total_count.to_string())],
+                    );
+                    return Err(BootstrapError::PermanentRejection(
+                        "multiple_spacesd_instances".into(),
+                    ));
+                }
+                let rem = ctx
+                    .budgets
+                    .spacesd_spawn_wait_budget
+                    .saturating_sub(elapsed);
+                ctx.clock.sleep(poll_interval.min(rem));
+            }
         }
     }
 }
@@ -1065,9 +1228,11 @@ fn check_pre_write_conflicts(
     };
 
     // 4. Live process conflict/adoption check BEFORE any side effect.
+    // `_launcher_lock` is already held here, so pass `record_sticky_on_conflict = false`
+    // and write sticky rejection directly while holding both locks to avoid self-contention.
     let expected_sid = existing_state.and_then(|s| s.session_id);
     let expected_owner = existing_state.and_then(|s| s.session_sid.as_deref());
-    let live_outcome = check_live_spacesd(
+    let live_outcome = match check_live_spacesd(
         ctx,
         cfg,
         expected_sid,
@@ -1078,14 +1243,25 @@ fn check_pre_write_conflicts(
         } else {
             "prewrite"
         },
-        owns_existing_state,
-    )?;
+        false,
+    ) {
+        Ok(outcome) => outcome,
+        Err(err) => {
+            if owns_existing_state && let BootstrapError::PermanentRejection(ref msg) = err {
+                let reason = msg
+                    .strip_prefix("spacesd_wrong_identity:")
+                    .unwrap_or(msg.as_str());
+                write_rejection_state(ctx, Some(cfg), reason);
+            }
+            return Err(err);
+        }
+    };
 
     match live_outcome {
         LiveCheck::None => {
             if launcher_rec.is_some() {
                 if owns_existing_state {
-                    record_rejection_under_lock(ctx, Some(cfg), "handed_off_spacesd_exited");
+                    write_rejection_state(ctx, Some(cfg), "handed_off_spacesd_exited");
                 }
                 ctx.log("consumed_launcher_record_exited", &[]);
                 return Err(BootstrapError::PermanentRejection(
@@ -1548,13 +1724,22 @@ fn wait_for_validated_spacesd(
     session: &VerifiedSession,
 ) -> Result<ProcessIdentity, BootstrapError> {
     let start = ctx.clock.monotonic_elapsed();
+    let poll_interval = ctx
+        .budgets
+        .spacesd_spawn_poll_interval
+        .max(Duration::from_millis(1));
+    let mut logged_overlap = false;
     loop {
+        if cfg.is_expired(ctx.clock.now_unix()) {
+            ctx.log("spawn_wait_expired", &[]);
+            return Err(BootstrapError::PermanentRejection("expired".into()));
+        }
         let launcher_rec = read_launcher_record(&ctx.paths.launcher_record_file())
             .ok()
             .flatten()
             .filter(|r| r.machine_id == cfg.machine_id)
             .map(|r| r.identity);
-        match check_live_spacesd(
+        let helper_overlap_count = match check_live_spacesd_once(
             ctx,
             cfg,
             Some(session.session_id),
@@ -1563,13 +1748,47 @@ fn wait_for_validated_spacesd(
             "spawn_wait",
             false,
         )? {
-            LiveCheck::Exact(p) | LiveCheck::Adopted(p) => return Ok(p.identity),
-            LiveCheck::None => {}
-        }
+            LiveSnapshot::Resolved(LiveCheck::Exact(p) | LiveCheck::Adopted(p)) => {
+                if cfg.is_expired(ctx.clock.now_unix()) {
+                    ctx.log("spawn_wait_expired", &[]);
+                    return Err(BootstrapError::PermanentRejection("expired".into()));
+                }
+                return Ok(p.identity);
+            }
+            LiveSnapshot::Resolved(LiveCheck::None) => None,
+            LiveSnapshot::TransientHelperOverlap {
+                target_pid,
+                helper_count,
+            } => {
+                if !logged_overlap {
+                    logged_overlap = true;
+                    ctx.log(
+                        "spawn_wait_helper_overlap_wait",
+                        &[
+                            ("spacesd_pid", &target_pid.to_string()),
+                            ("helper_count", &helper_count.to_string()),
+                        ],
+                    );
+                }
+                Some(helper_count + 1)
+            }
+        };
 
+        if cfg.is_expired(ctx.clock.now_unix()) {
+            ctx.log("spawn_wait_expired", &[]);
+            return Err(BootstrapError::PermanentRejection("expired".into()));
+        }
         let elapsed = ctx.clock.monotonic_elapsed().saturating_sub(start);
-        if elapsed >= ctx.budgets.spacesd_spawn_wait_budget || cfg.is_expired(ctx.clock.now_unix())
-        {
+        if elapsed >= ctx.budgets.spacesd_spawn_wait_budget {
+            if let Some(total_count) = helper_overlap_count {
+                ctx.log(
+                    "spawn_wait_multiple_spacesd",
+                    &[("count", &total_count.to_string())],
+                );
+                return Err(BootstrapError::PermanentRejection(
+                    "multiple_spacesd_instances".into(),
+                ));
+            }
             return Err(BootstrapError::Transient(
                 "spacesd_process_did_not_start".into(),
             ));
@@ -1578,8 +1797,7 @@ fn wait_for_validated_spacesd(
             .budgets
             .spacesd_spawn_wait_budget
             .saturating_sub(elapsed);
-        ctx.clock
-            .sleep(ctx.budgets.spacesd_spawn_poll_interval.min(rem));
+        ctx.clock.sleep(poll_interval.min(rem));
     }
 }
 
@@ -1724,7 +1942,10 @@ fn record_sticky_rejection(ctx: &RunContext<'_>, cfg: Option<&Config>, reason: &
 fn record_rejection_under_lock(ctx: &RunContext<'_>, cfg: Option<&Config>, reason: &str) {
     // Serialize with any in-flight interactive launcher before flipping state to Rejected.
     let _launcher_lock = acquire_launcher_lock_if_present(ctx).ok().flatten();
+    write_rejection_state(ctx, cfg, reason);
+}
 
+fn write_rejection_state(ctx: &RunContext<'_>, cfg: Option<&Config>, reason: &str) {
     // Never overwrite an already-valid `HandedOff` state with a rejection from a bad caller.
     if let Ok(Some(existing)) = read_state(&ctx.paths.state_file())
         && existing.phase == BootstrapPhase::HandedOff

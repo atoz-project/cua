@@ -10,7 +10,7 @@ use std::collections::BTreeMap;
 use cua_bootstrap::ops::{
     BootstrapPaths, ExpireDecision, LaunchSpec, LiveSpacesdProcess, ProcessIdentity,
     SpacesdMatchOutcome, build_spacesd_invocation, compute_shutdown_delay_secs,
-    evaluate_expire_check, extract_spacesd_join_args, validate_live_spacesd,
+    evaluate_expire_check, extract_spacesd_join_args, is_bare_exe_cmdline, validate_live_spacesd,
 };
 use cua_bootstrap::session::{
     EXPECTED_SESSION_ACCOUNT, ExplorerCandidate, ForegroundDesktopInfo, LocalSessionContract,
@@ -677,6 +677,8 @@ fn process_identity_validation_rejects_name_only_wrong_identity_pid_reuse_and_mu
     };
     let good_proc = LiveSpacesdProcess {
         identity: good_id.clone(),
+        parent_pid: Some(1200),
+        bare_exe_cmdline: false,
         join_machine_id: Some("cloud-123".into()),
         join_data_dir: Some(r"C:\ProgramData\cua\spacesd\data".into()),
     };
@@ -828,5 +830,312 @@ fn process_identity_validation_rejects_name_only_wrong_identity_pid_reuse_and_mu
             None,
         ),
         SpacesdMatchOutcome::MultipleInstances(vec![4200, 4201])
+    );
+}
+
+#[test]
+fn bare_exe_cmdline_and_helper_overlap_validation_enforces_strict_provenance() {
+    let exe_str = r"C:\Program Files\Cua\spacesd\cua-spacesd.exe";
+    let exe = std::path::Path::new(exe_str);
+    let data = std::path::Path::new(r"C:\ProgramData\cua\spacesd\data");
+    let sid = "S-1-5-21-1-2-3-1001";
+
+    // Bare executable command line matching `Isolation::current_exe` (empty args).
+    assert!(is_bare_exe_cmdline(
+        r#""C:\Program Files\Cua\spacesd\cua-spacesd.exe""#,
+        exe_str
+    ));
+    assert!(is_bare_exe_cmdline(
+        r#""\\?\C:\Program Files\Cua\spacesd\cua-spacesd.exe"  "#,
+        exe_str
+    ));
+    assert!(!is_bare_exe_cmdline("", exe_str));
+    assert!(!is_bare_exe_cmdline(exe_str, ""));
+    assert!(!is_bare_exe_cmdline(
+        r#""C:\Program Files\Cua\spacesd\cua-spacesd.exe" serve"#,
+        exe_str
+    ));
+    assert!(!is_bare_exe_cmdline(
+        r#""C:\Program Files\Cua\spacesd\cua-spacesd.exe" join --machine-id cloud-123"#,
+        exe_str
+    ));
+    assert!(!is_bare_exe_cmdline(
+        r#""C:\Temp\cua-spacesd.exe""#,
+        exe_str
+    ));
+
+    let parent_id = ProcessIdentity {
+        pid: 4200,
+        creation_time_100ns: 133_800_000_000_000_000,
+        exe_path: exe_str.into(),
+        session_id: 1,
+        owner_sid: sid.into(),
+    };
+    let parent = LiveSpacesdProcess {
+        identity: parent_id.clone(),
+        parent_pid: Some(1200),
+        bare_exe_cmdline: false,
+        join_machine_id: Some("cloud-123".into()),
+        join_data_dir: Some(r"C:\ProgramData\cua\spacesd\data".into()),
+    };
+    let valid_helper = LiveSpacesdProcess {
+        identity: ProcessIdentity {
+            pid: 4205,
+            creation_time_100ns: parent_id.creation_time_100ns + 50,
+            exe_path: exe_str.into(),
+            session_id: 1,
+            owner_sid: sid.into(),
+        },
+        parent_pid: Some(4200),
+        bare_exe_cmdline: true,
+        join_machine_id: None,
+        join_data_dir: None,
+    };
+
+    // Valid target + verified bare child helper -> TransientHelperOverlap (never ExactMatch/AdoptedValid).
+    assert_eq!(
+        validate_live_spacesd(
+            &[parent.clone(), valid_helper.clone()],
+            exe,
+            Some(1),
+            Some(sid),
+            "cloud-123",
+            data,
+            Some(&parent_id),
+        ),
+        SpacesdMatchOutcome::TransientHelperOverlap {
+            target: parent.clone(),
+            helper_pids: vec![4205],
+        }
+    );
+    assert_eq!(
+        validate_live_spacesd(
+            &[valid_helper.clone(), parent.clone()],
+            exe,
+            Some(1),
+            Some(sid),
+            "cloud-123",
+            data,
+            None,
+        ),
+        SpacesdMatchOutcome::TransientHelperOverlap {
+            target: parent.clone(),
+            helper_pids: vec![4205],
+        }
+    );
+
+    // 1 parent + 6 simultaneous bare child helpers (matching all 6 compiled Windows codec probes) -> TransientHelperOverlap.
+    let mut six_helpers_snap = vec![parent.clone()];
+    for offset in 1..=6u32 {
+        let mut h = valid_helper.clone();
+        h.identity.pid = 4200 + offset;
+        // Include same-tick creation (offset == 1 -> equal creation_time_100ns) as well as later ticks.
+        h.identity.creation_time_100ns = parent_id.creation_time_100ns + u64::from(offset - 1);
+        six_helpers_snap.push(h);
+    }
+    assert_eq!(
+        validate_live_spacesd(
+            &six_helpers_snap,
+            exe,
+            Some(1),
+            Some(sid),
+            "cloud-123",
+            data,
+            Some(&parent_id),
+        ),
+        SpacesdMatchOutcome::TransientHelperOverlap {
+            target: parent.clone(),
+            helper_pids: vec![4201, 4202, 4203, 4204, 4205, 4206],
+        }
+    );
+
+    // 5 valid bare helpers + 1 inaccessible / unreadable sibling -> fails closed as MultipleInstances!
+    let mut mixed_with_inaccessible = six_helpers_snap[..6].to_vec();
+    mixed_with_inaccessible.push(LiveSpacesdProcess {
+        identity: ProcessIdentity {
+            pid: 4209,
+            creation_time_100ns: 0,
+            exe_path: String::new(),
+            session_id: 1,
+            owner_sid: String::new(),
+        },
+        parent_pid: Some(4200),
+        bare_exe_cmdline: false,
+        join_machine_id: None,
+        join_data_dir: None,
+    });
+    assert_eq!(
+        validate_live_spacesd(
+            &mixed_with_inaccessible,
+            exe,
+            Some(1),
+            Some(sid),
+            "cloud-123",
+            data,
+            Some(&parent_id),
+        ),
+        SpacesdMatchOutcome::MultipleInstances(vec![4200, 4201, 4202, 4203, 4204, 4205, 4209])
+    );
+
+    // Child running a subcommand (e.g. `serve` or `join`, including `restart()`) fails closed!
+    let mut subcommand_child = valid_helper.clone();
+    subcommand_child.bare_exe_cmdline = false;
+    assert_eq!(
+        validate_live_spacesd(
+            &[parent.clone(), subcommand_child],
+            exe,
+            Some(1),
+            Some(sid),
+            "cloud-123",
+            data,
+            Some(&parent_id),
+        ),
+        SpacesdMatchOutcome::MultipleInstances(vec![4200, 4205])
+    );
+
+    let mut restart_child = parent.clone();
+    restart_child.identity.pid = 4206;
+    restart_child.identity.creation_time_100ns += 50;
+    restart_child.parent_pid = Some(4200);
+    assert_eq!(
+        validate_live_spacesd(
+            &[parent.clone(), restart_child],
+            exe,
+            Some(1),
+            Some(sid),
+            "cloud-123",
+            data,
+            Some(&parent_id),
+        ),
+        SpacesdMatchOutcome::MultipleInstances(vec![4200, 4206])
+    );
+
+    // Unrelated parent (e.g. external bare `cua-spacesd.exe`, which defaults to `serve`) fails closed!
+    for bad_ppid in [None, Some(9999)] {
+        let mut unrelated = valid_helper.clone();
+        unrelated.parent_pid = bad_ppid;
+        assert_eq!(
+            validate_live_spacesd(
+                &[parent.clone(), unrelated],
+                exe,
+                Some(1),
+                Some(sid),
+                "cloud-123",
+                data,
+                Some(&parent_id),
+            ),
+            SpacesdMatchOutcome::MultipleInstances(vec![4200, 4205])
+        );
+    }
+
+    // PID-reuse spoof (creation_time earlier than parent, or zero) fails closed!
+    for bad_ct in [0, parent_id.creation_time_100ns - 1] {
+        let mut older = valid_helper.clone();
+        older.identity.creation_time_100ns = bad_ct;
+        assert_eq!(
+            validate_live_spacesd(
+                &[parent.clone(), older],
+                exe,
+                Some(1),
+                Some(sid),
+                "cloud-123",
+                data,
+                Some(&parent_id),
+            ),
+            SpacesdMatchOutcome::MultipleInstances(vec![4200, 4205])
+        );
+    }
+
+    // Foreign exe, wrong owner SID, or wrong session ID fails closed!
+    let mut foreign_exe = valid_helper.clone();
+    foreign_exe.identity.exe_path = r"C:\Temp\cua-spacesd.exe".into();
+    assert_eq!(
+        validate_live_spacesd(
+            &[parent.clone(), foreign_exe],
+            exe,
+            Some(1),
+            Some(sid),
+            "cloud-123",
+            data,
+            Some(&parent_id),
+        ),
+        SpacesdMatchOutcome::MultipleInstances(vec![4200, 4205])
+    );
+
+    let mut wrong_owner = valid_helper.clone();
+    wrong_owner.identity.owner_sid = "S-1-5-21-1-2-3-500".into();
+    assert_eq!(
+        validate_live_spacesd(
+            &[parent.clone(), wrong_owner],
+            exe,
+            Some(1),
+            Some(sid),
+            "cloud-123",
+            data,
+            Some(&parent_id),
+        ),
+        SpacesdMatchOutcome::MultipleInstances(vec![4200, 4205])
+    );
+
+    let mut wrong_session = valid_helper.clone();
+    wrong_session.identity.session_id = 2;
+    assert_eq!(
+        validate_live_spacesd(
+            &[parent.clone(), wrong_session],
+            exe,
+            Some(1),
+            Some(sid),
+            "cloud-123",
+            data,
+            Some(&parent_id),
+        ),
+        SpacesdMatchOutcome::MultipleInstances(vec![4200, 4205])
+    );
+
+    // Duplicate identical PID in candidates is never silently collapsed.
+    assert_eq!(
+        validate_live_spacesd(
+            &[parent.clone(), parent.clone()],
+            exe,
+            Some(1),
+            Some(sid),
+            "cloud-123",
+            data,
+            Some(&parent_id),
+        ),
+        SpacesdMatchOutcome::MultipleInstances(vec![4200, 4200])
+    );
+
+    // Recorded identity mismatch on parent still fails closed even with a bare child.
+    let mut wrong_rec = parent_id.clone();
+    wrong_rec.creation_time_100ns += 999;
+    assert_eq!(
+        validate_live_spacesd(
+            &[parent, valid_helper.clone()],
+            exe,
+            Some(1),
+            Some(sid),
+            "cloud-123",
+            data,
+            Some(&wrong_rec),
+        ),
+        SpacesdMatchOutcome::MultipleInstances(vec![4200, 4205])
+    );
+
+    // Orphaned bare child alone (parent crashed) fails closed as WrongIdentity.
+    assert_eq!(
+        validate_live_spacesd(
+            &[valid_helper],
+            exe,
+            Some(1),
+            Some(sid),
+            "cloud-123",
+            data,
+            None,
+        ),
+        SpacesdMatchOutcome::WrongIdentity {
+            pid: 4205,
+            reason: "missing_join_machine_id",
+        }
     );
 }
