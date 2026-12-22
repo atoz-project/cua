@@ -5,15 +5,16 @@
 //! `launch-spacesd` (zero resident wrapper, Session 1 foreground setup UI gate,
 //! durable process identity adoption), and CLI fail-closed adapter guardrails.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::path::Path;
 use std::process::Command;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use cua_bootstrap::engine::{
-    Clock, Entrypoint, SystemOps, run_expire_check, run_launch_spacesd, run_tscon_recover,
+    Clock, Entrypoint, LaunchBudgets, SystemOps, run_expire_check, run_launch_spacesd_with_budgets,
+    run_tscon_recover,
 };
 use cua_bootstrap::ops::{
     BootstrapPaths, ExpireDecision, LaunchSpec, LiveSpacesdProcess, ProcessIdentity,
@@ -30,10 +31,15 @@ use cua_bootstrap::state::{
 const NOW: u64 = 1_800_000_000;
 const USER_SID: &str = "S-1-5-21-1-2-3-1001";
 
-struct FixedClock(u64, Instant);
+struct FixedClock(AtomicU64, Instant);
+impl FixedClock {
+    fn new(now: u64) -> Self {
+        Self(AtomicU64::new(now), Instant::now())
+    }
+}
 impl Clock for FixedClock {
     fn now_unix(&self) -> u64 {
-        self.0
+        self.0.load(Ordering::Relaxed)
     }
     fn sleep(&self, d: Duration) {
         std::thread::sleep(d);
@@ -44,8 +50,27 @@ impl Clock for FixedClock {
 }
 
 struct MockProbe {
+    computer_name: Option<String>,
     disconnected: Vec<WtsSessionInfo>,
-    foreground: Option<ForegroundDesktopInfo>,
+    foregrounds: Mutex<VecDeque<Option<ForegroundDesktopInfo>>>,
+}
+
+impl MockProbe {
+    fn new(disconnected: Vec<WtsSessionInfo>, foreground: Option<ForegroundDesktopInfo>) -> Self {
+        Self {
+            computer_name: Some("WIN".into()),
+            disconnected,
+            foregrounds: Mutex::new(VecDeque::from([foreground])),
+        }
+    }
+
+    fn sequence(foregrounds: Vec<Option<ForegroundDesktopInfo>>) -> Self {
+        Self {
+            computer_name: Some("WIN".into()),
+            disconnected: Vec::new(),
+            foregrounds: Mutex::new(foregrounds.into()),
+        }
+    }
 }
 
 impl SessionProbe for MockProbe {
@@ -56,7 +81,23 @@ impl SessionProbe for MockProbe {
         self.disconnected.clone()
     }
     fn probe_foreground_desktop(&self) -> Option<ForegroundDesktopInfo> {
-        self.foreground.clone()
+        let mut q = self.foregrounds.lock().unwrap();
+        if q.len() > 1 {
+            q.pop_front().unwrap()
+        } else {
+            q.front().cloned().flatten()
+        }
+    }
+    fn local_computer_name(&self) -> Option<String> {
+        self.computer_name.clone()
+    }
+}
+
+fn fast_launch_budgets() -> LaunchBudgets {
+    LaunchBudgets {
+        lock_wait_budget: Duration::from_millis(500),
+        desktop_wait_budget: Duration::from_millis(120),
+        desktop_poll_interval: Duration::from_millis(10),
     }
 }
 
@@ -170,13 +211,13 @@ impl SystemOps for RecordingSys {
 }
 
 #[test]
-fn tscon_recover_uses_recorded_session_preference_and_ignores_session_0() {
+fn tscon_recover_uses_recorded_sandbox_session_and_skips_unrelated_accounts() {
     let dir = tempfile::tempdir().unwrap();
     let paths = BootstrapPaths::under_root(dir.path());
     write_state_atomic(
         &paths.state_file(),
         &BootstrapState {
-            machine_id: "cloud-1".into(),
+            machine_id: "cloud-0123456789abcdef".into(),
             config_sha256: "a".repeat(64),
             expires: NOW + 3600,
             provider: "aliyun-ecs".into(),
@@ -184,7 +225,7 @@ fn tscon_recover_uses_recorded_session_preference_and_ignores_session_0() {
             owner_entrypoint: Entrypoint::Early,
             owner_pid: 1,
             session_id: Some(2),
-            session_user: Some("cua".into()),
+            session_user: Some("sandbox".into()),
             session_sid: Some(USER_SID.into()),
             spacesd_pid: Some(9000),
             spacesd_identity: None,
@@ -196,8 +237,26 @@ fn tscon_recover_uses_recorded_session_preference_and_ignores_session_0() {
     )
     .unwrap();
 
-    let probe = MockProbe {
-        disconnected: vec![
+    // Only Administrator disconnected while recorded session is sandbox(2) -> must SKIP!
+    let admin_only = MockProbe::new(
+        vec![WtsSessionInfo {
+            session_id: 1,
+            state: WtsSessionState::Disconnected,
+            username: "Administrator".into(),
+            domain: "WIN".into(),
+        }],
+        None,
+    );
+    let sys = RecordingSys::new();
+    let clock = FixedClock::new(NOW);
+    assert_eq!(
+        run_tscon_recover(&paths, &admin_only, &sys, &clock).unwrap(),
+        None
+    );
+    assert!(sys.tscon_sids.lock().unwrap().is_empty());
+
+    let probe = MockProbe::new(
+        vec![
             WtsSessionInfo {
                 session_id: 0,
                 state: WtsSessionState::Disconnected,
@@ -207,20 +266,18 @@ fn tscon_recover_uses_recorded_session_preference_and_ignores_session_0() {
             WtsSessionInfo {
                 session_id: 1,
                 state: WtsSessionState::Disconnected,
-                username: "other".into(),
+                username: "Administrator".into(),
                 domain: "WIN".into(),
             },
             WtsSessionInfo {
                 session_id: 2,
                 state: WtsSessionState::Disconnected,
-                username: "cua".into(),
+                username: "sandbox".into(),
                 domain: "WIN".into(),
             },
         ],
-        foreground: None,
-    };
-    let sys = RecordingSys::new();
-    let clock = FixedClock(NOW, Instant::now());
+        None,
+    );
 
     let recovered = run_tscon_recover(&paths, &probe, &sys, &clock).unwrap();
     assert_eq!(recovered, Some(2));
@@ -235,14 +292,14 @@ fn expire_check_triggers_shutdown_only_at_or_past_deadline() {
     std::fs::write(&paths.expires_file, format!("{}\n", NOW + 60)).unwrap();
 
     let sys = RecordingSys::new();
-    let before = FixedClock(NOW, Instant::now());
+    let before = FixedClock::new(NOW);
     assert!(matches!(
         run_expire_check(&paths, &sys, &before).unwrap(),
         ExpireDecision::NotDue { .. }
     ));
     assert!(!sys.shutdown_called.load(Ordering::Relaxed));
 
-    let at_deadline = FixedClock(NOW + 60, Instant::now());
+    let at_deadline = FixedClock::new(NOW + 60);
     assert_eq!(
         run_expire_check(&paths, &sys, &at_deadline).unwrap(),
         ExpireDecision::Expired { expires: NOW + 60 }
@@ -250,37 +307,43 @@ fn expire_check_triggers_shutdown_only_at_or_past_deadline() {
     assert!(sys.shutdown_called.load(Ordering::Relaxed));
 }
 
-#[test]
-fn launch_spacesd_enforces_session1_foreground_gate_detached_spawn_and_adoption() {
-    let dir = tempfile::tempdir().unwrap();
-    let paths = BootstrapPaths::under_root(dir.path());
+fn stage_launch_gate(
+    paths: &BootstrapPaths,
+    phase: BootstrapPhase,
+    expires: u64,
+    machine_id: &str,
+    config_sha256: &str,
+) {
+    std::fs::create_dir_all(&paths.state_dir).unwrap();
     std::fs::create_dir_all(&paths.spacesd_data_dir).unwrap();
-    let sys = RecordingSys::new();
-    let clock = FixedClock(NOW, Instant::now());
-
-    let clean_fg = MockProbe {
-        disconnected: Vec::new(),
-        foreground: Some(ForegroundDesktopInfo {
-            input_desktop_name: Some("Default".into()),
-            foreground_process: Some(SessionProcessInfo {
-                pid: 1000,
-                session_id: 1,
-                exe_name: "explorer.exe".into(),
-                image_path: Some(r"C:\Windows\explorer.exe".into()),
-                package_full_name: None,
-                command_line: None,
-            }),
-        }),
-    };
-
-    // 1. Session 0 strictly refused.
-    let err = run_launch_spacesd(&paths, 0, &clean_fg, &sys, &clock).unwrap_err();
-    assert!(err.contains("Session >= 1"), "{err}");
-
-    // Stage LaunchSpec + extra-env.json.
+    std::fs::write(&paths.expires_file, format!("{expires}\n")).unwrap();
+    write_state_atomic(
+        &paths.state_file(),
+        &BootstrapState {
+            machine_id: machine_id.into(),
+            config_sha256: config_sha256.into(),
+            expires,
+            provider: "aliyun-ecs".into(),
+            phase,
+            owner_entrypoint: Entrypoint::Early,
+            owner_pid: 100,
+            session_id: Some(1),
+            session_user: Some("sandbox".into()),
+            session_sid: Some(USER_SID.into()),
+            spacesd_pid: None,
+            spacesd_identity: None,
+            ttl_scheduled: true,
+            takeover_reason: None,
+            rejection_reason: (phase == BootstrapPhase::Rejected).then(|| "prior_err".into()),
+            updated_at: NOW,
+        },
+    )
+    .unwrap();
     let spec = LaunchSpec {
         relay_url: "https://relay.example.com".into(),
-        machine_id: "cloud-xyz".into(),
+        machine_id: machine_id.into(),
+        config_sha256: config_sha256.into(),
+        expires,
         spacesd_exe: paths.spacesd_exe.to_string_lossy().into_owned(),
         expected_session_id: 1,
         owner_sid: USER_SID.into(),
@@ -292,13 +355,44 @@ fn launch_spacesd_enforces_session1_foreground_gate_detached_spawn_and_adoption(
     let extra = BTreeMap::from([
         ("APP_MODE", "verified"),
         ("CUA_DRIVER_POLICY_FILE", "blocked"),
+        ("CUA_SPACESD_TOKEN", "blocked_alias"),
     ]);
     std::fs::write(paths.extra_env_file(), serde_json::to_vec(&extra).unwrap()).unwrap();
+}
 
-    // 2. Blocking WWAHost foreground in Session 1 postpones without spawning!
-    let blocked_fg = MockProbe {
-        disconnected: Vec::new(),
-        foreground: Some(ForegroundDesktopInfo {
+#[test]
+fn launch_spacesd_enforces_state_expiry_consumed_handoff_and_retries_transient_desktop_blockers() {
+    let dir = tempfile::tempdir().unwrap();
+    let paths = BootstrapPaths::under_root(dir.path());
+    let sys = RecordingSys::new();
+    let clock = FixedClock::new(NOW);
+    let mid = "cloud-0123456789abcdef";
+    let sha = "b".repeat(64);
+    stage_launch_gate(&paths, BootstrapPhase::Staged, NOW + 3600, mid, &sha);
+
+    let clean_fg_info = ForegroundDesktopInfo {
+        input_desktop_name: Some("Default".into()),
+        foreground_process: Some(SessionProcessInfo {
+            pid: 1000,
+            session_id: 1,
+            exe_name: "explorer.exe".into(),
+            image_path: Some(r"C:\Windows\explorer.exe".into()),
+            package_full_name: None,
+            command_line: None,
+        }),
+    };
+    let clean_fg = MockProbe::new(Vec::new(), Some(clean_fg_info.clone()));
+
+    // 1. Session 0 strictly refused.
+    let err =
+        run_launch_spacesd_with_budgets(&paths, 0, &clean_fg, &sys, &clock, &fast_launch_budgets())
+            .unwrap_err();
+    assert!(err.contains("Session >= 1"), "{err}");
+
+    // 2. Persistent blocking WWAHost foreground in Session 1 postpones and fails after budget without spawning.
+    let blocked_fg = MockProbe::new(
+        Vec::new(),
+        Some(ForegroundDesktopInfo {
             input_desktop_name: Some("Default".into()),
             foreground_process: Some(SessionProcessInfo {
                 pid: 4500,
@@ -309,20 +403,54 @@ fn launch_spacesd_enforces_session1_foreground_gate_detached_spawn_and_adoption(
                 command_line: None,
             }),
         }),
-    };
-    let err = run_launch_spacesd(&paths, 1, &blocked_fg, &sys, &clock).unwrap_err();
+    );
+    let err = run_launch_spacesd_with_budgets(
+        &paths,
+        1,
+        &blocked_fg,
+        &sys,
+        &clock,
+        &fast_launch_budgets(),
+    )
+    .unwrap_err();
     assert!(err.contains("blocking_setup_ui"), "{err}");
     assert_eq!(sys.spawn_calls.load(Ordering::Relaxed), 0);
 
-    // 3. Clean desktop -> spawns DETACHED immediately, records durable ProcessIdentity, and exits!
-    let id = run_launch_spacesd(&paths, 1, &clean_fg, &sys, &clock).unwrap();
+    // 3. Transient unknown desktop -> WWAHost -> clean Default clears within budget and spawns ONCE!
+    let transient_fg = MockProbe::sequence(vec![
+        Some(ForegroundDesktopInfo {
+            input_desktop_name: None,
+            foreground_process: None,
+        }),
+        Some(ForegroundDesktopInfo {
+            input_desktop_name: Some("Default".into()),
+            foreground_process: Some(SessionProcessInfo {
+                pid: 4500,
+                session_id: 1,
+                exe_name: "WWAHost.exe".into(),
+                image_path: None,
+                package_full_name: Some("Microsoft.Windows.CloudExperienceHost_10.0".into()),
+                command_line: None,
+            }),
+        }),
+        Some(clean_fg_info.clone()),
+    ]);
+    let id = run_launch_spacesd_with_budgets(
+        &paths,
+        1,
+        &transient_fg,
+        &sys,
+        &clock,
+        &fast_launch_budgets(),
+    )
+    .unwrap();
     assert_eq!(id.pid, 5555);
     assert_eq!(sys.spawn_calls.load(Ordering::Relaxed), 1);
     let rec = read_launcher_record(&paths.launcher_record_file())
         .unwrap()
         .expect("durable spacesd-proc.json written");
     assert_eq!(rec.identity, id);
-    assert_eq!(rec.machine_id, "cloud-xyz");
+    assert_eq!(rec.machine_id, mid);
 
     let inv = sys.last_inv.lock().unwrap().clone().unwrap();
     assert_eq!(inv.args[0], "join");
@@ -331,11 +459,82 @@ fn launch_spacesd_enforces_session1_foreground_gate_detached_spawn_and_adoption(
         Some("verified")
     );
     assert!(!inv.set_env.contains_key("CUA_DRIVER_POLICY_FILE"));
+    assert!(!inv.set_env.contains_key("CUA_SPACESD_TOKEN"));
 
     // 4. Second invocation sees exact validated live process -> adopts and exits WITHOUT second spawn!
-    let id2 = run_launch_spacesd(&paths, 1, &clean_fg, &sys, &clock).unwrap();
+    let id2 =
+        run_launch_spacesd_with_budgets(&paths, 1, &clean_fg, &sys, &clock, &fast_launch_budgets())
+            .unwrap();
     assert_eq!(id2, id);
     assert_eq!(sys.spawn_calls.load(Ordering::Relaxed), 1);
+
+    // 5. After handed-off process EXITS, direct launcher trigger MUST refuse (never re-join!).
+    sys.live_spacesd.lock().unwrap().clear();
+    let err_exited =
+        run_launch_spacesd_with_budgets(&paths, 1, &clean_fg, &sys, &clock, &fast_launch_budgets())
+            .unwrap_err();
+    assert!(
+        err_exited.contains("already_consumed") || err_exited.contains("handed_off"),
+        "{err_exited}"
+    );
+    assert_eq!(sys.spawn_calls.load(Ordering::Relaxed), 1);
+
+    // 6. Rejected state refuses direct launcher trigger even with no launcher record.
+    let dir_rej = tempfile::tempdir().unwrap();
+    let paths_rej = BootstrapPaths::under_root(dir_rej.path());
+    stage_launch_gate(&paths_rej, BootstrapPhase::Rejected, NOW + 3600, mid, &sha);
+    let sys_rej = RecordingSys::new();
+    let err_rej = run_launch_spacesd_with_budgets(
+        &paths_rej,
+        1,
+        &clean_fg,
+        &sys_rej,
+        &clock,
+        &fast_launch_budgets(),
+    )
+    .unwrap_err();
+    assert!(
+        err_rej.contains("rejected") || err_rej.contains("rejection"),
+        "{err_rej}"
+    );
+    assert_eq!(sys_rej.spawn_calls.load(Ordering::Relaxed), 0);
+
+    // 7. Expired Staged state (42s past expires) refuses direct launcher trigger.
+    let dir_exp = tempfile::tempdir().unwrap();
+    let paths_exp = BootstrapPaths::under_root(dir_exp.path());
+    stage_launch_gate(&paths_exp, BootstrapPhase::Staged, NOW - 42, mid, &sha);
+    let sys_exp = RecordingSys::new();
+    let err_exp = run_launch_spacesd_with_budgets(
+        &paths_exp,
+        1,
+        &clean_fg,
+        &sys_exp,
+        &clock,
+        &fast_launch_budgets(),
+    )
+    .unwrap_err();
+    assert!(err_exp.contains("expired"), "{err_exp}");
+    assert_eq!(sys_exp.spawn_calls.load(Ordering::Relaxed), 0);
+
+    // 8. HandedOff state with exited process (even without spacesd-proc.json) refuses re-spawn.
+    let dir_ho = tempfile::tempdir().unwrap();
+    let paths_ho = BootstrapPaths::under_root(dir_ho.path());
+    stage_launch_gate(&paths_ho, BootstrapPhase::HandedOff, NOW + 3600, mid, &sha);
+    let sys_ho = RecordingSys::new();
+    let err_ho = run_launch_spacesd_with_budgets(
+        &paths_ho,
+        1,
+        &clean_fg,
+        &sys_ho,
+        &clock,
+        &fast_launch_budgets(),
+    )
+    .unwrap_err();
+    assert!(
+        err_ho.contains("handed_off") || err_ho.contains("consumed"),
+        "{err_ho}"
+    );
+    assert_eq!(sys_ho.spawn_calls.load(Ordering::Relaxed), 0);
 }
 
 #[test]

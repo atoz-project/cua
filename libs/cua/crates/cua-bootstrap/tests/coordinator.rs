@@ -46,7 +46,7 @@ fn sample_config() -> Config {
 fn verified_session() -> VerifiedSession {
     VerifiedSession {
         session_id: 1,
-        username: "cua".into(),
+        username: "sandbox".into(),
         domain: "WIN-HOST".into(),
         user_sid: USER_SID.into(),
         explorer_pid: 2222,
@@ -358,6 +358,55 @@ fn unconfigured_clone_exits_quietly_without_state_or_tasks() {
 }
 
 #[test]
+fn imds_channel_unavailable_405_does_not_poison_vminit_takeover() {
+    let dir = tempfile::tempdir().unwrap();
+    let paths = setup_paths(dir.path());
+    let cfg = sample_config();
+    let ud = cfg.user_data().unwrap();
+    let clock = TestClock::new(NOW);
+    let sys = FakeSystem::new(105, &paths, &cfg.machine_id);
+    let sessions = ScriptedSessions::always_ready();
+    let mut meta = ScriptedMetadata::new(vec![MetadataFetch::ChannelUnavailable(
+        "imds_token_unavailable_http_405".into(),
+    )]);
+
+    let err = run_early(
+        Adapter::AliyunEcs,
+        &paths,
+        &mut meta,
+        &sessions,
+        &sys,
+        &clock,
+        &fast_budgets(),
+    )
+    .unwrap_err();
+    assert!(
+        matches!(err, BootstrapError::Transient(_)),
+        "expected non-sticky Transient for IMDS channel unavailability, got {err:?}"
+    );
+    assert_eq!(
+        meta.calls, 1,
+        "must not retry or downgrade IMDSv2 after 405"
+    );
+    assert!(
+        read_state(&paths.state_file()).unwrap().is_none(),
+        "IMDS 405 must not write sticky Rejected state"
+    );
+
+    // Independent delivery via Vminit stdin with valid same-version config succeeds!
+    sys.pid.store(205, Ordering::Relaxed);
+    let out = run_vminit(&ud, &paths, &sessions, &sys, &clock, &fast_budgets())
+        .expect("vminit must take over cleanly after IMDS 405");
+    assert_eq!(
+        out,
+        BootstrapOutcome::HandedOff {
+            session_id: 1,
+            spacesd_pid: 9000,
+        }
+    );
+}
+
+#[test]
 fn early_postpones_on_blocking_setup_ui_then_hands_off_and_vminit_reuses() {
     let dir = tempfile::tempdir().unwrap();
     let paths = setup_paths(dir.path());
@@ -481,7 +530,7 @@ fn pre_marker_crash_adopts_validated_process_and_rejects_wrong_identity_or_multi
             owner_entrypoint: Entrypoint::Early,
             owner_pid: 555,
             session_id: Some(1),
-            session_user: Some("cua".into()),
+            session_user: Some("sandbox".into()),
             session_sid: Some(USER_SID.into()),
             spacesd_pid: None,
             spacesd_identity: None,
@@ -518,9 +567,17 @@ fn pre_marker_crash_adopts_validated_process_and_rejects_wrong_identity_or_multi
     assert_eq!(st.phase, BootstrapPhase::HandedOff);
     assert_eq!(st.spacesd_identity, Some(live_proc.identity));
 
-    // 2. Wrong-identity spacesd (different --machine-id) -> fails closed, never spawns duplicate!
+    // 2. Wrong-identity spacesd (different --machine-id) with NO state.json ->
+    // fails closed BEFORE overwriting existing relay-token, registering tasks, or scheduling shutdown!
     let dir2 = tempfile::tempdir().unwrap();
     let paths2 = setup_paths(dir2.path());
+    std::fs::create_dir_all(&paths2.spacesd_dir).unwrap();
+    std::fs::write(
+        paths2.relay_token_file(),
+        "existing_valid_relay_token_keep_me",
+    )
+    .unwrap();
+    std::fs::write(paths2.machine_id_file(), "cloud-wrong-instance").unwrap();
     let sys2 = FakeSystem::new(667, &paths2, &cfg.machine_id);
     let rogue = sys2.make_live_proc(8888, "cloud-wrong-instance");
     sys2.live_spacesd.lock().unwrap().push(rogue);
@@ -530,6 +587,38 @@ fn pre_marker_crash_adopts_validated_process_and_rejects_wrong_identity_or_multi
         "{err:?}"
     );
     assert_eq!(sys2.start_task_calls.load(Ordering::Relaxed), 0);
+    assert_eq!(sys2.register_task_calls.load(Ordering::Relaxed), 0);
+    assert!(sys2.ttl_delays.lock().unwrap().is_empty());
+    assert_eq!(
+        std::fs::read_to_string(paths2.relay_token_file()).unwrap(),
+        "existing_valid_relay_token_keep_me",
+        "conflicting live spacesd must never clobber existing relay-token"
+    );
+    assert!(
+        read_state(&paths2.state_file()).unwrap().is_none(),
+        "conflict with no prior state file must leave state untouched"
+    );
+
+    // 3. Even when machine-id file is absent, a live spacesd for another machine_id
+    // must still fail BEFORE clobbering existing relay-token!
+    let dir3 = tempfile::tempdir().unwrap();
+    let paths3 = setup_paths(dir3.path());
+    std::fs::create_dir_all(&paths3.spacesd_dir).unwrap();
+    std::fs::write(paths3.relay_token_file(), "existing_token_without_mid_file").unwrap();
+    let sys3 = FakeSystem::new(668, &paths3, &cfg.machine_id);
+    let rogue3 = sys3.make_live_proc(8889, "cloud-other-live-id");
+    sys3.live_spacesd.lock().unwrap().push(rogue3);
+    let err3 = run_vminit(&ud, &paths3, &sessions, &sys3, &clock, &fast_budgets()).unwrap_err();
+    assert!(
+        matches!(err3, BootstrapError::PermanentRejection(ref r) if r.contains("join_machine_id_mismatch")),
+        "{err3:?}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(paths3.relay_token_file()).unwrap(),
+        "existing_token_without_mid_file"
+    );
+    assert_eq!(sys3.register_task_calls.load(Ordering::Relaxed), 0);
+    assert!(sys3.ttl_delays.lock().unwrap().is_empty());
 }
 
 #[test]
@@ -581,89 +670,6 @@ fn simultaneous_early_and_vminit_triggers_serialize_to_single_executor() {
     let clock = Arc::new(TestClock::new(NOW));
     let sessions = Arc::new(ScriptedSessions::always_ready());
 
-    struct ArcSys(Arc<FakeSystem>);
-    impl SystemOps for ArcSys {
-        fn current_pid(&self) -> u32 {
-            self.0.current_pid()
-        }
-        fn current_user_sid(&self) -> Result<String, String> {
-            self.0.current_user_sid()
-        }
-        fn is_pid_alive(&self, pid: u32) -> bool {
-            self.0.is_pid_alive(pid)
-        }
-        fn list_live_spacesd_processes(&self) -> Vec<LiveSpacesdProcess> {
-            self.0.list_live_spacesd_processes()
-        }
-        fn ensure_secure_dir_system_only(&self, p: &Path) -> Result<(), String> {
-            self.0.ensure_secure_dir_system_only(p)
-        }
-        fn ensure_secure_spacesd_dirs(
-            &self,
-            a: &Path,
-            b: &Path,
-            c: &Path,
-            d: &str,
-        ) -> Result<(), String> {
-            self.0.ensure_secure_spacesd_dirs(a, b, c, d)
-        }
-        fn lock_system_only_file(&self, p: &Path) -> Result<(), String> {
-            self.0.lock_system_only_file(p)
-        }
-        fn apply_desktop_policy(&self) -> Result<(), String> {
-            self.0.apply_desktop_policy()
-        }
-        fn register_tasks(
-            &self,
-            p: &BootstrapPaths,
-            s: &VerifiedSession,
-            n: u64,
-        ) -> Result<(), String> {
-            self.0.register_tasks(p, s, n)
-        }
-        fn start_spacesd_task(&self) -> Result<(), String> {
-            self.0.start_spacesd_task()
-        }
-        fn spawn_spacesd_detached(
-            &self,
-            i: &SpacesdInvocation,
-            s: u32,
-            o: &str,
-        ) -> Result<ProcessIdentity, String> {
-            self.0.spawn_spacesd_detached(i, s, o)
-        }
-        fn schedule_ttl_shutdown(&self, d: u64) -> Result<(), String> {
-            self.0.schedule_ttl_shutdown(d)
-        }
-        fn run_tscon(&self, s: u32) -> Result<(), String> {
-            self.0.run_tscon(s)
-        }
-        fn shutdown_now(&self) -> Result<(), String> {
-            self.0.shutdown_now()
-        }
-    }
-    struct ArcClock(Arc<TestClock>);
-    impl Clock for ArcClock {
-        fn now_unix(&self) -> u64 {
-            self.0.now_unix()
-        }
-        fn sleep(&self, d: Duration) {
-            self.0.sleep(d)
-        }
-        fn monotonic_elapsed(&self) -> Duration {
-            self.0.monotonic_elapsed()
-        }
-    }
-    struct ArcSessions(Arc<ScriptedSessions>);
-    impl SessionProbe for ArcSessions {
-        fn probe_interactive(&self) -> SessionProbeOutcome {
-            self.0.probe_interactive()
-        }
-        fn disconnected_sessions(&self) -> Vec<WtsSessionInfo> {
-            self.0.disconnected_sessions()
-        }
-    }
-
     let p1 = paths.clone();
     let ud1 = ud.clone();
     let s1 = Arc::clone(&sys);
@@ -675,9 +681,9 @@ fn simultaneous_early_and_vminit_triggers_serialize_to_single_executor() {
             Adapter::AliyunEcs,
             &p1,
             &mut meta,
-            &ArcSessions(sess1),
-            &ArcSys(s1),
-            &ArcClock(c1),
+            sess1.as_ref(),
+            s1.as_ref(),
+            c1.as_ref(),
             &fast_budgets(),
         )
     });
@@ -691,9 +697,9 @@ fn simultaneous_early_and_vminit_triggers_serialize_to_single_executor() {
         run_vminit(
             &ud2,
             &p2,
-            &ArcSessions(sess2),
-            &ArcSys(s2),
-            &ArcClock(c2),
+            sess2.as_ref(),
+            s2.as_ref(),
+            c2.as_ref(),
             &fast_budgets(),
         )
     });
@@ -833,4 +839,230 @@ fn sticky_rejection_blocks_re_registration_and_symlinks_are_refused() {
         );
         assert!(std::fs::read_dir(decoy.path()).unwrap().next().is_none());
     }
+}
+
+#[test]
+fn interprocess_early_and_racing_launch_spacesd_produce_single_spawn_and_block_post_exit_relaunch()
+{
+    use cua_bootstrap::engine::{LaunchBudgets, run_launch_spacesd_with_budgets};
+    use cua_bootstrap::session::{ForegroundDesktopInfo, SessionProcessInfo};
+
+    struct InterprocessSystem {
+        inner: FakeSystem,
+        paths: BootstrapPaths,
+        clock: Arc<TestClock>,
+        spawn_count: AtomicU32,
+        launcher_handles: Mutex<Vec<thread::JoinHandle<Result<ProcessIdentity, String>>>>,
+    }
+
+    struct CleanFgProbe {
+        fg_calls: AtomicU32,
+    }
+
+    impl SessionProbe for CleanFgProbe {
+        fn probe_interactive(&self) -> SessionProbeOutcome {
+            SessionProbeOutcome::Ready(verified_session())
+        }
+        fn disconnected_sessions(&self) -> Vec<WtsSessionInfo> {
+            Vec::new()
+        }
+        fn probe_foreground_desktop(&self) -> Option<ForegroundDesktopInfo> {
+            // First probe returns transient unknown desktop; subsequent probes return clean Default.
+            if self.fg_calls.fetch_add(1, Ordering::Relaxed) == 0 {
+                Some(ForegroundDesktopInfo {
+                    input_desktop_name: None,
+                    foreground_process: None,
+                })
+            } else {
+                Some(ForegroundDesktopInfo {
+                    input_desktop_name: Some("Default".into()),
+                    foreground_process: Some(SessionProcessInfo {
+                        pid: 2222,
+                        session_id: 1,
+                        exe_name: "explorer.exe".into(),
+                        image_path: Some(r"C:\Windows\explorer.exe".into()),
+                        package_full_name: None,
+                        command_line: None,
+                    }),
+                })
+            }
+        }
+    }
+
+    struct SharedSys(Arc<InterprocessSystem>);
+    impl SystemOps for SharedSys {
+        fn current_pid(&self) -> u32 {
+            self.0.inner.current_pid()
+        }
+        fn current_user_sid(&self) -> Result<String, String> {
+            self.0.inner.current_user_sid()
+        }
+        fn is_pid_alive(&self, pid: u32) -> bool {
+            self.0.inner.is_pid_alive(pid)
+        }
+        fn list_live_spacesd_processes(&self) -> Vec<LiveSpacesdProcess> {
+            self.0.inner.list_live_spacesd_processes()
+        }
+        fn ensure_secure_dir_system_only(&self, p: &Path) -> Result<(), String> {
+            self.0.inner.ensure_secure_dir_system_only(p)
+        }
+        fn ensure_secure_spacesd_dirs(
+            &self,
+            a: &Path,
+            b: &Path,
+            c: &Path,
+            d: &str,
+        ) -> Result<(), String> {
+            self.0.inner.ensure_secure_spacesd_dirs(a, b, c, d)
+        }
+        fn lock_system_only_file(&self, p: &Path) -> Result<(), String> {
+            self.0.inner.lock_system_only_file(p)
+        }
+        fn apply_desktop_policy(&self) -> Result<(), String> {
+            self.0.inner.apply_desktop_policy()
+        }
+        fn register_tasks(
+            &self,
+            p: &BootstrapPaths,
+            s: &VerifiedSession,
+            n: u64,
+        ) -> Result<(), String> {
+            self.0.inner.register_tasks(p, s, n)
+        }
+        fn start_spacesd_task(&self) -> Result<(), String> {
+            // Spawn two racing interactive `launch-spacesd` threads while coordinator holds bootstrap.lock!
+            let lb = LaunchBudgets {
+                lock_wait_budget: Duration::from_secs(2),
+                desktop_wait_budget: Duration::from_millis(500),
+                desktop_poll_interval: Duration::from_millis(10),
+            };
+            for _ in 0..2 {
+                let sys_arc = Arc::clone(&self.0);
+                let p = self.0.paths.clone();
+                let clk = Arc::clone(&self.0.clock);
+                let lb_clone = lb.clone();
+                let handle = thread::spawn(move || {
+                    let probe = CleanFgProbe {
+                        fg_calls: AtomicU32::new(0),
+                    };
+                    run_launch_spacesd_with_budgets(
+                        &p,
+                        1,
+                        &probe,
+                        &SharedSys(sys_arc),
+                        clk.as_ref(),
+                        &lb_clone,
+                    )
+                });
+                self.0.launcher_handles.lock().unwrap().push(handle);
+            }
+            Ok(())
+        }
+        fn spawn_spacesd_detached(
+            &self,
+            inv: &SpacesdInvocation,
+            session_id: u32,
+            owner_sid: &str,
+        ) -> Result<ProcessIdentity, String> {
+            self.0.spawn_count.fetch_add(1, Ordering::Relaxed);
+            self.0
+                .inner
+                .spawn_spacesd_detached(inv, session_id, owner_sid)
+        }
+        fn schedule_ttl_shutdown(&self, d: u64) -> Result<(), String> {
+            self.0.inner.schedule_ttl_shutdown(d)
+        }
+        fn run_tscon(&self, s: u32) -> Result<(), String> {
+            self.0.inner.run_tscon(s)
+        }
+        fn shutdown_now(&self) -> Result<(), String> {
+            self.0.inner.shutdown_now()
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let paths = setup_paths(dir.path());
+    let cfg = sample_config();
+    let ud = cfg.user_data().unwrap();
+    let clock = Arc::new(TestClock::new(NOW));
+    let inter = Arc::new(InterprocessSystem {
+        inner: FakeSystem::new(700, &paths, &cfg.machine_id),
+        paths: paths.clone(),
+        clock: Arc::clone(&clock),
+        spawn_count: AtomicU32::new(0),
+        launcher_handles: Mutex::new(Vec::new()),
+    });
+    let shared = SharedSys(Arc::clone(&inter));
+    let sessions = ScriptedSessions::always_ready();
+    let mut meta = ScriptedMetadata::new(vec![MetadataFetch::Present(ud.clone())]);
+
+    let out = run_early(
+        Adapter::AliyunEcs,
+        &paths,
+        &mut meta,
+        &sessions,
+        &shared,
+        clock.as_ref(),
+        &fast_budgets(),
+    )
+    .expect(
+        "initial interprocess startup succeeds with racing launchers and transient unknown desktop",
+    );
+    assert_eq!(
+        out,
+        BootstrapOutcome::HandedOff {
+            session_id: 1,
+            spacesd_pid: 9000,
+        }
+    );
+
+    let handles: Vec<_> = inter.launcher_handles.lock().unwrap().drain(..).collect();
+    assert_eq!(handles.len(), 2);
+    for h in handles {
+        let id = h
+            .join()
+            .unwrap()
+            .expect("launcher thread succeeds or adopts");
+        assert_eq!(id.pid, 9000);
+    }
+    assert_eq!(
+        inter.spawn_count.load(Ordering::Relaxed),
+        1,
+        "racing launch-spacesd triggers must spawn strictly once"
+    );
+
+    // Once handed-off spacesd exits, BOTH direct launch-spacesd AND vminit refuse to relaunch!
+    inter.inner.live_spacesd.lock().unwrap().clear();
+    let clean_probe = CleanFgProbe {
+        fg_calls: AtomicU32::new(1),
+    };
+    let direct_err = run_launch_spacesd_with_budgets(
+        &paths,
+        1,
+        &clean_probe,
+        &shared,
+        clock.as_ref(),
+        &LaunchBudgets {
+            lock_wait_budget: Duration::from_millis(500),
+            desktop_wait_budget: Duration::from_millis(100),
+            desktop_poll_interval: Duration::from_millis(10),
+        },
+    )
+    .unwrap_err();
+    assert!(
+        direct_err.contains("handed_off") || direct_err.contains("consumed"),
+        "{direct_err}"
+    );
+    let vminit_err = run_vminit(
+        &ud,
+        &paths,
+        &sessions,
+        &shared,
+        clock.as_ref(),
+        &fast_budgets(),
+    )
+    .unwrap_err();
+    assert!(matches!(vminit_err, BootstrapError::PermanentRejection(_)));
+    assert_eq!(inter.spawn_count.load(Ordering::Relaxed), 1);
+    assert_no_secrets_leaked(&paths);
 }

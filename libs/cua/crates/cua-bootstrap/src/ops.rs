@@ -16,27 +16,42 @@ use crate::config::{
 /// Maximum `/t` seconds accepted by Windows `shutdown.exe` (10 years).
 pub const MAX_SHUTDOWN_TIMEOUT_SECS: u64 = 315_360_000;
 
-/// Environment variables always stripped before invoking `cua-spacesd`.
-pub const STRIPPED_DRIVER_ENV_VARS: &[&str] =
-    &["CUA_DRIVER_POLICY_FILE", "CUA_DRIVER_SESSION_POLICY_FILE"];
-
-/// Environment variables owned by the bootstrap join contract that user
-/// `extra-env.json` must never override.
-const RESERVED_JOIN_ENV_VARS: &[&str] = &[
+/// Environment variables always stripped before invoking `cua-spacesd` so
+/// inherited host/image settings (including `cua-spacesd`'s `CUA_SPACESD_*`
+/// and `CUA_GUESTD_*` promotion aliases) can never override per-instance files.
+pub const STRIPPED_DRIVER_ENV_VARS: &[&str] = &[
     "CUA_DRIVER_POLICY_FILE",
     "CUA_DRIVER_SESSION_POLICY_FILE",
     "CUA_ENV_TOKEN",
+    "CUA_SPACESD_TOKEN",
+    "CUA_GUESTD_TOKEN",
     "CUA_ENV_TOKEN_FILE",
+    "CUA_SPACESD_TOKEN_FILE",
+    "CUA_GUESTD_TOKEN_FILE",
     "CUA_RELAY_TOKEN",
     "CUA_RELAY_TOKEN_FILE",
     "CUA_ENV_RELAY_URL",
+    "CUA_SPACESD_RELAY_URL",
+    "CUA_GUESTD_RELAY_URL",
     "CUA_ENV_MACHINE_ID",
+    "CUA_SPACESD_MACHINE_ID",
+    "CUA_GUESTD_MACHINE_ID",
     "CUA_ENV_MACHINE_ID_FILE",
+    "CUA_SPACESD_MACHINE_ID_FILE",
+    "CUA_GUESTD_MACHINE_ID_FILE",
     "CUA_HOST_POLICY",
     "CUA_HOST_POLICY_JSON",
     "CUA_RELAY_JWKS",
     "CUA_RELAY_JWKS_JSON",
 ];
+
+/// Returns `true` if `key` is a reserved join/driver/token environment variable
+/// (including `CUA_SPACESD_*` / `CUA_GUESTD_*` promoted aliases).
+pub fn is_reserved_join_env_var(key: &str) -> bool {
+    STRIPPED_DRIVER_ENV_VARS
+        .iter()
+        .any(|reserved| reserved.eq_ignore_ascii_case(key))
+}
 
 /// Durable identity of a running `cua-spacesd.exe` process (immune to PID reuse
 /// and name-only spoofing).
@@ -187,6 +202,8 @@ impl BootstrapPaths {
 pub struct LaunchSpec {
     pub relay_url: String,
     pub machine_id: String,
+    pub config_sha256: String,
+    pub expires: u64,
     pub spacesd_exe: String,
     pub expected_session_id: u32,
     pub owner_sid: String,
@@ -238,10 +255,7 @@ pub fn build_spacesd_invocation(
 
     let mut set_env = BTreeMap::new();
     for (k, v) in extra_env {
-        if RESERVED_JOIN_ENV_VARS
-            .iter()
-            .any(|reserved| reserved.eq_ignore_ascii_case(k))
-        {
+        if is_reserved_join_env_var(k) {
             continue;
         }
         set_env.insert(k.clone(), v.clone());
@@ -402,6 +416,18 @@ pub fn validate_live_spacesd(
             reason: "session_id_mismatch",
         };
     }
+    if cand.identity.creation_time_100ns == 0 {
+        return SpacesdMatchOutcome::WrongIdentity {
+            pid: cand.identity.pid,
+            reason: "missing_creation_time",
+        };
+    }
+    if !crate::session::is_valid_user_sid(&cand.identity.owner_sid) {
+        return SpacesdMatchOutcome::WrongIdentity {
+            pid: cand.identity.pid,
+            reason: "invalid_owner_sid",
+        };
+    }
     if let Some(want_owner) = expected_owner_sid
         && !cand.identity.owner_sid.eq_ignore_ascii_case(want_owner)
     {
@@ -425,12 +451,20 @@ pub fn validate_live_spacesd(
             };
         }
     }
-    if let Some(actual_data) = cand.join_data_dir.as_deref() {
-        let want_data = normalize_exe_path(&expected_data_dir.to_string_lossy());
-        if normalize_exe_path(actual_data) != want_data {
+    match cand.join_data_dir.as_deref() {
+        Some(actual_data) => {
+            let want_data = normalize_exe_path(&expected_data_dir.to_string_lossy());
+            if normalize_exe_path(actual_data) != want_data {
+                return SpacesdMatchOutcome::WrongIdentity {
+                    pid: cand.identity.pid,
+                    reason: "data_dir_mismatch",
+                };
+            }
+        }
+        None => {
             return SpacesdMatchOutcome::WrongIdentity {
                 pid: cand.identity.pid,
-                reason: "data_dir_mismatch",
+                reason: "missing_join_data_dir",
             };
         }
     }
@@ -444,6 +478,17 @@ pub fn validate_live_spacesd(
         if exact {
             return SpacesdMatchOutcome::ExactMatch(cand.clone());
         }
+        let reason = if cand.identity.pid == rec.pid
+            && cand.identity.creation_time_100ns != rec.creation_time_100ns
+        {
+            "recorded_creation_time_mismatch"
+        } else {
+            "recorded_identity_mismatch"
+        };
+        return SpacesdMatchOutcome::WrongIdentity {
+            pid: cand.identity.pid,
+            reason,
+        };
     }
 
     SpacesdMatchOutcome::AdoptedValid(cand.clone())

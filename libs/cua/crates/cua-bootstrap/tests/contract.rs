@@ -341,3 +341,164 @@ fn fingerprint_tracks_every_immutable_field_without_leaking_secrets() {
     diff_env.env.insert("EXTRA".into(), "1".into());
     assert_ne!(fp, diff_env.fingerprint());
 }
+
+#[test]
+fn envelope_parser_rejects_unknown_envelope_versions_instead_of_treating_as_absent() {
+    let v2_envelope = "\
+[powershell]
+-----BEGIN CUA BOOTSTRAP V2-----
+sha256:0000000000000000000000000000000000000000000000000000000000000000
+e30=
+-----END CUA BOOTSTRAP V2-----
+";
+    assert!(
+        matches!(
+            Config::parse_user_data(v2_envelope),
+            Err(cua_bootstrap::ConfigError::UnsupportedVersion(2))
+        ),
+        "expected UnsupportedVersion(2), got {:?}",
+        Config::parse_user_data(v2_envelope)
+    );
+
+    let mismatched_envelope = "\
+-----BEGIN CUA BOOTSTRAP V1-----
+sha256:0000000000000000000000000000000000000000000000000000000000000000
+e30=
+-----END CUA BOOTSTRAP V2-----
+";
+    assert!(matches!(
+        Config::parse_user_data(mismatched_envelope),
+        Err(cua_bootstrap::ConfigError::MalformedEnvelope(_))
+    ));
+
+    let bad_ver_label = "\
+-----BEGIN CUA BOOTSTRAP Vfoo-----
+sha256:0000000000000000000000000000000000000000000000000000000000000000
+e30=
+-----END CUA BOOTSTRAP Vfoo-----
+";
+    assert!(matches!(
+        Config::parse_user_data(bad_ver_label),
+        Err(cua_bootstrap::ConfigError::MalformedEnvelope(_))
+    ));
+}
+
+#[test]
+fn machine_id_validation_matches_relay_and_spacesd_client_contract() {
+    for good in [
+        "0123abcd".to_string(),
+        "cloud-0123456789abcdef".to_string(),
+        "a".repeat(64),
+    ] {
+        let mut cfg = sample_config();
+        cfg.machine_id = good.clone();
+        cfg.validate()
+            .unwrap_or_else(|e| panic!("expected valid machine_id {good:?}, got {e:?}"));
+    }
+
+    for bad in [
+        "A._".to_string(),
+        "short".to_string(),
+        "1234567".to_string(),
+        "UPPERCASE1".to_string(),
+        "-leading-dash".to_string(),
+        "trailing-dash-".to_string(),
+        "has_underscore".to_string(),
+        "has.dot.123".to_string(),
+        "a".repeat(65),
+    ] {
+        let mut cfg = sample_config();
+        cfg.machine_id = bad.clone();
+        assert!(
+            matches!(
+                cfg.validate(),
+                Err(cua_bootstrap::ConfigError::InvalidMachineId(_))
+            ),
+            "expected InvalidMachineId for {bad:?}, got {:?}",
+            cfg.validate()
+        );
+    }
+}
+
+#[test]
+fn config_token_env_aliases_resolve_uniformly_and_reject_conflicts() {
+    // Single alias via CUA_SPACESD_TOKEN or CUA_GUESTD_TOKEN resolves cleanly.
+    for alias in [
+        "CUA_ENV_TOKEN",
+        "CUA_SPACESD_TOKEN",
+        "CUA_GUESTD_TOKEN",
+        "cua_spacesd_token",
+    ] {
+        let mut cfg = sample_config();
+        cfg.env.clear();
+        cfg.env.insert(alias.into(), "tok_single_123".into());
+        cfg.validate()
+            .unwrap_or_else(|e| panic!("single alias {alias} failed: {e:?}"));
+        assert_eq!(cfg.resolved_env_token().unwrap(), Some("tok_single_123"));
+    }
+
+    // Identical values across aliases are accepted.
+    let mut same = sample_config();
+    same.env.clear();
+    same.env.insert("CUA_ENV_TOKEN".into(), "same_tok".into());
+    same.env
+        .insert("CUA_SPACESD_TOKEN".into(), "same_tok".into());
+    same.validate().unwrap();
+    assert_eq!(same.resolved_env_token().unwrap(), Some("same_tok"));
+
+    // Conflicting values across aliases fail closed without echoing secrets.
+    let mut conflict = sample_config();
+    conflict.env.clear();
+    conflict
+        .env
+        .insert("CUA_ENV_TOKEN".into(), "SecretTokAlpha999".into());
+    conflict
+        .env
+        .insert("CUA_SPACESD_TOKEN".into(), "SecretTokBeta888".into());
+    let err = conflict.validate().unwrap_err();
+    assert!(matches!(err, cua_bootstrap::ConfigError::InvalidEnv(_)));
+    let msg = format!("{err} / {err:?}");
+    assert!(!msg.contains("SecretTokAlpha999") && !msg.contains("SecretTokBeta888"));
+
+    let mut guest_conflict = sample_config();
+    guest_conflict.env.clear();
+    guest_conflict
+        .env
+        .insert("CUA_ENV_TOKEN".into(), "tok_a".into());
+    guest_conflict
+        .env
+        .insert("CUA_GUESTD_TOKEN".into(), "tok_b".into());
+    assert!(matches!(
+        guest_conflict.validate(),
+        Err(cua_bootstrap::ConfigError::InvalidEnv(_))
+    ));
+}
+
+#[test]
+fn config_contains_secret_detects_raw_and_base64_encoded_values_in_all_fields() {
+    let secret = "FreshDeployPass!7788";
+    let secret_b64 = base64::Engine::encode(
+        &base64::engine::general_purpose::STANDARD,
+        secret.as_bytes(),
+    );
+
+    let clean = sample_config();
+    assert!(!clean.contains_secret(secret));
+    assert!(!clean.contains_secret(""));
+
+    let mut raw_in_env = sample_config();
+    raw_in_env
+        .env
+        .insert("DEPLOY_PW".into(), format!("prefix-{secret}-suffix"));
+    assert!(raw_in_env.contains_secret(secret));
+
+    let mut b64_in_env = sample_config();
+    b64_in_env
+        .env
+        .insert("DEPLOY_PW_B64".into(), secret_b64.clone());
+    assert!(b64_in_env.contains_secret(secret));
+
+    let mut b64_in_policy = sample_config();
+    b64_in_policy.policy_json = format!(r#"{{"note":"{secret_b64}"}}"#);
+    assert!(b64_in_policy.contains_secret(secret));
+}

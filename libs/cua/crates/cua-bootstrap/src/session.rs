@@ -22,11 +22,26 @@
 /// Well-known locale-free SID for `BUILTIN\Administrators`.
 pub const LOCAL_ADMIN_SID: &str = "S-1-5-32-544";
 
+/// Layer 2 Session Account mandated by ADR-0006 / #113 (local account only).
+pub const EXPECTED_SESSION_ACCOUNT: &str = "sandbox";
+
+/// Native local host and console contract required to authorize a Session Account.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LocalSessionContract {
+    /// Local NetBIOS/computer name (`GetComputerNameW`).
+    pub computer_name: String,
+    /// Exact local SAM SID of `<computer_name>\sandbox` (`LookupAccountNameW`).
+    pub sandbox_sid: String,
+    /// Active physical console session ID (`WTSGetActiveConsoleSessionId()`).
+    pub active_console_session_id: Option<u32>,
+}
+
 /// Registry snapshot of `Winlogon` auto-logon configuration (read-only).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct WinlogonHint {
     pub auto_admin_logon: bool,
     pub default_user_name: Option<String>,
+    pub default_domain_name: Option<String>,
 }
 
 /// Registry snapshot of Windows Setup / OOBE state (read-only).
@@ -137,6 +152,10 @@ pub trait SessionProbe {
     fn probe_foreground_desktop(&self) -> Option<ForegroundDesktopInfo> {
         None
     }
+    /// Local machine computer name used to reject domain accounts during recovery.
+    fn local_computer_name(&self) -> Option<String> {
+        None
+    }
 }
 
 /// Returns `true` if `user` is an OOBE, temporary, system, or machine account
@@ -179,8 +198,70 @@ pub fn is_valid_user_sid(sid: &str) -> bool {
             .all(|b| b.is_ascii_digit() || matches!(b, b'S' | b'-'))
 }
 
+/// Returns `true` when `sid` is a valid non-well-known local user SID
+/// (`S-1-5-21-<d1>-<d2>-<d3>-<rid>` with `rid >= 1000`, excluding built-in
+/// Deploy Account Administrator RID `500` and Guest RID `501`).
+pub fn is_valid_local_sandbox_sid(sid: &str) -> bool {
+    if !is_valid_user_sid(sid) {
+        return false;
+    }
+    let parts: Vec<&str> = sid.split('-').collect();
+    // S-1-5-21-<a1>-<a2>-<a3>-<rid> => 8 dash-separated components.
+    if parts.len() != 8 {
+        return false;
+    }
+    parts[7].parse::<u32>().is_ok_and(|rid| rid >= 1000)
+}
+
+fn split_domain_user(raw: &str) -> (Option<&str>, &str) {
+    let trimmed = raw.trim();
+    match trimmed.split_once('\\') {
+        Some((dom, user)) => (Some(dom.trim()), user.trim()),
+        None => (None, trimmed),
+    }
+}
+
+fn is_local_domain(domain: &str, computer_name: &str) -> bool {
+    let d = domain.trim();
+    let host = computer_name.trim();
+    !host.is_empty() && (d == "." || d.eq_ignore_ascii_case(host))
+}
+
+fn matches_local_sandbox_account(raw_user: &str, domain: &str, computer_name: &str) -> bool {
+    let (inline_dom, user) = split_domain_user(raw_user);
+    if !user.eq_ignore_ascii_case(EXPECTED_SESSION_ACCOUNT) {
+        return false;
+    }
+    if let Some(d) = inline_dom
+        && !d.is_empty()
+        && !is_local_domain(d, computer_name)
+    {
+        return false;
+    }
+    is_local_domain(domain, computer_name)
+}
+
+/// Single source of truth for process executable names inspected from Session 0
+/// and Session >= 1 to detect blocking Windows setup/OOBE/logon UIs.
+pub fn is_setup_check_exe(exe_name: &str) -> bool {
+    matches!(
+        exe_name.trim().to_ascii_lowercase().as_str(),
+        "wwahost.exe"
+            | "logonui.exe"
+            | "msoobe.exe"
+            | "firstlogonanim.exe"
+            | "oobe-ldr.exe"
+            | "setuphost.exe"
+            | "windeploy.exe"
+            | "useroobe.exe"
+            | "useroobebroker.exe"
+            | "cloudexperiencehost.exe"
+    )
+}
+
 /// Returns `Some(reason_code)` if a blocking Windows setup / OOBE / privacy /
-/// logon UI is active in `session_id`.
+/// logon UI is active in `session_id`, or if the input desktop cannot be confirmed
+/// as `"Default"` from within Session >= 1.
 ///
 /// Ordinary background Windows hosts (`RuntimeBroker.exe`, `ShellExperienceHost.exe`,
 /// `StartMenuExperienceHost.exe`, `SearchHost.exe`, `ApplicationFrameHost.exe`,
@@ -191,10 +272,10 @@ pub fn detect_blocking_setup_ui(
     foreground: Option<&ForegroundDesktopInfo>,
 ) -> Option<String> {
     if let Some(fg) = foreground {
-        if let Some(desk) = &fg.input_desktop_name
-            && !desk.eq_ignore_ascii_case("Default")
-        {
-            return Some("non_default_input_desktop".into());
+        match fg.input_desktop_name.as_deref().map(str::trim) {
+            Some(desk) if desk.eq_ignore_ascii_case("Default") => {}
+            Some("") | None => return Some("unknown_input_desktop".into()),
+            Some(_) => return Some("non_default_input_desktop".into()),
         }
         if let Some(proc_info) = &fg.foreground_process
             && let Some(reason) = classify_blocking_process(proc_info, true)
@@ -282,11 +363,16 @@ fn is_setup_package_name(pkg: &str) -> bool {
         || lower.contains(".oobe")
 }
 
-/// Evaluates WTS sessions, Explorer process tokens, and blocking setup UI
-/// indicators to pick the lowest qualifying interactive session (`SessionId >= 1`).
+/// Evaluates WTS sessions, Explorer process tokens, local `sandbox` SAM SID,
+/// active console target, and blocking setup UI indicators to select the
+/// verified Layer 2 Session Account (`<computer_name>\sandbox`).
+///
+/// Never falls back to `Administrator`, Deploy Account, domain accounts, or an
+/// arbitrary user when `Winlogon` auto-logon hints are absent.
 pub fn select_interactive_session(
     setup: &SetupState,
     winlogon: &WinlogonHint,
+    contract: Option<&LocalSessionContract>,
     sessions: &[WtsSessionInfo],
     explorers: &[ExplorerCandidate],
     session_processes: &[SessionProcessInfo],
@@ -296,38 +382,60 @@ pub fn select_interactive_session(
         return SessionProbeOutcome::OobeInProgress;
     }
 
-    let expected_session_user: Option<&str> = if winlogon.auto_admin_logon {
-        winlogon
-            .default_user_name
-            .as_deref()
-            .map(normalize_account_name)
-            .filter(|u| !is_excluded_account(u))
-    } else {
-        None
+    let Some(contract) = contract else {
+        return SessionProbeOutcome::NotReady("local_sandbox_account_unavailable".into());
+    };
+    let host = contract.computer_name.trim();
+    if host.is_empty() || !is_valid_local_sandbox_sid(&contract.sandbox_sid) {
+        return SessionProbeOutcome::NotReady("invalid_local_sandbox_contract".into());
+    }
+    let Some(console_sid) = contract
+        .active_console_session_id
+        .filter(|&id| id >= 1 && id != u32::MAX)
+    else {
+        return SessionProbeOutcome::NotReady("no_active_console_session".into());
     };
 
-    let mut active_sessions: Vec<&WtsSessionInfo> = sessions
-        .iter()
-        .filter(|s| s.session_id >= 1 && s.state == WtsSessionState::Active)
-        .collect();
-    active_sessions.sort_by_key(|s| s.session_id);
-
-    if active_sessions.is_empty() {
-        return SessionProbeOutcome::NotReady("no_active_interactive_session".into());
+    // If Winlogon auto-logon is configured, verify it does not point at a
+    // mismatched or domain account (never mutate Winlogon registry state).
+    if winlogon.auto_admin_logon {
+        if let Some(dom) = winlogon
+            .default_domain_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|d| !d.is_empty())
+            && !is_local_domain(dom, host)
+        {
+            return SessionProbeOutcome::NotReady("winlogon_domain_mismatch".into());
+        }
+        if let Some(raw_user) = winlogon.default_user_name.as_deref() {
+            let (inline_dom, user) = split_domain_user(raw_user);
+            if !user.eq_ignore_ascii_case(EXPECTED_SESSION_ACCOUNT)
+                || inline_dom.is_some_and(|d| !d.is_empty() && !is_local_domain(d, host))
+            {
+                return SessionProbeOutcome::NotReady("winlogon_session_account_mismatch".into());
+            }
+        }
     }
 
-    let mut last_reason = "no_qualified_explorer_in_active_session";
+    let console_sessions: Vec<&WtsSessionInfo> = sessions
+        .iter()
+        .filter(|s| s.session_id == console_sid && s.state == WtsSessionState::Active)
+        .collect();
+
+    if console_sessions.is_empty() {
+        return SessionProbeOutcome::NotReady("no_active_console_session".into());
+    }
+
+    let mut last_reason = "no_qualified_explorer_in_console_session";
     let mut blocked_reason: Option<String> = None;
-    for session in active_sessions {
-        let wts_user = normalize_account_name(&session.username);
-        if is_excluded_account(wts_user) {
+    for session in console_sessions {
+        if is_excluded_account(&session.username) {
             last_reason = "excluded_session_account";
             continue;
         }
-        if let Some(expected) = expected_session_user
-            && !wts_user.eq_ignore_ascii_case(expected)
-        {
-            last_reason = "session_account_mismatch";
+        if !matches_local_sandbox_account(&session.username, &session.domain, host) {
+            last_reason = "session_account_not_local_sandbox";
             continue;
         }
 
@@ -343,27 +451,22 @@ pub fn select_interactive_session(
         }
 
         for exp in candidates {
-            let exp_user = normalize_account_name(&exp.owner_username);
-            if is_excluded_account(exp_user) {
+            if is_excluded_account(&exp.owner_username) {
                 last_reason = "explorer_owner_excluded";
                 continue;
             }
-            if !exp_user.eq_ignore_ascii_case(wts_user) {
-                last_reason = "explorer_owner_mismatch";
+            if !matches_local_sandbox_account(&exp.owner_username, &exp.owner_domain, host) {
+                last_reason = "explorer_owner_not_local_sandbox";
                 continue;
             }
-            if !is_valid_user_sid(&exp.owner_sid) {
-                last_reason = "explorer_owner_invalid_sid";
+            if !is_valid_local_sandbox_sid(&exp.owner_sid)
+                || !exp.owner_sid.eq_ignore_ascii_case(&contract.sandbox_sid)
+            {
+                last_reason = "explorer_owner_sid_mismatch";
                 continue;
             }
             if !exp.is_local_admin {
                 last_reason = "explorer_owner_not_local_admin";
-                continue;
-            }
-            if let Some(expected) = expected_session_user
-                && !exp_user.eq_ignore_ascii_case(expected)
-            {
-                last_reason = "explorer_owner_session_account_mismatch";
                 continue;
             }
 
@@ -374,15 +477,10 @@ pub fn select_interactive_session(
                 break;
             }
 
-            let domain = if !exp.owner_domain.trim().is_empty() {
-                exp.owner_domain.trim().to_string()
-            } else {
-                session.domain.trim().to_string()
-            };
             return SessionProbeOutcome::Ready(VerifiedSession {
                 session_id: session.session_id,
-                username: exp_user.to_string(),
-                domain,
+                username: EXPECTED_SESSION_ACCOUNT.to_string(),
+                domain: host.to_string(),
                 user_sid: exp.owner_sid.clone(),
                 explorer_pid: exp.pid,
             });
@@ -396,43 +494,39 @@ pub fn select_interactive_session(
     }
 }
 
-/// Picks the target disconnected interactive session (`SessionId >= 1`) to
-/// reconnect to console via `tscon.exe`.
+/// Picks the recorded disconnected local `sandbox` session to reconnect to
+/// console via `tscon.exe`. Never falls back to an unrelated account or session
+/// when the recorded session cannot be found.
 pub fn select_disconnected_session(
     sessions: &[WtsSessionInfo],
+    local_computer_name: Option<&str>,
     preferred_sid: Option<u32>,
     preferred_user: Option<&str>,
 ) -> Option<u32> {
-    let mut disconnected: Vec<&WtsSessionInfo> = sessions
+    let pref_sid = preferred_sid.filter(|&id| id >= 1)?;
+    let pref_user = preferred_user?;
+    let (_, pref_name) = split_domain_user(pref_user);
+    if !pref_name.eq_ignore_ascii_case(EXPECTED_SESSION_ACCOUNT) {
+        return None;
+    }
+
+    sessions
         .iter()
-        .filter(|s| {
-            s.session_id >= 1
-                && s.state == WtsSessionState::Disconnected
-                && !is_excluded_account(&s.username)
+        .find(|s| {
+            if s.session_id != pref_sid || s.state != WtsSessionState::Disconnected {
+                return false;
+            }
+            if is_excluded_account(&s.username) {
+                return false;
+            }
+            match local_computer_name.map(str::trim).filter(|h| !h.is_empty()) {
+                Some(host) => matches_local_sandbox_account(&s.username, &s.domain, host),
+                None => {
+                    let (inline_dom, user) = split_domain_user(&s.username);
+                    user.eq_ignore_ascii_case(EXPECTED_SESSION_ACCOUNT)
+                        && inline_dom.is_none_or(|d| d.is_empty() || d == ".")
+                }
+            }
         })
-        .collect();
-    disconnected.sort_by_key(|s| s.session_id);
-
-    if let Some(pref_sid) = preferred_sid
-        && let Some(found) = disconnected.iter().find(|s| {
-            s.session_id == pref_sid
-                && preferred_user.is_none_or(|u| {
-                    normalize_account_name(&s.username)
-                        .eq_ignore_ascii_case(normalize_account_name(u))
-                })
-        })
-    {
-        return Some(found.session_id);
-    }
-
-    if let Some(pref_user) = preferred_user
-        && let Some(found) = disconnected.iter().find(|s| {
-            normalize_account_name(&s.username)
-                .eq_ignore_ascii_case(normalize_account_name(pref_user))
-        })
-    {
-        return Some(found.session_id);
-    }
-
-    disconnected.first().map(|s| s.session_id)
+        .map(|s| s.session_id)
 }

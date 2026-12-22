@@ -73,7 +73,12 @@ pub enum MetadataFetch {
     Absent,
     /// Network, timeout, 5xx, 429, or truncated-read failure safe to retry within budget.
     TransientError(String),
-    /// Non-retryable endpoint refusal (e.g. IMDSv2 rejected with 403/405 or oversized body).
+    /// IMDSv2 delivery channel is unavailable or unsupported on this endpoint
+    /// (e.g., HTTP 403/404/405 on token PUT or redirect). Stops early IMDS
+    /// retries without downgrading to IMDSv1 and without poisoning independent
+    /// delivery channels such as Vminit stdin.
+    ChannelUnavailable(String),
+    /// Non-retryable invalid payload from the endpoint (e.g. oversized or non-UTF-8 body).
     PermanentError(String),
 }
 
@@ -142,7 +147,9 @@ impl AliyunImdsClient {
             Ok(r) => r,
             Err(HttpErr::Transient(msg)) => return Err(MetadataFetch::TransientError(msg)),
             Err(HttpErr::TooLarge) => {
-                return Err(MetadataFetch::PermanentError("imds_token_too_large".into()));
+                return Err(MetadataFetch::ChannelUnavailable(
+                    "imds_token_too_large".into(),
+                ));
             }
         };
         match resp.status {
@@ -160,8 +167,8 @@ impl AliyunImdsClient {
                 "imds_token_http_{}",
                 resp.status
             ))),
-            403..=405 => Err(MetadataFetch::PermanentError(format!(
-                "imds_token_rejected_http_{}",
+            403..=405 => Err(MetadataFetch::ChannelUnavailable(format!(
+                "imds_token_unavailable_http_{}",
                 resp.status
             ))),
             status => Err(MetadataFetch::TransientError(format!(
@@ -238,9 +245,11 @@ impl MetadataSource for AliyunImdsClient {
                     continue;
                 }
                 401 => return MetadataFetch::TransientError("imds_userdata_http_401".into()),
-                403 => return MetadataFetch::PermanentError("imds_userdata_forbidden".into()),
+                403 => {
+                    return MetadataFetch::ChannelUnavailable("imds_userdata_forbidden".into());
+                }
                 300..=399 => {
-                    return MetadataFetch::PermanentError(format!(
+                    return MetadataFetch::ChannelUnavailable(format!(
                         "imds_redirect_forbidden_http_{}",
                         resp.status
                     ));

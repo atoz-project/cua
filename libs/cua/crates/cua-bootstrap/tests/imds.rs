@@ -228,16 +228,24 @@ fn imds_handles_chunked_encoding_401_refresh_and_transient_vs_permanent_errors()
         MetadataFetch::TransientError(_)
     ));
 
-    // HTTP 405 on token PUT -> PermanentError (no IMDSv1 downgrade!)
-    let (addr_405, _) = spawn_imds_server(vec![(
-        "PUT /latest/api/token HTTP/1.1",
-        "HTTP/1.1 405 Method Not Allowed\r\nContent-Length: 0\r\n\r\n".into(),
-    )]);
-    let mut client_405 = AliyunImdsClient::new(addr_405, Duration::from_secs(2));
-    assert!(matches!(
-        client_405.fetch_user_data(),
-        MetadataFetch::PermanentError(_)
-    ));
+    // HTTP 404 or 405 on token PUT -> ChannelUnavailable (no IMDSv1 downgrade, never poisons Vminit!)
+    for status_line in [
+        "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n",
+        "HTTP/1.1 405 Method Not Allowed\r\nContent-Length: 0\r\n\r\n",
+    ] {
+        let (addr_unavail, seen_unavail) =
+            spawn_imds_server(vec![("PUT /latest/api/token HTTP/1.1", status_line.into())]);
+        let mut client_unavail = AliyunImdsClient::new(addr_unavail, Duration::from_secs(2));
+        assert!(matches!(
+            client_unavail.fetch_user_data(),
+            MetadataFetch::ChannelUnavailable(_)
+        ));
+        assert_eq!(
+            seen_unavail.lock().unwrap().len(),
+            1,
+            "must never downgrade to IMDSv1 GET after token refusal"
+        );
+    }
 
     // Oversized body > 64 KiB -> PermanentError
     let huge = "X".repeat(70 * 1024);

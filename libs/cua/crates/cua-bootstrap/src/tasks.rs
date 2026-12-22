@@ -75,19 +75,17 @@ pub fn format_utc_iso8601(unix_secs: u64) -> String {
 
 /// Builds Task Scheduler 2.0 XML for `cua-spacesd` running interactively as
 /// the verified Session Account (`LogonType=InteractiveToken`, `HighestAvailable`).
+///
+/// Intentionally carries NO recurring `<LogonTrigger>` so an expired, rejected,
+/// or already-consumed handoff can never be re-dispatched on future logons;
+/// execution is triggered solely on demand by the bootstrap coordinator.
 pub fn spacesd_task_xml(bootstrap_exe: &str, session: &VerifiedSession) -> String {
     let cmd = xml_escape(bootstrap_exe);
     let principal_sid = xml_escape(&session.user_sid);
-    let trigger_user = xml_escape(&session.qualified_account());
     format!(
         r#"<?xml version="1.0" encoding="UTF-16"?>
 <Task version="1.2" xmlns="{TASK_XMLNS}">
-  <Triggers>
-    <LogonTrigger>
-      <Enabled>true</Enabled>
-      <UserId>{trigger_user}</UserId>
-    </LogonTrigger>
-  </Triggers>
+  <Triggers />
   <Principals>
     <Principal id="Author">
       <UserId>{principal_sid}</UserId>

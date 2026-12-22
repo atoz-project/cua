@@ -13,9 +13,10 @@ use cua_bootstrap::ops::{
     evaluate_expire_check, extract_spacesd_join_args, validate_live_spacesd,
 };
 use cua_bootstrap::session::{
-    ExplorerCandidate, ForegroundDesktopInfo, SessionProbeOutcome, SessionProcessInfo, SetupState,
-    VerifiedSession, WinlogonHint, WtsSessionInfo, WtsSessionState, detect_blocking_setup_ui,
-    select_disconnected_session, select_interactive_session,
+    EXPECTED_SESSION_ACCOUNT, ExplorerCandidate, ForegroundDesktopInfo, LocalSessionContract,
+    SessionProbeOutcome, SessionProcessInfo, SetupState, VerifiedSession, WinlogonHint,
+    WtsSessionInfo, WtsSessionState, detect_blocking_setup_ui, select_disconnected_session,
+    select_interactive_session,
 };
 use cua_bootstrap::tasks::{
     encode_utf16le_bom, expire_task_xml, format_utc_iso8601, spacesd_task_xml,
@@ -29,8 +30,16 @@ fn clean_setup() -> SetupState {
     }
 }
 
+fn sandbox_contract(console_sid: u32) -> LocalSessionContract {
+    LocalSessionContract {
+        computer_name: "WIN-HOST".into(),
+        sandbox_sid: "S-1-5-21-100-200-300-1001".into(),
+        active_console_session_id: Some(console_sid),
+    }
+}
+
 #[test]
-fn session_selector_rejects_session_0_oobe_defaultuser0_non_admin_and_owner_mismatch() {
+fn session_selector_enforces_local_sandbox_sid_console_and_rejects_administrator_or_domain() {
     let sessions = vec![
         WtsSessionInfo {
             session_id: 0,
@@ -53,10 +62,11 @@ fn session_selector_rejects_session_0_oobe_defaultuser0_non_admin_and_owner_mism
         WtsSessionInfo {
             session_id: 3,
             state: WtsSessionState::Active,
-            username: "cua".into(),
+            username: EXPECTED_SESSION_ACCOUNT.into(),
             domain: "WIN-HOST".into(),
         },
     ];
+    let contract = sandbox_contract(3);
 
     // OOBE in progress blocks everything.
     let oobe = SetupState {
@@ -66,7 +76,7 @@ fn session_selector_rejects_session_0_oobe_defaultuser0_non_admin_and_owner_mism
     let good_explorer = ExplorerCandidate {
         pid: 4000,
         session_id: 3,
-        owner_username: "cua".into(),
+        owner_username: EXPECTED_SESSION_ACCOUNT.into(),
         owner_domain: "WIN-HOST".into(),
         owner_sid: "S-1-5-21-100-200-300-1001".into(),
         is_local_admin: true,
@@ -75,6 +85,7 @@ fn session_selector_rejects_session_0_oobe_defaultuser0_non_admin_and_owner_mism
         select_interactive_session(
             &oobe,
             &WinlogonHint::default(),
+            Some(&contract),
             &sessions,
             std::slice::from_ref(&good_explorer),
             &[],
@@ -83,59 +94,8 @@ fn session_selector_rejects_session_0_oobe_defaultuser0_non_admin_and_owner_mism
         SessionProbeOutcome::OobeInProgress
     );
 
-    // defaultuser0 and non-admin and spoofed Explorer owner are all excluded.
-    let bad_explorers = vec![
-        ExplorerCandidate {
-            pid: 1000,
-            session_id: 0,
-            owner_username: "SYSTEM".into(),
-            owner_domain: "NT AUTHORITY".into(),
-            owner_sid: "S-1-5-18".into(),
-            is_local_admin: true,
-        },
-        ExplorerCandidate {
-            pid: 1001,
-            session_id: 1,
-            owner_username: "defaultuser0".into(),
-            owner_domain: "WIN-HOST".into(),
-            owner_sid: "S-1-5-21-100-200-300-1000".into(),
-            is_local_admin: true,
-        },
-        ExplorerCandidate {
-            pid: 1002,
-            session_id: 2,
-            owner_username: "standard".into(),
-            owner_domain: "WIN-HOST".into(),
-            owner_sid: "S-1-5-21-100-200-300-1002".into(),
-            is_local_admin: false,
-        },
-        // Wrong Explorer owner inside session 3 (Deploy Account Administrator instead of cua).
-        ExplorerCandidate {
-            pid: 1003,
-            session_id: 3,
-            owner_username: "Administrator".into(),
-            owner_domain: "WIN-HOST".into(),
-            owner_sid: "S-1-5-21-100-200-300-500".into(),
-            is_local_admin: true,
-        },
-    ];
-    assert!(matches!(
-        select_interactive_session(
-            &clean_setup(),
-            &WinlogonHint::default(),
-            &sessions,
-            &bad_explorers,
-            &[],
-            None,
-        ),
-        SessionProbeOutcome::NotReady(_)
-    ));
-
-    // When Winlogon pins Session Account `cua`, Deploy Account `Administrator` in Session 1 is rejected.
-    let winlogon_cua = WinlogonHint {
-        auto_admin_logon: true,
-        default_user_name: Some(r".\cua".into()),
-    };
+    // Missing Winlogon hint with ONLY Administrator in console Session 1 MUST NOT return Ready!
+    let admin_contract = sandbox_contract(1);
     let deploy_session = vec![WtsSessionInfo {
         session_id: 1,
         state: WtsSessionState::Active,
@@ -153,7 +113,8 @@ fn session_selector_rejects_session_0_oobe_defaultuser0_non_admin_and_owner_mism
     assert!(matches!(
         select_interactive_session(
             &clean_setup(),
-            &winlogon_cua,
+            &WinlogonHint::default(),
+            Some(&admin_contract),
             &deploy_session,
             &deploy_explorer,
             &[],
@@ -162,11 +123,124 @@ fn session_selector_rejects_session_0_oobe_defaultuser0_non_admin_and_owner_mism
         SessionProbeOutcome::NotReady(_)
     ));
 
-    // Matching Session Account `cua` with admin Explorer token succeeds.
+    // Domain account CORP\sandbox (same username, non-local domain / different SID) MUST be rejected!
+    let domain_session = vec![WtsSessionInfo {
+        session_id: 1,
+        state: WtsSessionState::Active,
+        username: "sandbox".into(),
+        domain: "CORP".into(),
+    }];
+    let domain_explorer = vec![ExplorerCandidate {
+        pid: 2001,
+        session_id: 1,
+        owner_username: "sandbox".into(),
+        owner_domain: "CORP".into(),
+        owner_sid: "S-1-5-21-999-888-777-1001".into(),
+        is_local_admin: true,
+    }];
+    assert!(matches!(
+        select_interactive_session(
+            &clean_setup(),
+            &WinlogonHint::default(),
+            Some(&admin_contract),
+            &domain_session,
+            &domain_explorer,
+            &[],
+            None,
+        ),
+        SessionProbeOutcome::NotReady(_)
+    ));
+
+    // Local sandbox in non-console session (console=1, sandbox=3) MUST be rejected!
+    assert!(matches!(
+        select_interactive_session(
+            &clean_setup(),
+            &WinlogonHint::default(),
+            Some(&sandbox_contract(1)),
+            &sessions,
+            std::slice::from_ref(&good_explorer),
+            &[],
+            None,
+        ),
+        SessionProbeOutcome::NotReady(_)
+    ));
+
+    // Missing local sandbox SID contract fails closed.
+    assert!(matches!(
+        select_interactive_session(
+            &clean_setup(),
+            &WinlogonHint::default(),
+            None,
+            &sessions,
+            std::slice::from_ref(&good_explorer),
+            &[],
+            None,
+        ),
+        SessionProbeOutcome::NotReady(_)
+    ));
+
+    // Wrong SID (even with local sandbox username and computer domain) fails closed.
+    let mut wrong_sid_explorer = good_explorer.clone();
+    wrong_sid_explorer.owner_sid = "S-1-5-21-100-200-300-1099".into();
+    assert!(matches!(
+        select_interactive_session(
+            &clean_setup(),
+            &WinlogonHint::default(),
+            Some(&contract),
+            &sessions,
+            &[wrong_sid_explorer],
+            &[],
+            None,
+        ),
+        SessionProbeOutcome::NotReady(_)
+    ));
+
+    // Non-admin local sandbox fails closed.
+    let mut non_admin_explorer = good_explorer.clone();
+    non_admin_explorer.is_local_admin = false;
+    assert!(matches!(
+        select_interactive_session(
+            &clean_setup(),
+            &WinlogonHint::default(),
+            Some(&contract),
+            &sessions,
+            &[non_admin_explorer],
+            &[],
+            None,
+        ),
+        SessionProbeOutcome::NotReady(_)
+    ));
+
+    // Winlogon configured to a foreign domain or Administrator rejects even if sandbox exists.
+    let bad_winlogon = WinlogonHint {
+        auto_admin_logon: true,
+        default_user_name: Some("Administrator".into()),
+        default_domain_name: Some("WIN-HOST".into()),
+    };
+    assert!(matches!(
+        select_interactive_session(
+            &clean_setup(),
+            &bad_winlogon,
+            Some(&contract),
+            &sessions,
+            std::slice::from_ref(&good_explorer),
+            &[],
+            None,
+        ),
+        SessionProbeOutcome::NotReady(_)
+    ));
+
+    // Exact local sandbox + matching SID + active console + admin Explorer succeeds.
+    let winlogon_sandbox = WinlogonHint {
+        auto_admin_logon: true,
+        default_user_name: Some(r".\sandbox".into()),
+        default_domain_name: Some("WIN-HOST".into()),
+    };
     assert_eq!(
         select_interactive_session(
             &clean_setup(),
-            &winlogon_cua,
+            &winlogon_sandbox,
+            Some(&contract),
             &sessions,
             std::slice::from_ref(&good_explorer),
             &[],
@@ -174,7 +248,7 @@ fn session_selector_rejects_session_0_oobe_defaultuser0_non_admin_and_owner_mism
         ),
         SessionProbeOutcome::Ready(VerifiedSession {
             session_id: 3,
-            username: "cua".into(),
+            username: "sandbox".into(),
             domain: "WIN-HOST".into(),
             user_sid: "S-1-5-21-100-200-300-1001".into(),
             explorer_pid: 4000,
@@ -199,6 +273,12 @@ fn oobe_and_wwahost_setup_ui_postpone_join_without_false_positives_on_background
         is_local_admin: true,
     }];
 
+    let contract = LocalSessionContract {
+        computer_name: "WIN-LTSC".into(),
+        sandbox_sid: "S-1-5-21-1-2-3-1001".into(),
+        active_console_session_id: Some(1),
+    };
+
     // Real preflight repro from oobe.txt: OOBEInProgress=0, Explorer present,
     // yet WWAHost hosting CloudExperienceHost privacy screen is running in Session 1.
     let wwahost_oobe = SessionProcessInfo {
@@ -218,6 +298,7 @@ fn oobe_and_wwahost_setup_ui_postpone_join_without_false_positives_on_background
         select_interactive_session(
             &clean_setup(),
             &WinlogonHint::default(),
+            Some(&contract),
             &sessions,
             &explorers,
             std::slice::from_ref(&wwahost_oobe),
@@ -239,6 +320,7 @@ fn oobe_and_wwahost_setup_ui_postpone_join_without_false_positives_on_background
         select_interactive_session(
             &clean_setup(),
             &WinlogonHint::default(),
+            Some(&contract),
             &sessions,
             &explorers,
             &[logon_ui],
@@ -246,6 +328,16 @@ fn oobe_and_wwahost_setup_ui_postpone_join_without_false_positives_on_background
         ),
         SessionProbeOutcome::BlockingSetupUi(_)
     ));
+
+    // Unknown / unavailable input desktop name (e.g., OpenInputDesktop failed) MUST wait, not allow!
+    let fg_unknown_desk = ForegroundDesktopInfo {
+        input_desktop_name: None,
+        foreground_process: None,
+    };
+    assert_eq!(
+        detect_blocking_setup_ui(1, &[], Some(&fg_unknown_desk)).as_deref(),
+        Some("unknown_input_desktop")
+    );
 
     // Session 1 foreground check catches Winlogon desktop OR foreground WWAHost.
     let fg_winlogon = ForegroundDesktopInfo {
@@ -318,6 +410,7 @@ fn oobe_and_wwahost_setup_ui_postpone_join_without_false_positives_on_background
         select_interactive_session(
             &clean_setup(),
             &WinlogonHint::default(),
+            Some(&contract),
             &sessions,
             &explorers,
             &benign_hosts,
@@ -328,7 +421,7 @@ fn oobe_and_wwahost_setup_ui_postpone_join_without_false_positives_on_background
 }
 
 #[test]
-fn tscon_selector_picks_preferred_disconnected_interactive_session() {
+fn tscon_selector_only_reconnects_recorded_local_sandbox_session_and_never_falls_back() {
     let sessions = vec![
         WtsSessionInfo {
             session_id: 0,
@@ -339,29 +432,43 @@ fn tscon_selector_picks_preferred_disconnected_interactive_session() {
         WtsSessionInfo {
             session_id: 1,
             state: WtsSessionState::Disconnected,
-            username: "defaultuser0".into(),
+            username: "Administrator".into(),
             domain: "WIN".into(),
         },
         WtsSessionInfo {
             session_id: 2,
             state: WtsSessionState::Disconnected,
-            username: "cua".into(),
+            username: "sandbox".into(),
             domain: "WIN".into(),
         },
         WtsSessionInfo {
             session_id: 3,
-            state: WtsSessionState::Active,
-            username: "other".into(),
-            domain: "WIN".into(),
+            state: WtsSessionState::Disconnected,
+            username: "sandbox".into(),
+            domain: "CORP".into(),
         },
     ];
+    // Matches exact recorded local sandbox session.
     assert_eq!(
-        select_disconnected_session(&sessions, Some(2), Some("cua")),
+        select_disconnected_session(&sessions, Some("WIN"), Some(2), Some("sandbox")),
         Some(2)
     );
-    assert_eq!(select_disconnected_session(&sessions, None, None), Some(2));
+    // Recorded session 2 not disconnected -> skips instead of picking Administrator (1) or domain sandbox (3).
     assert_eq!(
-        select_disconnected_session(&sessions[..2], None, None),
+        select_disconnected_session(&sessions[..2], Some("WIN"), Some(2), Some("sandbox")),
+        None
+    );
+    assert_eq!(
+        select_disconnected_session(&sessions, Some("WIN"), Some(3), Some("sandbox")),
+        None
+    );
+    // Missing recorded session or non-sandbox preferred user never falls back to arbitrary account.
+    assert_eq!(
+        select_disconnected_session(&sessions, Some("WIN"), None, None),
+        None
+    );
+    assert_eq!(
+        select_disconnected_session(&sessions, Some("WIN"), Some(1), Some("Administrator")),
         None
     );
 }
@@ -381,7 +488,8 @@ fn task_scheduler_xml_uses_native_bootstrap_binary_sids_and_utf16le_bom() {
     assert!(spacesd_xml.contains("<UserId>S-1-5-21-100-200-300-1001</UserId>"));
     assert!(spacesd_xml.contains("<LogonType>InteractiveToken</LogonType>"));
     assert!(spacesd_xml.contains("<RunLevel>HighestAvailable</RunLevel>"));
-    assert!(spacesd_xml.contains("<UserId>WIN-HOST\\cua</UserId>"));
+    assert!(spacesd_xml.contains("<AllowStartOnDemand>true</AllowStartOnDemand>"));
+    assert!(!spacesd_xml.contains("<LogonTrigger>"));
     assert!(spacesd_xml.contains("<Arguments>launch-spacesd</Arguments>"));
     assert!(spacesd_xml.contains("<ExecutionTimeLimit>PT0S</ExecutionTimeLimit>"));
     assert!(!spacesd_xml.contains("RestartOnFailure"));
@@ -413,7 +521,9 @@ fn spacesd_invocation_hides_secrets_in_files_and_strips_policy_and_reserved_env(
     let paths = BootstrapPaths::under_root(dir.path());
     let spec = LaunchSpec {
         relay_url: "https://relay.example.com".into(),
-        machine_id: "cloud-abc".into(),
+        machine_id: "cloud-0123456789abcdef".into(),
+        config_sha256: "a".repeat(64),
+        expires: 1_900_000_000,
         spacesd_exe: paths.spacesd_exe.to_string_lossy().into_owned(),
         expected_session_id: 1,
         owner_sid: "S-1-5-21-100-200-300-1001".into(),
@@ -424,6 +534,19 @@ fn spacesd_invocation_hides_secrets_in_files_and_strips_policy_and_reserved_env(
     let extra = BTreeMap::from([
         ("APP_MODE".into(), "test".into()),
         ("CUA_ENV_TOKEN".into(), "should_not_override".into()),
+        (
+            "CUA_SPACESD_TOKEN".into(),
+            "should_not_override_alias".into(),
+        ),
+        (
+            "CUA_GUESTD_TOKEN".into(),
+            "should_not_override_legacy".into(),
+        ),
+        (
+            "CUA_SPACESD_RELAY_URL".into(),
+            "https://evil.example".into(),
+        ),
+        ("CUA_GUESTD_MACHINE_ID".into(), "evil-machine-id".into()),
         ("CUA_RELAY_TOKEN".into(), "should_not_override".into()),
         ("CUA_DRIVER_POLICY_FILE".into(), "evil".into()),
     ]);
@@ -450,11 +573,47 @@ fn spacesd_invocation_hides_secrets_in_files_and_strips_policy_and_reserved_env(
         inv.set_env.get("APP_MODE").map(String::as_str),
         Some("test")
     );
-    assert!(!inv.set_env.contains_key("CUA_ENV_TOKEN"));
-    assert!(!inv.set_env.contains_key("CUA_RELAY_TOKEN"));
-    assert!(!inv.set_env.contains_key("CUA_DRIVER_POLICY_FILE"));
-    assert!(inv.remove_env.contains(&"CUA_DRIVER_POLICY_FILE"));
-    assert!(inv.remove_env.contains(&"CUA_DRIVER_SESSION_POLICY_FILE"));
+    for blocked in [
+        "CUA_ENV_TOKEN",
+        "CUA_SPACESD_TOKEN",
+        "CUA_GUESTD_TOKEN",
+        "CUA_SPACESD_RELAY_URL",
+        "CUA_GUESTD_MACHINE_ID",
+        "CUA_RELAY_TOKEN",
+        "CUA_DRIVER_POLICY_FILE",
+    ] {
+        assert!(!inv.set_env.contains_key(blocked), "leaked {blocked}");
+    }
+    for stripped in [
+        "CUA_DRIVER_POLICY_FILE",
+        "CUA_DRIVER_SESSION_POLICY_FILE",
+        "CUA_ENV_TOKEN",
+        "CUA_SPACESD_TOKEN",
+        "CUA_GUESTD_TOKEN",
+        "CUA_ENV_TOKEN_FILE",
+        "CUA_SPACESD_TOKEN_FILE",
+        "CUA_GUESTD_TOKEN_FILE",
+        "CUA_RELAY_TOKEN",
+        "CUA_RELAY_TOKEN_FILE",
+        "CUA_ENV_RELAY_URL",
+        "CUA_SPACESD_RELAY_URL",
+        "CUA_GUESTD_RELAY_URL",
+        "CUA_ENV_MACHINE_ID",
+        "CUA_SPACESD_MACHINE_ID",
+        "CUA_GUESTD_MACHINE_ID",
+        "CUA_ENV_MACHINE_ID_FILE",
+        "CUA_SPACESD_MACHINE_ID_FILE",
+        "CUA_GUESTD_MACHINE_ID_FILE",
+        "CUA_HOST_POLICY",
+        "CUA_HOST_POLICY_JSON",
+        "CUA_RELAY_JWKS",
+        "CUA_RELAY_JWKS_JSON",
+    ] {
+        assert!(
+            inv.remove_env.contains(&stripped),
+            "missing inherited env strip for {stripped}"
+        );
+    }
 }
 
 #[test]
@@ -550,7 +709,7 @@ fn process_identity_validation_rejects_name_only_wrong_identity_pid_reuse_and_mu
 
     let mut reused_rec = good_id.clone();
     reused_rec.creation_time_100ns += 1;
-    assert!(matches!(
+    assert_eq!(
         validate_live_spacesd(
             std::slice::from_ref(&good_proc),
             exe,
@@ -560,8 +719,47 @@ fn process_identity_validation_rejects_name_only_wrong_identity_pid_reuse_and_mu
             data,
             Some(&reused_rec),
         ),
-        SpacesdMatchOutcome::AdoptedValid(_)
-    ));
+        SpacesdMatchOutcome::WrongIdentity {
+            pid: 4200,
+            reason: "recorded_creation_time_mismatch",
+        }
+    );
+
+    let mut missing_data_dir = good_proc.clone();
+    missing_data_dir.join_data_dir = None;
+    assert_eq!(
+        validate_live_spacesd(
+            &[missing_data_dir],
+            exe,
+            Some(1),
+            Some(sid),
+            "cloud-123",
+            data,
+            None,
+        ),
+        SpacesdMatchOutcome::WrongIdentity {
+            pid: 4200,
+            reason: "missing_join_data_dir",
+        }
+    );
+
+    let mut zero_creation_time = good_proc.clone();
+    zero_creation_time.identity.creation_time_100ns = 0;
+    assert_eq!(
+        validate_live_spacesd(
+            &[zero_creation_time],
+            exe,
+            Some(1),
+            Some(sid),
+            "cloud-123",
+            data,
+            None,
+        ),
+        SpacesdMatchOutcome::WrongIdentity {
+            pid: 4200,
+            reason: "missing_creation_time",
+        }
+    );
 
     let mut wrong_mid = good_proc.clone();
     wrong_mid.join_machine_id = Some("cloud-other".into());

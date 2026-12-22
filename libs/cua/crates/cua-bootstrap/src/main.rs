@@ -80,19 +80,9 @@ fn dispatch(args: &[String]) -> Result<u8, (u8, String)> {
             let mut imds = match adapter {
                 Adapter::AliyunEcs => AliyunImdsClient::default_aliyun(),
             };
-            match run_early(
+            map_bootstrap_result(run_early(
                 adapter, &paths, &mut imds, &platform, &platform, &clock, &budgets,
-            ) {
-                Ok(BootstrapOutcome::NoConfig)
-                | Ok(BootstrapOutcome::HandedOff { .. })
-                | Ok(BootstrapOutcome::Reused { .. }) => Ok(EXIT_OK),
-                Err(BootstrapError::PermanentRejection(reason)) => {
-                    Err((EXIT_PERMANENT_REJECTION, format!("rejected: {reason}")))
-                }
-                Err(BootstrapError::Transient(reason)) => {
-                    Err((EXIT_TRANSIENT, format!("transient failure: {reason}")))
-                }
-            }
+            ))
         }
         "vminit" => {
             parse_vminit_args(&args[1..])?;
@@ -101,17 +91,9 @@ fn dispatch(args: &[String]) -> Result<u8, (u8, String)> {
             let platform = native_platform();
             let clock = SystemClock::new();
             let budgets = BootstrapBudgets::default_vminit();
-            match run_vminit(&raw, &paths, &platform, &platform, &clock, &budgets) {
-                Ok(BootstrapOutcome::NoConfig)
-                | Ok(BootstrapOutcome::HandedOff { .. })
-                | Ok(BootstrapOutcome::Reused { .. }) => Ok(EXIT_OK),
-                Err(BootstrapError::PermanentRejection(reason)) => {
-                    Err((EXIT_PERMANENT_REJECTION, format!("rejected: {reason}")))
-                }
-                Err(BootstrapError::Transient(reason)) => {
-                    Err((EXIT_TRANSIENT, format!("transient failure: {reason}")))
-                }
-            }
+            map_bootstrap_result(run_vminit(
+                &raw, &paths, &platform, &platform, &clock, &budgets,
+            ))
         }
         "launch-spacesd" => {
             if args.len() != 1 {
@@ -153,6 +135,20 @@ fn dispatch(args: &[String]) -> Result<u8, (u8, String)> {
             Ok(EXIT_OK)
         }
         _ => Err((EXIT_USAGE, format!("unknown subcommand\n{}", usage()))),
+    }
+}
+
+fn map_bootstrap_result(res: Result<BootstrapOutcome, BootstrapError>) -> Result<u8, (u8, String)> {
+    match res {
+        Ok(BootstrapOutcome::NoConfig)
+        | Ok(BootstrapOutcome::HandedOff { .. })
+        | Ok(BootstrapOutcome::Reused { .. }) => Ok(EXIT_OK),
+        Err(BootstrapError::PermanentRejection(reason)) => {
+            Err((EXIT_PERMANENT_REJECTION, format!("rejected: {reason}")))
+        }
+        Err(BootstrapError::Transient(reason)) => {
+            Err((EXIT_TRANSIENT, format!("transient failure: {reason}")))
+        }
     }
 }
 

@@ -32,8 +32,9 @@ use std::ptr::{null, null_mut};
 use std::time::Duration;
 
 use windows_sys::Win32::Foundation::{
-    CloseHandle, ERROR_ALREADY_EXISTS, ERROR_INSUFFICIENT_BUFFER, ERROR_SUCCESS, FILETIME, HANDLE,
-    INVALID_HANDLE_VALUE, LocalFree, STILL_ACTIVE,
+    CloseHandle, ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS, ERROR_INSUFFICIENT_BUFFER,
+    ERROR_PRIVILEGE_NOT_HELD, ERROR_SUCCESS, FILETIME, HANDLE, INVALID_HANDLE_VALUE, LocalFree,
+    STILL_ACTIVE,
 };
 use windows_sys::Win32::Security::Authorization::{
     ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW, GetSecurityInfo,
@@ -41,9 +42,11 @@ use windows_sys::Win32::Security::Authorization::{
 };
 use windows_sys::Win32::Security::{
     ACL, DACL_SECURITY_INFORMATION, GetSecurityDescriptorDacl, GetTokenInformation,
-    LookupAccountSidW, OWNER_SECURITY_INFORMATION, PROTECTED_DACL_SECURITY_INFORMATION,
-    PSECURITY_DESCRIPTOR, PSID, SECURITY_ATTRIBUTES, SID_AND_ATTRIBUTES, SID_NAME_USE,
-    TOKEN_GROUPS, TOKEN_QUERY, TOKEN_USER, TokenGroups, TokenUser,
+    IsTokenRestricted, LookupAccountNameW, LookupAccountSidW, OWNER_SECURITY_INFORMATION,
+    PROTECTED_DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID, SECURITY_ATTRIBUTES,
+    SID_AND_ATTRIBUTES, SID_NAME_USE, SidTypeUser, TOKEN_ELEVATION_TYPE, TOKEN_GROUPS,
+    TOKEN_LINKED_TOKEN, TOKEN_QUERY, TOKEN_USER, TokenElevationType, TokenElevationTypeLimited,
+    TokenGroups, TokenLinkedToken, TokenUser,
 };
 use windows_sys::Win32::Storage::FileSystem::{
     BY_HANDLE_FILE_INFORMATION, CreateDirectoryW, CreateFileW, FILE_ATTRIBUTE_DIRECTORY,
@@ -71,6 +74,7 @@ use windows_sys::Win32::System::Threading::{
     OpenProcessToken, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
     QueryFullProcessImageNameW,
 };
+use windows_sys::Win32::System::WindowsProgramming::GetComputerNameW;
 use windows_sys::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
 
 use crate::engine::SystemOps;
@@ -79,9 +83,10 @@ use crate::ops::{
     extract_spacesd_join_args,
 };
 use crate::session::{
-    ExplorerCandidate, ForegroundDesktopInfo, LOCAL_ADMIN_SID, SessionProbe, SessionProbeOutcome,
-    SessionProcessInfo, SetupState, VerifiedSession, WinlogonHint, WtsSessionInfo, WtsSessionState,
-    is_valid_user_sid, select_interactive_session,
+    EXPECTED_SESSION_ACCOUNT, ExplorerCandidate, ForegroundDesktopInfo, LOCAL_ADMIN_SID,
+    LocalSessionContract, SessionProbe, SessionProbeOutcome, SessionProcessInfo, SetupState,
+    VerifiedSession, WinlogonHint, WtsSessionInfo, WtsSessionState, is_setup_check_exe,
+    is_valid_local_sandbox_sid, is_valid_user_sid, select_interactive_session,
 };
 use crate::state::write_bytes_atomic;
 use crate::tasks::{
@@ -119,6 +124,11 @@ unsafe extern "system" {
     ) -> i32;
 }
 
+#[link(name = "kernel32")]
+unsafe extern "system" {
+    fn WTSGetActiveConsoleSessionId() -> u32;
+}
+
 /// Native Windows implementation of [`SessionProbe`] and [`SystemOps`].
 pub struct WindowsPlatform;
 
@@ -126,6 +136,7 @@ impl SessionProbe for WindowsPlatform {
     fn probe_interactive(&self) -> SessionProbeOutcome {
         let setup = read_setup_state();
         let winlogon = read_winlogon_hint();
+        let contract = resolve_local_session_contract();
         let sessions = enumerate_wts_sessions();
         let (explorers, session_procs) = enumerate_session_processes_and_explorers();
         // Session 0 cannot observe interactive Session 1 foreground windows; only
@@ -138,6 +149,7 @@ impl SessionProbe for WindowsPlatform {
         select_interactive_session(
             &setup,
             &winlogon,
+            contract.as_ref(),
             &sessions,
             &explorers,
             &session_procs,
@@ -163,6 +175,10 @@ impl SessionProbe for WindowsPlatform {
             input_desktop_name,
             foreground_process,
         })
+    }
+
+    fn local_computer_name(&self) -> Option<String> {
+        query_local_computer_name()
     }
 }
 
@@ -343,6 +359,14 @@ impl SystemOps for WindowsPlatform {
             .creation_flags(CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP);
         for var in &inv.remove_env {
             cmd.env_remove(var);
+        }
+        // Also strip any inherited case-variant spelling of reserved join/token env vars.
+        for (key, _) in std::env::vars_os() {
+            if let Some(s) = key.to_str()
+                && crate::ops::is_reserved_join_env_var(s)
+            {
+                cmd.env_remove(&key);
+            }
         }
         for (k, v) in &inv.set_env {
             cmd.env(k, v);
@@ -525,10 +549,84 @@ fn read_winlogon_hint() -> WinlogonHint {
     let user = read_reg_string(HKEY_LOCAL_MACHINE, key, "DefaultUserName")
         .map(|v| v.trim().to_string())
         .filter(|v| !v.is_empty());
+    let domain = read_reg_string(HKEY_LOCAL_MACHINE, key, "DefaultDomainName")
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty());
     WinlogonHint {
         auto_admin_logon: auto,
         default_user_name: user,
+        default_domain_name: domain,
     }
+}
+
+fn query_local_computer_name() -> Option<String> {
+    let mut buf = vec![0u16; 256];
+    let mut len: u32 = buf.len() as u32;
+    let ok = unsafe { GetComputerNameW(buf.as_mut_ptr(), &mut len) };
+    if ok == 0 || len == 0 {
+        return None;
+    }
+    let name = from_wide_slice(&buf[..len as usize]);
+    (!name.trim().is_empty()).then_some(name)
+}
+
+fn lookup_local_sandbox_sid(computer_name: &str) -> Option<String> {
+    // Qualify with the local computer name so LookupAccountNameW resolves ONLY
+    // the local SAM `sandbox` account and never a domain account.
+    let qualified = format!("{computer_name}\\{EXPECTED_SESSION_ACCOUNT}");
+    let account_w = to_wide(&qualified);
+    let mut sid_len: u32 = 0;
+    let mut dom_len: u32 = 0;
+    let mut use_kind: SID_NAME_USE = 0;
+    unsafe {
+        LookupAccountNameW(
+            null(),
+            account_w.as_ptr(),
+            null_mut(),
+            &mut sid_len,
+            null_mut(),
+            &mut dom_len,
+            &mut use_kind,
+        );
+    }
+    if sid_len == 0 {
+        return None;
+    }
+    let mut sid_buf = vec![0u8; sid_len as usize];
+    let mut dom_buf = vec![0u16; dom_len.max(1) as usize];
+    let ok = unsafe {
+        LookupAccountNameW(
+            null(),
+            account_w.as_ptr(),
+            sid_buf.as_mut_ptr().cast(),
+            &mut sid_len,
+            dom_buf.as_mut_ptr(),
+            &mut dom_len,
+            &mut use_kind,
+        )
+    };
+    if ok == 0 || use_kind != SidTypeUser {
+        return None;
+    }
+    let ref_domain = from_wide_slice(&dom_buf);
+    if !ref_domain.eq_ignore_ascii_case(computer_name) {
+        return None;
+    }
+    let sid_str = unsafe { sid_to_string(sid_buf.as_mut_ptr().cast()) }?;
+    is_valid_local_sandbox_sid(&sid_str).then_some(sid_str)
+}
+
+fn resolve_local_session_contract() -> Option<LocalSessionContract> {
+    let computer_name = query_local_computer_name()?;
+    let sandbox_sid = lookup_local_sandbox_sid(&computer_name)?;
+    let raw_console = unsafe { WTSGetActiveConsoleSessionId() };
+    let active_console_session_id =
+        (raw_console >= 1 && raw_console != u32::MAX).then_some(raw_console);
+    Some(LocalSessionContract {
+        computer_name,
+        sandbox_sid,
+        active_console_session_id,
+    })
 }
 
 fn read_reg_dword(root: HKEY, subkey: &str, value_name: &str) -> Option<u32> {
@@ -763,27 +861,11 @@ fn enumerate_session_processes_and_explorers() -> (Vec<ExplorerCandidate>, Vec<S
         {
             explorers.push(cand);
         }
-        if is_relevant_setup_check_exe(&exe_name) {
+        if is_setup_check_exe(&exe_name) {
             procs.push(inspect_session_process_info(pid, sid, exe_name));
         }
     }
     (explorers, procs)
-}
-
-fn is_relevant_setup_check_exe(exe_name: &str) -> bool {
-    matches!(
-        exe_name.to_ascii_lowercase().as_str(),
-        "wwahost.exe"
-            | "logonui.exe"
-            | "msoobe.exe"
-            | "firstlogonanim.exe"
-            | "oobe-ldr.exe"
-            | "setuphost.exe"
-            | "windeploy.exe"
-            | "useroobe.exe"
-            | "useroobebroker.exe"
-            | "cloudexperiencehost.exe"
-    )
 }
 
 fn inspect_session_process_info(pid: u32, session_id: u32, exe_name: String) -> SessionProcessInfo {
@@ -890,9 +972,12 @@ fn inspect_explorer_process(
             return None;
         }
 
-        let image_path = query_full_image_name(proc);
-        if let Some(path) = &image_path
-            && path.to_ascii_lowercase() != expected_explorer_lower
+        let Some(path) = query_full_image_name(proc) else {
+            CloseHandle(proc);
+            return None;
+        };
+        if crate::ops::normalize_exe_path(&path)
+            != crate::ops::normalize_exe_path(expected_explorer_lower)
         {
             CloseHandle(proc);
             return None;
@@ -905,7 +990,7 @@ fn inspect_explorer_process(
         }
 
         let owner = query_token_user(token);
-        let is_local_admin = token_has_group_sid(token, LOCAL_ADMIN_SID);
+        let is_local_admin = token_is_local_admin(token);
 
         CloseHandle(token);
         CloseHandle(proc);
@@ -1138,7 +1223,65 @@ unsafe fn query_token_user(token: HANDLE) -> Option<(String, String, String)> {
     Some((name, domain, sid_str))
 }
 
-unsafe fn token_has_group_sid(token: HANDLE, target_sid: &str) -> bool {
+unsafe fn token_is_local_admin(token: HANDLE) -> bool {
+    if unsafe { IsTokenRestricted(token) } != 0 {
+        return false;
+    }
+    // 1. Direct enabled BUILTIN\Administrators membership (elevated or UAC-disabled token).
+    if unsafe { token_has_group_sid_with_mask(token, LOCAL_ADMIN_SID, SE_GROUP_ENABLED) } {
+        return true;
+    }
+    // 2. UAC split token (e.g., standard medium-integrity explorer.exe): verify
+    // TokenElevationTypeLimited and inspect TokenLinkedToken for enabled admin SID.
+    let mut elev_type: TOKEN_ELEVATION_TYPE = 0;
+    let mut needed: u32 = 0;
+    let ok = unsafe {
+        GetTokenInformation(
+            token,
+            TokenElevationType,
+            (&mut elev_type as *mut TOKEN_ELEVATION_TYPE).cast(),
+            std::mem::size_of::<TOKEN_ELEVATION_TYPE>() as u32,
+            &mut needed,
+        )
+    };
+    if ok == 0 || elev_type != TokenElevationTypeLimited {
+        return false;
+    }
+    let mut linked: TOKEN_LINKED_TOKEN = unsafe { std::mem::zeroed() };
+    let mut linked_needed: u32 = 0;
+    let linked_ok = unsafe {
+        GetTokenInformation(
+            token,
+            TokenLinkedToken,
+            (&mut linked as *mut TOKEN_LINKED_TOKEN).cast(),
+            std::mem::size_of::<TOKEN_LINKED_TOKEN>() as u32,
+            &mut linked_needed,
+        )
+    };
+    if linked_ok != 0 && !linked.LinkedToken.is_null() {
+        let is_admin = unsafe {
+            IsTokenRestricted(linked.LinkedToken) == 0
+                && token_has_group_sid_with_mask(
+                    linked.LinkedToken,
+                    LOCAL_ADMIN_SID,
+                    SE_GROUP_ENABLED,
+                )
+        };
+        unsafe { CloseHandle(linked.LinkedToken) };
+        return is_admin;
+    }
+    // Without SeTcbPrivilege (e.g. non-SYSTEM probe), a non-restricted Limited
+    // UAC split token carries S-1-5-32-544 with SE_GROUP_USE_FOR_DENY_ONLY.
+    let err = std::io::Error::last_os_error().raw_os_error().unwrap_or(0) as u32;
+    if err == ERROR_ACCESS_DENIED || err == ERROR_PRIVILEGE_NOT_HELD {
+        return unsafe {
+            token_has_group_sid_with_mask(token, LOCAL_ADMIN_SID, SE_GROUP_USE_FOR_DENY_ONLY)
+        };
+    }
+    false
+}
+
+unsafe fn token_has_group_sid_with_mask(token: HANDLE, target_sid: &str, attr_mask: u32) -> bool {
     let mut needed: u32 = 0;
     unsafe { GetTokenInformation(token, TokenGroups, null_mut(), 0, &mut needed) };
     if needed == 0 {
@@ -1162,7 +1305,7 @@ unsafe fn token_has_group_sid(token: HANDLE, target_sid: &str) -> bool {
     let first: *const SID_AND_ATTRIBUTES = groups.Groups.as_ptr();
     for i in 0..count {
         let entry = unsafe { &*first.add(i) };
-        if (entry.Attributes & (SE_GROUP_ENABLED | SE_GROUP_USE_FOR_DENY_ONLY)) == 0 {
+        if (entry.Attributes & attr_mask) == 0 {
             continue;
         }
         if let Some(sid) = unsafe { sid_to_string(entry.Sid) }
