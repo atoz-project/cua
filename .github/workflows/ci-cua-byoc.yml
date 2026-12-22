@@ -68,6 +68,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@1.97.1
         with:
           components: clippy, rustfmt
+          targets: x86_64-pc-windows-msvc
       - uses: ./.github/actions/rust-cache
         with:
           workspaces: libs/cua
@@ -77,6 +78,7 @@ jobs:
       - name: Clippy
         run: |
           cargo clippy --locked -p cua-bootstrap --all-targets -- -D warnings
+          cargo clippy --locked -p cua-bootstrap --target x86_64-pc-windows-msvc --all-targets -- -D warnings
           cargo clippy --locked -p cua-byoc --all-targets --features all,testing -- -D warnings
       - name: Test (Windows guest bootstrap contract and coordinator, hermetic)
         run: cargo test --locked -p cua-bootstrap
