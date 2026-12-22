@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Cua AI, Inc.
 
-//! Hermetic contract tests for #113 accelerated Alibaba Cloud ECS Windows
+//! Hermetic contract tests for accelerated Alibaba Cloud ECS Windows
 //! bootstrap selection, generation, validation, redaction, and rollback.
 #![cfg(feature = "aliyun-ecs")]
 

@@ -137,7 +137,7 @@ pub struct BootstrapPaths {
 }
 
 impl BootstrapPaths {
-    /// Canonical Windows paths fixed by ADR-0008 / #113.
+    /// Canonical Windows paths for accelerated first-boot state, secrets, logs, and binaries.
     pub fn default_windows() -> Self {
         Self {
             state_dir: PathBuf::from(DEFAULT_STATE_DIR),
@@ -607,6 +607,9 @@ pub fn validate_live_spacesd(
         helper_pids.push(other.identity.pid);
     }
     helper_pids.sort_unstable();
+    if helper_pids.windows(2).any(|w| w[0] == w[1]) {
+        return SpacesdMatchOutcome::MultipleInstances(all_pids);
+    }
 
     SpacesdMatchOutcome::TransientHelperOverlap {
         target: target.clone(),

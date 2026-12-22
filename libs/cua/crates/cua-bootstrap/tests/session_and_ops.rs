@@ -1092,7 +1092,7 @@ fn bare_exe_cmdline_and_helper_overlap_validation_enforces_strict_provenance() {
         SpacesdMatchOutcome::MultipleInstances(vec![4200, 4205])
     );
 
-    // Duplicate identical PID in candidates is never silently collapsed.
+    // Duplicate identical PID in candidates is never silently collapsed (parent or helper).
     assert_eq!(
         validate_live_spacesd(
             &[parent.clone(), parent.clone()],
@@ -1104,6 +1104,18 @@ fn bare_exe_cmdline_and_helper_overlap_validation_enforces_strict_provenance() {
             Some(&parent_id),
         ),
         SpacesdMatchOutcome::MultipleInstances(vec![4200, 4200])
+    );
+    assert_eq!(
+        validate_live_spacesd(
+            &[parent.clone(), valid_helper.clone(), valid_helper.clone()],
+            exe,
+            Some(1),
+            Some(sid),
+            "cloud-123",
+            data,
+            Some(&parent_id),
+        ),
+        SpacesdMatchOutcome::MultipleInstances(vec![4200, 4205, 4205])
     );
 
     // Recorded identity mismatch on parent still fails closed even with a bare child.
@@ -1136,6 +1148,159 @@ fn bare_exe_cmdline_and_helper_overlap_validation_enforces_strict_provenance() {
         SpacesdMatchOutcome::WrongIdentity {
             pid: 4205,
             reason: "missing_join_machine_id",
+        }
+    );
+}
+
+#[test]
+fn windows_process_probe_classification_fails_closed_on_ambiguous_errors_and_filters_terminating() {
+    use cua_bootstrap::platform::{
+        WIN_ERROR_INVALID_PARAMETER, WIN_STATUS_PROCESS_IS_TERMINATING, WinCmdlineQuery,
+        WinSpacesdProbe, classify_win_cmdline_error_status, classify_win_pid_query_failure,
+        classify_win_spacesd_probe,
+    };
+
+    let exe_str = r"C:\Program Files\Cua\spacesd\cua-spacesd.exe";
+    let exe = std::path::Path::new(exe_str);
+    let data = std::path::Path::new(r"C:\ProgramData\cua\spacesd\data");
+    let sid = "S-1-5-21-1-2-3-1001";
+
+    // Only ERROR_INVALID_PARAMETER (87, PID gone) is skipped.
+    assert_eq!(
+        classify_win_pid_query_failure(4209, 1, WIN_ERROR_INVALID_PARAMETER),
+        None
+    );
+
+    // ERROR_ACCESS_DENIED (5), ERROR_PRIVILEGE_NOT_HELD (1314), and ambiguous/unknown
+    // Win32 errors (0, ERROR_GEN_FAILURE=31, ERROR_PARTIAL_COPY=299, ERROR_NO_SYSTEM_RESOURCES=1450)
+    // MUST emit fail-closed placeholders and NEVER be silently ignored.
+    let parent = LiveSpacesdProcess {
+        identity: ProcessIdentity {
+            pid: 4200,
+            creation_time_100ns: 133_800_000_000_000_000,
+            exe_path: exe_str.into(),
+            session_id: 1,
+            owner_sid: sid.into(),
+        },
+        parent_pid: Some(1200),
+        bare_exe_cmdline: false,
+        join_machine_id: Some("cloud-123".into()),
+        join_data_dir: Some(r"C:\ProgramData\cua\spacesd\data".into()),
+    };
+    for os_err in [0u32, 5, 31, 299, 1314, 1450] {
+        let placeholder = classify_win_pid_query_failure(4209, 1, os_err)
+            .expect("ambiguous or access-denied Win32 error must fail closed");
+        assert_eq!(
+            validate_live_spacesd(
+                &[parent.clone(), placeholder],
+                exe,
+                Some(1),
+                Some(sid),
+                "cloud-123",
+                data,
+                Some(&parent.identity),
+            ),
+            SpacesdMatchOutcome::MultipleInstances(vec![4200, 4209]),
+            "os_err={os_err} placeholder must trigger MultipleInstances"
+        );
+    }
+
+    // STATUS_PROCESS_IS_TERMINATING maps to Terminating; access-denied / partial-copy /
+    // generic NTSTATUS errors map to Unavailable (fail closed).
+    assert_eq!(
+        classify_win_cmdline_error_status(WIN_STATUS_PROCESS_IS_TERMINATING),
+        WinCmdlineQuery::Terminating
+    );
+    for bad_status in [
+        0i32,
+        0xC000_0022_u32 as i32, // STATUS_ACCESS_DENIED
+        0x8000_000D_u32 as i32, // STATUS_PARTIAL_COPY
+        0xC000_0001_u32 as i32, // STATUS_UNSUCCESSFUL
+    ] {
+        assert_eq!(
+            classify_win_cmdline_error_status(bad_status),
+            WinCmdlineQuery::Unavailable,
+            "status=0x{:08X} must remain Unavailable (fail closed)",
+            bad_status as u32
+        );
+    }
+
+    let base_helper_probe = WinSpacesdProbe {
+        pid: 4205,
+        session_id: 1,
+        snapshot_parent_pid: Some(4200),
+        handle_parent_pid: Some(4200),
+        confirmed_exited: false,
+        exe_path: Some(exe_str.into()),
+        creation_time_100ns: Some(parent.identity.creation_time_100ns + 50),
+        owner_sid: Some(sid.into()),
+        cmdline: WinCmdlineQuery::Available(format!(r#""{exe_str}""#)),
+    };
+
+    // Process in kernel teardown (STATUS_PROCESS_IS_TERMINATING) is filtered even while
+    // GetExitCodeProcess still reports STILL_ACTIVE.
+    let mut terminating = base_helper_probe.clone();
+    terminating.cmdline = WinCmdlineQuery::Terminating;
+    assert_eq!(classify_win_spacesd_probe(terminating), None);
+
+    // Already-exited zombie (confirmed_exited = true) is filtered.
+    let mut exited = base_helper_probe.clone();
+    exited.confirmed_exited = true;
+    assert_eq!(classify_win_spacesd_probe(exited), None);
+
+    // Unreadable command line (e.g. STATUS_ACCESS_DENIED / STATUS_PARTIAL_COPY) is NOT
+    // filtered and fails closed as MultipleInstances alongside the live parent.
+    let mut unavailable = base_helper_probe.clone();
+    unavailable.cmdline = WinCmdlineQuery::Unavailable;
+    let unavail_proc =
+        classify_win_spacesd_probe(unavailable).expect("unavailable cmdline must not be skipped");
+    assert!(!unavail_proc.bare_exe_cmdline);
+    assert_eq!(
+        validate_live_spacesd(
+            &[parent.clone(), unavail_proc],
+            exe,
+            Some(1),
+            Some(sid),
+            "cloud-123",
+            data,
+            Some(&parent.identity),
+        ),
+        SpacesdMatchOutcome::MultipleInstances(vec![4200, 4205])
+    );
+
+    // Snapshot-vs-handle parent PID mismatch clears parent_pid and fails closed.
+    let mut mismatched_ppid = base_helper_probe.clone();
+    mismatched_ppid.handle_parent_pid = Some(9999);
+    let mismatched_proc = classify_win_spacesd_probe(mismatched_ppid).unwrap();
+    assert_eq!(mismatched_proc.parent_pid, None);
+    assert_eq!(
+        validate_live_spacesd(
+            &[parent.clone(), mismatched_proc],
+            exe,
+            Some(1),
+            Some(sid),
+            "cloud-123",
+            data,
+            Some(&parent.identity),
+        ),
+        SpacesdMatchOutcome::MultipleInstances(vec![4200, 4205])
+    );
+
+    // Valid live bare helper probe classifies into TransientHelperOverlap.
+    let valid_proc = classify_win_spacesd_probe(base_helper_probe).unwrap();
+    assert_eq!(
+        validate_live_spacesd(
+            &[parent.clone(), valid_proc],
+            exe,
+            Some(1),
+            Some(sid),
+            "cloud-123",
+            data,
+            Some(&parent.identity),
+        ),
+        SpacesdMatchOutcome::TransientHelperOverlap {
+            target: parent,
+            helper_pids: vec![4205],
         }
     );
 }

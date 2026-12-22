@@ -567,89 +567,136 @@ fn cli_binary_enforces_explicit_adapter_and_reports_version() {
     assert_eq!(bad_vminit.status.code(), Some(2));
 }
 
-#[test]
-fn launch_spacesd_waits_for_transient_helper_overlap_and_blocks_persistent_duplicate_or_exit() {
-    struct ScriptedLiveSys {
-        snapshots: Mutex<VecDeque<Vec<LiveSpacesdProcess>>>,
-        spawn_calls: AtomicU32,
-    }
+type PollFn = Box<dyn FnMut(u32) -> Vec<LiveSpacesdProcess> + Send>;
 
-    impl ScriptedLiveSys {
-        fn new(snapshots: Vec<Vec<LiveSpacesdProcess>>) -> Self {
-            Self {
-                snapshots: Mutex::new(snapshots.into()),
-                spawn_calls: AtomicU32::new(0),
-            }
-        }
-    }
+struct ScriptedLiveSys {
+    polls: AtomicU32,
+    spawn_calls: AtomicU32,
+    on_poll: Mutex<PollFn>,
+}
 
-    impl SystemOps for ScriptedLiveSys {
-        fn current_pid(&self) -> u32 {
-            std::process::id()
-        }
-        fn current_user_sid(&self) -> Result<String, String> {
-            Ok(USER_SID.into())
-        }
-        fn is_pid_alive(&self, _pid: u32) -> bool {
-            false
-        }
-        fn list_live_spacesd_processes(&self) -> Vec<LiveSpacesdProcess> {
-            let mut q = self.snapshots.lock().unwrap();
+impl ScriptedLiveSys {
+    fn from_snapshots(snapshots: Vec<Vec<LiveSpacesdProcess>>) -> Self {
+        let mut q: VecDeque<Vec<LiveSpacesdProcess>> = snapshots.into();
+        Self::from_hook(move |_| {
             if q.len() > 1 {
                 q.pop_front().unwrap()
             } else {
                 q.front().cloned().unwrap_or_default()
             }
-        }
-        fn ensure_secure_dir_system_only(&self, _path: &Path) -> Result<(), String> {
-            Ok(())
-        }
-        fn ensure_secure_spacesd_dirs(
-            &self,
-            _: &Path,
-            _: &Path,
-            _: &Path,
-            _: &str,
-        ) -> Result<(), String> {
-            Ok(())
-        }
-        fn lock_system_only_file(&self, _path: &Path) -> Result<(), String> {
-            Ok(())
-        }
-        fn apply_desktop_policy(&self) -> Result<(), String> {
-            Ok(())
-        }
-        fn register_tasks(
-            &self,
-            _: &BootstrapPaths,
-            _: &VerifiedSession,
-            _: u64,
-        ) -> Result<(), String> {
-            Ok(())
-        }
-        fn start_spacesd_task(&self) -> Result<(), String> {
-            Ok(())
-        }
-        fn spawn_spacesd_detached(
-            &self,
-            _: &SpacesdInvocation,
-            _: u32,
-            _: &str,
-        ) -> Result<ProcessIdentity, String> {
-            self.spawn_calls.fetch_add(1, Ordering::Relaxed);
-            Err("unexpected spawn".into())
-        }
-        fn schedule_ttl_shutdown(&self, _delay_secs: u64) -> Result<(), String> {
-            Ok(())
-        }
-        fn run_tscon(&self, _session_id: u32) -> Result<(), String> {
-            Ok(())
-        }
-        fn shutdown_now(&self) -> Result<(), String> {
-            Ok(())
-        }
+        })
     }
 
+    fn from_hook<F>(f: F) -> Self
+    where
+        F: FnMut(u32) -> Vec<LiveSpacesdProcess> + Send + 'static,
+    {
+        Self {
+            polls: AtomicU32::new(0),
+            spawn_calls: AtomicU32::new(0),
+            on_poll: Mutex::new(Box::new(f)),
+        }
+    }
+}
+
+impl SystemOps for ScriptedLiveSys {
+    fn current_pid(&self) -> u32 {
+        std::process::id()
+    }
+    fn current_user_sid(&self) -> Result<String, String> {
+        Ok(USER_SID.into())
+    }
+    fn is_pid_alive(&self, _pid: u32) -> bool {
+        false
+    }
+    fn list_live_spacesd_processes(&self) -> Vec<LiveSpacesdProcess> {
+        let n = self.polls.fetch_add(1, Ordering::Relaxed);
+        (self.on_poll.lock().unwrap())(n)
+    }
+    fn ensure_secure_dir_system_only(&self, _path: &Path) -> Result<(), String> {
+        Ok(())
+    }
+    fn ensure_secure_spacesd_dirs(
+        &self,
+        _: &Path,
+        _: &Path,
+        _: &Path,
+        _: &str,
+    ) -> Result<(), String> {
+        Ok(())
+    }
+    fn lock_system_only_file(&self, _path: &Path) -> Result<(), String> {
+        Ok(())
+    }
+    fn apply_desktop_policy(&self) -> Result<(), String> {
+        Ok(())
+    }
+    fn register_tasks(
+        &self,
+        _: &BootstrapPaths,
+        _: &VerifiedSession,
+        _: u64,
+    ) -> Result<(), String> {
+        Ok(())
+    }
+    fn start_spacesd_task(&self) -> Result<(), String> {
+        Ok(())
+    }
+    fn spawn_spacesd_detached(
+        &self,
+        _: &SpacesdInvocation,
+        _: u32,
+        _: &str,
+    ) -> Result<ProcessIdentity, String> {
+        self.spawn_calls.fetch_add(1, Ordering::Relaxed);
+        Err("unexpected spawn".into())
+    }
+    fn schedule_ttl_shutdown(&self, _delay_secs: u64) -> Result<(), String> {
+        Ok(())
+    }
+    fn run_tscon(&self, _session_id: u32) -> Result<(), String> {
+        Ok(())
+    }
+    fn shutdown_now(&self) -> Result<(), String> {
+        Ok(())
+    }
+}
+
+fn make_spacesd_pair(
+    paths: &BootstrapPaths,
+    mid: &str,
+) -> (LiveSpacesdProcess, LiveSpacesdProcess) {
+    let parent = LiveSpacesdProcess {
+        identity: ProcessIdentity {
+            pid: 5555,
+            creation_time_100ns: 133_900_000_000_000_000,
+            exe_path: paths.spacesd_exe.to_string_lossy().into_owned(),
+            session_id: 1,
+            owner_sid: USER_SID.into(),
+        },
+        parent_pid: Some(1200),
+        bare_exe_cmdline: false,
+        join_machine_id: Some(mid.into()),
+        join_data_dir: Some(paths.spacesd_data_dir.to_string_lossy().into_owned()),
+    };
+    let helper = LiveSpacesdProcess {
+        identity: ProcessIdentity {
+            pid: 5556,
+            creation_time_100ns: parent.identity.creation_time_100ns + 20,
+            exe_path: parent.identity.exe_path.clone(),
+            session_id: 1,
+            owner_sid: USER_SID.into(),
+        },
+        parent_pid: Some(5555),
+        bare_exe_cmdline: true,
+        join_machine_id: None,
+        join_data_dir: None,
+    };
+    (parent, helper)
+}
+
+#[test]
+fn launch_spacesd_waits_for_transient_helper_overlap_and_blocks_persistent_duplicate_or_exit() {
     let mid = "cloud-0123456789abcdef";
     let sha = "c".repeat(64);
     let clock = FixedClock::new(NOW);
@@ -661,42 +708,12 @@ fn launch_spacesd_waits_for_transient_helper_overlap_and_blocks_persistent_dupli
         }),
     );
 
-    let make_pair = |paths: &BootstrapPaths| {
-        let parent = LiveSpacesdProcess {
-            identity: ProcessIdentity {
-                pid: 5555,
-                creation_time_100ns: 133_900_000_000_000_000,
-                exe_path: paths.spacesd_exe.to_string_lossy().into_owned(),
-                session_id: 1,
-                owner_sid: USER_SID.into(),
-            },
-            parent_pid: Some(1200),
-            bare_exe_cmdline: false,
-            join_machine_id: Some(mid.into()),
-            join_data_dir: Some(paths.spacesd_data_dir.to_string_lossy().into_owned()),
-        };
-        let helper = LiveSpacesdProcess {
-            identity: ProcessIdentity {
-                pid: 5556,
-                creation_time_100ns: parent.identity.creation_time_100ns + 20,
-                exe_path: parent.identity.exe_path.clone(),
-                session_id: 1,
-                owner_sid: USER_SID.into(),
-            },
-            parent_pid: Some(5555),
-            bare_exe_cmdline: true,
-            join_machine_id: None,
-            join_data_dir: None,
-        };
-        (parent, helper)
-    };
-
     // 1. Transient helper overlap settles to single target -> adopts existing without spawning.
     let dir1 = tempfile::tempdir().unwrap();
     let paths1 = BootstrapPaths::under_root(dir1.path());
     stage_launch_gate(&paths1, BootstrapPhase::Staged, NOW + 3600, mid, &sha);
-    let (parent1, helper1) = make_pair(&paths1);
-    let sys1 = ScriptedLiveSys::new(vec![
+    let (parent1, helper1) = make_spacesd_pair(&paths1, mid);
+    let sys1 = ScriptedLiveSys::from_snapshots(vec![
         vec![parent1.clone(), helper1.clone()],
         vec![parent1.clone()],
     ]);
@@ -716,8 +733,8 @@ fn launch_spacesd_waits_for_transient_helper_overlap_and_blocks_persistent_dupli
     let dir2 = tempfile::tempdir().unwrap();
     let paths2 = BootstrapPaths::under_root(dir2.path());
     stage_launch_gate(&paths2, BootstrapPhase::Staged, NOW + 3600, mid, &sha);
-    let (parent2, helper2) = make_pair(&paths2);
-    let sys2 = ScriptedLiveSys::new(vec![vec![parent2, helper2]]);
+    let (parent2, helper2) = make_spacesd_pair(&paths2, mid);
+    let sys2 = ScriptedLiveSys::from_snapshots(vec![vec![parent2, helper2]]);
     let err2 = run_launch_spacesd_with_budgets(
         &paths2,
         1,
@@ -738,8 +755,8 @@ fn launch_spacesd_waits_for_transient_helper_overlap_and_blocks_persistent_dupli
     let dir3 = tempfile::tempdir().unwrap();
     let paths3 = BootstrapPaths::under_root(dir3.path());
     stage_launch_gate(&paths3, BootstrapPhase::Staged, NOW + 3600, mid, &sha);
-    let (parent3, helper3) = make_pair(&paths3);
-    let sys3 = ScriptedLiveSys::new(vec![vec![parent3, helper3], vec![]]);
+    let (parent3, helper3) = make_spacesd_pair(&paths3, mid);
+    let sys3 = ScriptedLiveSys::from_snapshots(vec![vec![parent3, helper3], vec![]]);
     let err3 = run_launch_spacesd_with_budgets(
         &paths3,
         1,
@@ -751,4 +768,286 @@ fn launch_spacesd_waits_for_transient_helper_overlap_and_blocks_persistent_dupli
     .unwrap_err();
     assert_eq!(err3, "launch_already_consumed_exited");
     assert_eq!(sys3.spawn_calls.load(Ordering::Relaxed), 0);
+
+    // 4. Live observation: 6 simultaneous direct bare-exe helper children settle cleanly to adoption.
+    let dir4 = tempfile::tempdir().unwrap();
+    let paths4 = BootstrapPaths::under_root(dir4.path());
+    stage_launch_gate(&paths4, BootstrapPhase::Staged, NOW + 3600, mid, &sha);
+    let (parent4, helper4) = make_spacesd_pair(&paths4, mid);
+    let mut six_snap = vec![parent4.clone()];
+    for offset in 1..=6u32 {
+        let mut h = helper4.clone();
+        h.identity.pid = parent4.identity.pid + offset;
+        h.identity.creation_time_100ns =
+            parent4.identity.creation_time_100ns + u64::from(offset - 1);
+        six_snap.push(h);
+    }
+    let sys4 = ScriptedLiveSys::from_snapshots(vec![six_snap, vec![parent4.clone()]]);
+    let got4 = run_launch_spacesd_with_budgets(
+        &paths4,
+        1,
+        &clean_fg,
+        &sys4,
+        &clock,
+        &fast_launch_budgets(),
+    )
+    .expect("six simultaneous bare child helpers settle to single adoption");
+    assert_eq!(got4, parent4.identity);
+    assert_eq!(sys4.spawn_calls.load(Ordering::Relaxed), 0);
+}
+
+#[test]
+fn launch_spacesd_pins_identity_rechecks_state_and_enforces_cumulative_and_default_budgets() {
+    use cua_bootstrap::engine::BootstrapBudgets;
+
+    struct VirtualClock {
+        now: AtomicU64,
+        elapsed_ms: AtomicU64,
+    }
+    impl VirtualClock {
+        fn new(now: u64) -> Self {
+            Self {
+                now: AtomicU64::new(now),
+                elapsed_ms: AtomicU64::new(0),
+            }
+        }
+        fn elapsed(&self) -> Duration {
+            Duration::from_millis(self.elapsed_ms.load(Ordering::Relaxed))
+        }
+    }
+    impl Clock for VirtualClock {
+        fn now_unix(&self) -> u64 {
+            self.now.load(Ordering::Relaxed)
+        }
+        fn sleep(&self, d: Duration) {
+            self.elapsed_ms
+                .fetch_add(d.as_millis() as u64, Ordering::Relaxed);
+        }
+        fn monotonic_elapsed(&self) -> Duration {
+            self.elapsed()
+        }
+    }
+
+    let mid = "cloud-0123456789abcdef";
+    let sha = "d".repeat(64);
+    let clean_fg = MockProbe::new(
+        Vec::new(),
+        Some(ForegroundDesktopInfo {
+            input_desktop_name: Some("Default".into()),
+            foreground_process: None,
+        }),
+    );
+
+    // 1. Identity pinning: parent replaced (new PID or recycled PID with new creation time)
+    //    during helper-overlap wait fails closed without adopting or writing spacesd-proc.json.
+    for (recycle_same_pid, expected_err) in [
+        (false, "spacesd_wrong_identity:recorded_identity_mismatch"),
+        (
+            true,
+            "spacesd_wrong_identity:recorded_creation_time_mismatch",
+        ),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = BootstrapPaths::under_root(dir.path());
+        stage_launch_gate(&paths, BootstrapPhase::Staged, NOW + 3600, mid, &sha);
+        let (parent_a, helper) = make_spacesd_pair(&paths, mid);
+        let mut parent_b = parent_a.clone();
+        if recycle_same_pid {
+            parent_b.identity.creation_time_100ns += 999;
+        } else {
+            parent_b.identity.pid = 6666;
+            parent_b.identity.creation_time_100ns += 999;
+        }
+        let sys = ScriptedLiveSys::from_hook(move |n| {
+            if n == 0 {
+                vec![parent_a.clone(), helper.clone()]
+            } else {
+                vec![parent_b.clone()]
+            }
+        });
+        let clock = VirtualClock::new(NOW);
+        let err = run_launch_spacesd_with_budgets(
+            &paths,
+            1,
+            &clean_fg,
+            &sys,
+            &clock,
+            &fast_launch_budgets(),
+        )
+        .unwrap_err();
+        assert_eq!(err, expected_err);
+        assert_eq!(sys.spawn_calls.load(Ordering::Relaxed), 0);
+        assert!(
+            read_launcher_record(&paths.launcher_record_file())
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    // 2. State flip to Rejected during helper-overlap wait (even on the settling poll)
+    //    must refuse adoption and never write spacesd-proc.json.
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = BootstrapPaths::under_root(dir.path());
+        stage_launch_gate(&paths, BootstrapPhase::Staged, NOW + 3600, mid, &sha);
+        let (parent, helper) = make_spacesd_pair(&paths, mid);
+        let state_path = paths.state_file();
+        let mid_owned = mid.to_string();
+        let sha_owned = sha.clone();
+        let sys = ScriptedLiveSys::from_hook(move |n| {
+            if n == 0 {
+                vec![parent.clone(), helper.clone()]
+            } else {
+                write_state_atomic(
+                    &state_path,
+                    &BootstrapState {
+                        machine_id: mid_owned.clone(),
+                        config_sha256: sha_owned.clone(),
+                        expires: NOW + 3600,
+                        provider: "aliyun-ecs".into(),
+                        phase: BootstrapPhase::Rejected,
+                        owner_entrypoint: Entrypoint::Early,
+                        owner_pid: 1,
+                        session_id: Some(1),
+                        session_user: Some("sandbox".into()),
+                        session_sid: Some(USER_SID.into()),
+                        spacesd_pid: None,
+                        spacesd_identity: None,
+                        ttl_scheduled: false,
+                        takeover_reason: None,
+                        rejection_reason: Some("multiple_spacesd_instances".into()),
+                        updated_at: NOW + 1,
+                    },
+                )
+                .unwrap();
+                vec![parent.clone()]
+            }
+        });
+        let clock = VirtualClock::new(NOW);
+        let err = run_launch_spacesd_with_budgets(
+            &paths,
+            1,
+            &clean_fg,
+            &sys,
+            &clock,
+            &fast_launch_budgets(),
+        )
+        .unwrap_err();
+        assert_eq!(err, "launch_prior_rejection_sticky");
+        assert_eq!(sys.spawn_calls.load(Ordering::Relaxed), 0);
+        assert!(
+            read_launcher_record(&paths.launcher_record_file())
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    // 3. Expiry crossed during helper-overlap wait refuses adoption and logs milestone event.
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = BootstrapPaths::under_root(dir.path());
+        stage_launch_gate(&paths, BootstrapPhase::Staged, NOW + 60, mid, &sha);
+        let (parent, helper) = make_spacesd_pair(&paths, mid);
+        let clock = std::sync::Arc::new(VirtualClock::new(NOW));
+        let clk_for_poll = std::sync::Arc::clone(&clock);
+        let sys = ScriptedLiveSys::from_hook(move |n| {
+            if n == 0 {
+                vec![parent.clone(), helper.clone()]
+            } else {
+                clk_for_poll.now.store(NOW + 60, Ordering::Relaxed);
+                vec![parent.clone()]
+            }
+        });
+        let err = run_launch_spacesd_with_budgets(
+            &paths,
+            1,
+            &clean_fg,
+            &sys,
+            clock.as_ref(),
+            &fast_launch_budgets(),
+        )
+        .unwrap_err();
+        assert_eq!(err, "launch_expired");
+        assert_eq!(sys.spawn_calls.load(Ordering::Relaxed), 0);
+        assert!(
+            read_launcher_record(&paths.launcher_record_file())
+                .unwrap()
+                .is_none()
+        );
+        let log = std::fs::read_to_string(&paths.log_file).unwrap_or_default();
+        assert!(log.contains("event=launch_spacesd_expired"), "{log}");
+    }
+
+    // 4. Cumulative post-lock wait budget: desktop blocker (60ms) + subsequent persistent
+    //    overlap shares ONE desktop_wait_budget (100ms) instead of doubling to 160ms+.
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = BootstrapPaths::under_root(dir.path());
+        stage_launch_gate(&paths, BootstrapPhase::Staged, NOW + 3600, mid, &sha);
+        let (parent, helper) = make_spacesd_pair(&paths, mid);
+        let blocked_fg = Some(ForegroundDesktopInfo {
+            input_desktop_name: Some("Winlogon".into()),
+            foreground_process: None,
+        });
+        let ready_fg = Some(ForegroundDesktopInfo {
+            input_desktop_name: Some("Default".into()),
+            foreground_process: None,
+        });
+        // 6 blocked foreground probes (6 * 10ms = 60ms), then ready.
+        let fg_probe = MockProbe::sequence(vec![
+            blocked_fg.clone(),
+            blocked_fg.clone(),
+            blocked_fg.clone(),
+            blocked_fg.clone(),
+            blocked_fg.clone(),
+            blocked_fg,
+            ready_fg,
+        ]);
+        // Initial and in-loop gate checks see empty (desktop still blocked); once desktop clears
+        // (poll >= 7), final gate check encounters a persistent helper overlap.
+        let sys = ScriptedLiveSys::from_hook(move |n| {
+            if n < 7 {
+                Vec::new()
+            } else {
+                vec![parent.clone(), helper.clone()]
+            }
+        });
+        let clock = VirtualClock::new(NOW);
+        let budgets = LaunchBudgets {
+            lock_wait_budget: Duration::from_millis(500),
+            desktop_wait_budget: Duration::from_millis(100),
+            desktop_poll_interval: Duration::from_millis(10),
+        };
+        let err = run_launch_spacesd_with_budgets(&paths, 1, &fg_probe, &sys, &clock, &budgets)
+            .unwrap_err();
+        assert_eq!(err, "multiple_spacesd_instances");
+        assert_eq!(sys.spawn_calls.load(Ordering::Relaxed), 0);
+        assert!(
+            clock.elapsed() <= Duration::from_millis(100),
+            "cumulative desktop + overlap lock hold must stay <= desktop_wait_budget (100ms), got {:?}",
+            clock.elapsed()
+        );
+    }
+
+    // 5. Production default budgets cover desktop wait + observed 10s 6-probe startup window
+    //    and ensure launcher lock wait exceeds cumulative post-lock hold time.
+    let interactive = LaunchBudgets::default_interactive();
+    assert!(
+        interactive.lock_wait_budget > interactive.desktop_wait_budget,
+        "launcher lock_wait_budget ({:?}) must exceed cumulative desktop_wait_budget ({:?})",
+        interactive.lock_wait_budget,
+        interactive.desktop_wait_budget
+    );
+    let min_spawn_budget = interactive.desktop_wait_budget + Duration::from_secs(10);
+    for (name, b) in [
+        ("early", BootstrapBudgets::default_early()),
+        ("vminit", BootstrapBudgets::default_vminit()),
+    ] {
+        assert!(
+            b.spacesd_spawn_wait_budget >= min_spawn_budget,
+            "{name} spacesd_spawn_wait_budget ({:?}) must cover desktop_wait_budget + 10s probe window ({:?})",
+            b.spacesd_spawn_wait_budget,
+            min_spawn_budget
+        );
+    }
 }

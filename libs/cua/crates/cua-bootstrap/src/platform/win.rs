@@ -79,9 +79,10 @@ use windows_sys::Win32::System::WindowsProgramming::GetComputerNameW;
 use windows_sys::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
 
 use crate::engine::SystemOps;
-use crate::ops::{
-    BootstrapPaths, LiveSpacesdProcess, ProcessIdentity, SpacesdInvocation,
-    extract_spacesd_join_args, is_bare_exe_cmdline,
+use crate::ops::{BootstrapPaths, LiveSpacesdProcess, ProcessIdentity, SpacesdInvocation};
+use crate::platform::{
+    WIN_STATUS_BUFFER_TOO_SMALL, WIN_STATUS_INFO_LENGTH_MISMATCH, WinCmdlineQuery, WinSpacesdProbe,
+    classify_win_cmdline_error_status, classify_win_pid_query_failure, classify_win_spacesd_probe,
 };
 use crate::session::{
     EXPECTED_SESSION_ACCOUNT, ExplorerCandidate, ForegroundDesktopInfo, LOCAL_ADMIN_SID,
@@ -102,8 +103,6 @@ const SE_GROUP_USE_FOR_DENY_ONLY: u32 = 0x0000_0010;
 const ERROR_SHUTDOWN_IS_SCHEDULED: i32 = 1190;
 const PROCESS_BASIC_INFORMATION_CLASS: u32 = 0;
 const PROCESS_COMMAND_LINE_INFORMATION: u32 = 60;
-const STATUS_BUFFER_TOO_SMALL: i32 = -1073741789; // 0xC0000023
-const STATUS_INFO_LENGTH_MISMATCH: i32 = -1073741820; // 0xC0000004
 
 /// Protected SDDL granting Full Access ONLY to `SYSTEM` (`SY`) and `Administrators` (`BA`).
 const SDDL_SYSTEM_ADMIN_ONLY: &str = "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)";
@@ -247,8 +246,8 @@ impl SystemOps for WindowsPlatform {
                 Some(sid) => sid,
                 None => {
                     let err = std::io::Error::last_os_error().raw_os_error().unwrap_or(0) as u32;
-                    if err == ERROR_ACCESS_DENIED {
-                        found.push(inaccessible_spacesd_placeholder(proc.pid, 0));
+                    if let Some(placeholder) = classify_win_pid_query_failure(proc.pid, 0, err) {
+                        found.push(placeholder);
                     }
                     continue;
                 }
@@ -915,7 +914,7 @@ fn inspect_session_process_info(pid: u32, session_id: u32, exe_name: String) -> 
         }
         let image_path = query_full_image_name(proc);
         let package_full_name = query_process_package_full_name(proc);
-        let command_line = query_process_command_line(proc);
+        let command_line = query_process_command_line(proc).into_option();
         CloseHandle(proc);
         SessionProcessInfo {
             pid,
@@ -975,7 +974,7 @@ fn query_foreground_window_process(session_id: u32) -> Option<SessionProcessInfo
         }
         let image_path = query_full_image_name(proc);
         let package_full_name = query_process_package_full_name(proc);
-        let command_line = query_process_command_line(proc);
+        let command_line = query_process_command_line(proc).into_option();
         CloseHandle(proc);
         let exe_name = image_path
             .as_deref()
@@ -1039,22 +1038,6 @@ fn inspect_explorer_process(
     }
 }
 
-fn inaccessible_spacesd_placeholder(pid: u32, session_id: u32) -> LiveSpacesdProcess {
-    LiveSpacesdProcess {
-        identity: ProcessIdentity {
-            pid,
-            creation_time_100ns: 0,
-            exe_path: String::new(),
-            session_id,
-            owner_sid: String::new(),
-        },
-        parent_pid: None,
-        bare_exe_cmdline: false,
-        join_machine_id: None,
-        join_data_dir: None,
-    }
-}
-
 unsafe fn process_confirmed_exited(proc: HANDLE) -> bool {
     let mut exit_code: u32 = 0;
     unsafe { GetExitCodeProcess(proc, &mut exit_code) != 0 && exit_code != STILL_ACTIVE as u32 }
@@ -1088,8 +1071,7 @@ fn inspect_live_spacesd_process(
         let proc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
         if proc.is_null() {
             let err = std::io::Error::last_os_error().raw_os_error().unwrap_or(0) as u32;
-            return (err == ERROR_ACCESS_DENIED)
-                .then(|| inaccessible_spacesd_placeholder(pid, session_id));
+            return classify_win_pid_query_failure(pid, session_id, err);
         }
         // Skip already-terminated processes whose handle is still open in a parent
         // (e.g., an exited encoder-probe child before try_wait() reaps it).
@@ -1101,7 +1083,6 @@ fn inspect_live_spacesd_process(
         // the ToolHelp32 snapshot so PID recycling between snapshot and OpenProcess
         // cannot spoof parent provenance.
         let handle_parent_pid = query_process_parent_pid(proc, pid);
-        let verified_parent_pid = handle_parent_pid.filter(|&hp| snapshot_parent_pid == Some(hp));
         let exe_path = query_full_image_name(proc);
         let creation_time_100ns = query_process_creation_time(proc);
         let cmdline = query_process_command_line(proc);
@@ -1116,34 +1097,19 @@ fn inspect_live_spacesd_process(
         };
         // Re-check after reading PEB/cmdline so a process torn down mid-inspection
         // is not reported as a live process with missing command-line metadata.
-        if process_confirmed_exited(proc) {
-            CloseHandle(proc);
-            return None;
-        }
+        let confirmed_exited = process_confirmed_exited(proc);
         CloseHandle(proc);
 
-        let exe_path_str = exe_path.unwrap_or_default();
-        let bare_exe_cmdline = cmdline
-            .as_deref()
-            .is_some_and(|cmd| is_bare_exe_cmdline(cmd, &exe_path_str));
-        let (join_machine_id, join_data_dir) = cmdline
-            .as_deref()
-            .and_then(extract_spacesd_join_args)
-            .map(|(m, d)| (Some(m), d))
-            .unwrap_or((None, None));
-
-        Some(LiveSpacesdProcess {
-            identity: ProcessIdentity {
-                pid,
-                creation_time_100ns: creation_time_100ns.unwrap_or(0),
-                exe_path: exe_path_str,
-                session_id,
-                owner_sid: owner_sid.unwrap_or_default(),
-            },
-            parent_pid: verified_parent_pid,
-            bare_exe_cmdline,
-            join_machine_id,
-            join_data_dir,
+        classify_win_spacesd_probe(WinSpacesdProbe {
+            pid,
+            session_id,
+            snapshot_parent_pid,
+            handle_parent_pid,
+            confirmed_exited,
+            exe_path,
+            creation_time_100ns,
+            owner_sid,
+            cmdline,
         })
     }
 }
@@ -1174,7 +1140,7 @@ unsafe fn query_process_package_full_name(proc: HANDLE) -> Option<String> {
     Some(from_wide_slice(&buf))
 }
 
-unsafe fn query_process_command_line(proc: HANDLE) -> Option<String> {
+unsafe fn query_process_command_line(proc: HANDLE) -> WinCmdlineQuery {
     let mut needed: u32 = 0;
     let status = unsafe {
         NtQueryInformationProcess(
@@ -1185,11 +1151,11 @@ unsafe fn query_process_command_line(proc: HANDLE) -> Option<String> {
             &mut needed,
         )
     };
-    if (status != STATUS_BUFFER_TOO_SMALL && status != STATUS_INFO_LENGTH_MISMATCH)
-        || needed < std::mem::size_of::<UnicodeString>() as u32
-        || needed > 128 * 1024
-    {
-        return None;
+    if status != WIN_STATUS_BUFFER_TOO_SMALL && status != WIN_STATUS_INFO_LENGTH_MISMATCH {
+        return classify_win_cmdline_error_status(status);
+    }
+    if needed < std::mem::size_of::<UnicodeString>() as u32 || needed > 128 * 1024 {
+        return WinCmdlineQuery::Unavailable;
     }
     let mut buf = vec![0u8; needed as usize];
     let status2 = unsafe {
@@ -1202,15 +1168,15 @@ unsafe fn query_process_command_line(proc: HANDLE) -> Option<String> {
         )
     };
     if status2 != 0 {
-        return None;
+        return classify_win_cmdline_error_status(status2);
     }
     let us = unsafe { &*(buf.as_ptr().cast::<UnicodeString>()) };
     if us.buffer.is_null() || us.length == 0 {
-        return None;
+        return WinCmdlineQuery::Unavailable;
     }
     let unit_count = (us.length as usize) / 2;
     let slice = unsafe { std::slice::from_raw_parts(us.buffer, unit_count) };
-    Some(OsString::from_wide(slice).to_string_lossy().into_owned())
+    WinCmdlineQuery::Available(OsString::from_wide(slice).to_string_lossy().into_owned())
 }
 
 unsafe fn query_full_image_name(proc: HANDLE) -> Option<String> {

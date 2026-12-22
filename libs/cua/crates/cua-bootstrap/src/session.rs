@@ -22,7 +22,7 @@
 /// Well-known locale-free SID for `BUILTIN\Administrators`.
 pub const LOCAL_ADMIN_SID: &str = "S-1-5-32-544";
 
-/// Layer 2 Session Account mandated by ADR-0006 / #113 (local account only).
+/// Expected local interactive session account name (local SAM account only).
 pub const EXPECTED_SESSION_ACCOUNT: &str = "sandbox";
 
 /// Native local host and console contract required to authorize a Session Account.
