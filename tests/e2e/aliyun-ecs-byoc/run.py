@@ -233,12 +233,7 @@ def _is_e2e_leaked_resource(item: dict, run_id: str, owner: str | None = None) -
         return True
     if owner and res_owner == owner:
         return True
-    name = (
-        item.get("SecurityGroupName")
-        or item.get("VpcName")
-        or item.get("InstanceName")
-        or ""
-    )
+    name = item.get("SecurityGroupName") or item.get("VpcName") or item.get("InstanceName") or ""
     if name in ("cua-sandboxes-dryrun", "cua-sb-dryrun"):
         return True
     if not space and not created_by and not res_owner:
@@ -349,9 +344,7 @@ def run_cargo_test(args: list[str], env: dict[str, str]) -> tuple[int, dict[str,
     return proc.returncode, parse_cargo_test_output(proc.stdout, proc.stderr)
 
 
-def run_baseline_lane(
-    expected: list[dict], env: dict[str, str]
-) -> tuple[int, dict[str, str]]:
+def run_baseline_lane(expected: list[dict], env: dict[str, str]) -> tuple[int, dict[str, str]]:
     unit_cmd = [sys.executable, "-m", "unittest", str(SUITE / "test_runner.py")]
     print(f"$ {' '.join(unit_cmd)}", flush=True)
     unit_rc = subprocess.run(unit_cmd, env=env, cwd=REPO).returncode
@@ -373,9 +366,7 @@ def run_baseline_lane(
     return rc, observed
 
 
-def run_hermetic_lane(
-    tier: int | None, env: dict[str, str]
-) -> tuple[int, dict[str, str]]:
+def run_hermetic_lane(tier: int | None, env: dict[str, str]) -> tuple[int, dict[str, str]]:
     if tier is not None:
         files = [TIER_FILES[tier]]
     else:
