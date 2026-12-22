@@ -16,8 +16,8 @@ interval. Client and guest UTC timestamps may differ due to clock skew.
 
 | Stage | Interpretation |
 | --- | --- |
-| `pre_launch` | Elapsed time since the provider began handling create. Includes `prepare_provision_ms` and `prepare_join_ms`. |
-| `run_instances_request`, `run_instances_response` | One ECS launch attempt per candidate zone. `network_ms` measures network preparation. Response `elapsed_ms` measures the API call, including internal retries. |
+| `pre_launch` | Elapsed time since the provider began handling create. Includes `prepare_provision_ms`, `prepare_join_ms`, and `bootstrap_mode` (`standard` or `ecs-v1`). |
+| `run_instances_request`, `run_instances_response` | One ECS launch attempt per candidate zone. `network_ms` measures network preparation and `bootstrap_mode` records the selected Windows contract. Response `elapsed_ms` measures the API call, including internal retries. |
 | `provision` | Duration of the cloud provision call, including network work, launch attempts, and the follow-up metadata request. |
 | `static_relay_wait_start` | Start of the authenticated readiness check and its time budget. |
 | `static_relay_first_observed_success`, `static_relay_wait_end` | First successful authenticated `GetCapabilities` or failed wait. Includes elapsed time, probe attempts, cloud liveness checks and outcome. Polling can observe success after the guest joins. |
@@ -52,6 +52,25 @@ cloud check can see a temporary `stopped` state before the instance starts.
 This logs `alive_deferred` and continues probing for an authenticated reply.
 A later `stopped` result still fails the wait. Resume and Account Relay do
 not use this exception. Account Relay keeps its own polling schedule.
+
+## Accelerated ECS bootstrap (`ecs-v1`)
+
+An explicitly requested private (`ImageOwnerAlias=self`) Windows image tagged
+with `cr-cua-bootstrap=ecs-v1`, `cr-status=accepted`, and
+`cr-cold-boot-verified=true` (with optional `cr-cua-disk=standard` or
+`system-only`) switches `bootstrap_mode` to `ecs-v1`. Images without
+`cr-cua-bootstrap` stay on the `standard` path; unknown, unaccepted, unverified,
+or non-private tagged images fail closed before provisioning. When
+`cr-cua-disk=system-only` is set, `DescribeImages.DiskDeviceMappings` must
+declare strictly one `system` disk (missing, unknown, or attached-disk layouts
+fail closed).
+
+Accelerated launches require `--no-public-ip`, an isolated single-sandbox VM,
+and a finite TTL, keep direct `RunInstances` system disk only, preserve a fresh
+per-instance `RunInstances.Password` for the Deploy Account (never placed in
+the accelerated config/UserData, persistent records, or logs), and deliver a
+strict v1 `[powershell]` envelope rendered by `cua-bootstrap`. Redacted guest
+milestones are recorded in `C:\ProgramData\cua\logs\bootstrap.log`.
 
 See the [cold-start comparison procedure](../../../../../tests/e2e/aliyun-ecs-byoc/README.md#comparing-windows-cold-starts)
 for fresh VM measurements, Windows event 6005 and cleanup.

@@ -341,6 +341,9 @@ pub fn decode_ps_puts(user_data: &str) -> BTreeMap<String, String> {
 }
 
 pub fn extract_machine_id(user_data: &str) -> Option<String> {
+    if let Ok(Some(cfg)) = cua_bootstrap::Config::parse_user_data(user_data) {
+        return Some(cfg.machine_id);
+    }
     let (files, ps_files) = (
         decode_cloud_init_write_files(user_data),
         decode_ps_puts(user_data),

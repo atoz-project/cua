@@ -2124,6 +2124,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "cua-bootstrap"
+version = "0.1.0"
+dependencies = [
+ "base64 0.22.1",
+ "hex",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "thiserror 2.0.20",
+ "url",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
 name = "cua-byoc"
 version = "0.31.903"
 dependencies = [
@@ -2135,6 +2149,7 @@ dependencies = [
  "aws-types",
  "base64 0.22.1",
  "cua-auth",
+ "cua-bootstrap",
  "cua-contrib",
  "cua-home",
  "cua-host",

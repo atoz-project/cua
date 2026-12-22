@@ -264,6 +264,27 @@ pub(crate) async fn run_preflight_test(api: &AliyunEcs, conn: &Connection) -> Te
     let mut custom_images_ok = true;
     if let Some(ref win_id) = conn.windows_image_id {
         match image::validate_image_id(api, conn, &conn.region, win_id, "windows").await {
+            Ok(img) if img.bootstrap.is_accelerated() && !conn.no_public_ip => {
+                t.check(
+                    "windows_image",
+                    false,
+                    format!(
+                        "Windows Cloud Image ID {} uses accelerated bootstrap ({}) which requires --no-public-ip (isolated private instance without a public IP)",
+                        img.image_id,
+                        img.bootstrap.as_str()
+                    ),
+                );
+                custom_images_ok = false;
+            }
+            Ok(img) if img.bootstrap.is_accelerated() => t.check(
+                "windows_image",
+                true,
+                format!(
+                    "Windows Cloud Image ID {} available (accelerated bootstrap {})",
+                    img.image_id,
+                    img.bootstrap.as_str()
+                ),
+            ),
             Ok(img) => t.check(
                 "windows_image",
                 true,

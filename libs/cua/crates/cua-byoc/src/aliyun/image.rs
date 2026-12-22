@@ -4,6 +4,8 @@
 //! Alibaba Cloud ECS Cloud Image ID resolution, validation, and official OS
 //! image fallback.
 
+use std::collections::BTreeMap;
+
 use cua_sandbox_core::Error;
 use serde_json::Value;
 
@@ -11,7 +13,26 @@ use super::AliyunEcs;
 use super::client::ECS_API_VERSION;
 use super::sizing::system_disk_for;
 use crate::api::Result;
-use crate::model::{Connection, ProvisionSpec};
+use crate::model::{Connection, ProvisionSpec, WindowsBootstrapMode, WindowsDiskMode};
+
+/// ECS image tag declaring an accelerated Cua bootstrap capability.
+pub const TAG_CUA_BOOTSTRAP: &str = "cr-cua-bootstrap";
+/// Supported accelerated bootstrap capability value for Alibaba Cloud ECS Windows images.
+pub const BOOTSTRAP_ECS_V1: &str = "ecs-v1";
+/// ECS image tag declaring Cloud Range release acceptance status.
+pub const TAG_CR_STATUS: &str = "cr-status";
+/// Accepted value required on [`TAG_CR_STATUS`] for accelerated images.
+pub const CR_STATUS_ACCEPTED: &str = "accepted";
+/// ECS image tag attesting verified cold-boot readiness.
+pub const TAG_COLD_BOOT_VERIFIED: &str = "cr-cold-boot-verified";
+/// Verified value required on [`TAG_COLD_BOOT_VERIFIED`] for accelerated images.
+pub const COLD_BOOT_VERIFIED_TRUE: &str = "true";
+/// Optional ECS image tag declaring the guest disk initialization variant.
+pub const TAG_CUA_DISK: &str = "cr-cua-disk";
+/// Standard disk initialization variant on [`TAG_CUA_DISK`].
+pub const DISK_STANDARD: &str = "standard";
+/// Dedicated no-data-disk experiment variant on [`TAG_CUA_DISK`].
+pub const DISK_SYSTEM_ONLY: &str = "system-only";
 
 /// Resolved Alibaba Cloud ECS Cloud Image ID and metadata.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -26,6 +47,8 @@ pub struct ResolvedCloudImage {
     pub source: &'static str,
     /// Lowercased `ImageOwnerAlias` from `DescribeImages` (`"system"`, `"self"`, etc.).
     pub owner_alias: Option<String>,
+    /// Selected Windows bootstrap contract derived from `DescribeImages` metadata and tags.
+    pub bootstrap: WindowsBootstrapMode,
 }
 
 fn is_headless_windows(img: &Value) -> bool {
@@ -79,6 +102,124 @@ fn is_en_image(img: &Value) -> bool {
     let name = img["ImageName"].as_str().unwrap_or("").to_ascii_lowercase();
     let en = img["OSNameEn"].as_str().unwrap_or("").to_ascii_lowercase();
     name.contains("en-us") || name.contains("_en_") || en.contains("english")
+}
+
+fn parse_image_tags(img: &Value, image_id: &str) -> Result<BTreeMap<String, String>> {
+    let mut out = BTreeMap::new();
+    for item in img["Tags"]["Tag"].as_array().into_iter().flatten() {
+        let k = item["TagKey"].as_str().or_else(|| item["Key"].as_str());
+        let v = item["TagValue"].as_str().or_else(|| item["Value"].as_str());
+        if let (Some(k), Some(v)) = (k, v)
+            && let Some(prev) = out.insert(k.to_string(), v.to_string())
+            && k.starts_with("cr-")
+            && prev != v
+        {
+            return Err(Error::InvalidArgument(format!(
+                "aliyun-ecs: Cloud Image ID {image_id:?} returned conflicting duplicate tag {k:?}"
+            )));
+        }
+    }
+    Ok(out)
+}
+
+fn validate_system_only_disk_layout(img: &Value, image_id: &str) -> Result<()> {
+    let Some(mappings) = img["DiskDeviceMappings"]["DiskDeviceMapping"].as_array() else {
+        return Err(Error::InvalidArgument(format!(
+            "aliyun-ecs: Cloud Image ID {image_id:?} with {TAG_CUA_DISK}={DISK_SYSTEM_ONLY} is missing DescribeImages.DiskDeviceMappings (cannot verify system-only disk layout)"
+        )));
+    };
+    if mappings.is_empty() {
+        return Err(Error::InvalidArgument(format!(
+            "aliyun-ecs: Cloud Image ID {image_id:?} with {TAG_CUA_DISK}={DISK_SYSTEM_ONLY} has empty DescribeImages.DiskDeviceMappings (cannot verify system-only disk layout)"
+        )));
+    }
+    let mut system_disks = 0usize;
+    for mapping in mappings {
+        let disk_type = mapping["Type"].as_str().map(str::trim).unwrap_or("");
+        if disk_type.is_empty() {
+            return Err(Error::InvalidArgument(format!(
+                "aliyun-ecs: Cloud Image ID {image_id:?} with {TAG_CUA_DISK}={DISK_SYSTEM_ONLY} has a DescribeImages.DiskDeviceMappings entry with missing/unknown Type"
+            )));
+        }
+        if disk_type.eq_ignore_ascii_case("system") {
+            system_disks += 1;
+        } else {
+            return Err(Error::InvalidArgument(format!(
+                "aliyun-ecs: Cloud Image ID {image_id:?} with {TAG_CUA_DISK}={DISK_SYSTEM_ONLY} has non-system attached disk (Type={disk_type:?}) in DescribeImages.DiskDeviceMappings"
+            )));
+        }
+    }
+    if system_disks != 1 {
+        return Err(Error::InvalidArgument(format!(
+            "aliyun-ecs: Cloud Image ID {image_id:?} with {TAG_CUA_DISK}={DISK_SYSTEM_ONLY} must declare exactly one system disk in DescribeImages.DiskDeviceMappings (got {system_disks})"
+        )));
+    }
+    Ok(())
+}
+
+fn classify_image_bootstrap(
+    img: &Value,
+    image_id: &str,
+    os_type: &str,
+    owner_alias: Option<&str>,
+    explicit_request: bool,
+) -> Result<WindowsBootstrapMode> {
+    let tags = parse_image_tags(img, image_id)?;
+    let Some(cap) = tags.get(TAG_CUA_BOOTSTRAP).map(String::as_str) else {
+        return Ok(WindowsBootstrapMode::Standard);
+    };
+
+    if !explicit_request {
+        return Err(Error::InvalidArgument(format!(
+            "aliyun-ecs: Cloud Image ID {image_id:?} carries {TAG_CUA_BOOTSTRAP}={cap:?}, which requires an explicitly requested private Windows image"
+        )));
+    }
+    if !os_type.eq_ignore_ascii_case("windows") {
+        return Err(Error::InvalidArgument(format!(
+            "aliyun-ecs: Cloud Image ID {image_id:?} carries {TAG_CUA_BOOTSTRAP}={cap:?}, which is only supported for Windows images (got OSType {os_type:?})"
+        )));
+    }
+    if cap != BOOTSTRAP_ECS_V1 {
+        return Err(Error::InvalidArgument(format!(
+            "aliyun-ecs: Cloud Image ID {image_id:?} has unsupported {TAG_CUA_BOOTSTRAP} value {cap:?} (expected {BOOTSTRAP_ECS_V1:?})"
+        )));
+    }
+
+    let is_public = img["IsPublic"].as_bool() == Some(true);
+    if owner_alias != Some("self") || is_public {
+        return Err(Error::InvalidArgument(format!(
+            "aliyun-ecs: Cloud Image ID {image_id:?} with {TAG_CUA_BOOTSTRAP}={BOOTSTRAP_ECS_V1} must be a private self-owned image (got ImageOwnerAlias={owner_alias:?}, IsPublic={is_public})"
+        )));
+    }
+
+    let status = tags.get(TAG_CR_STATUS).map(String::as_str);
+    if status != Some(CR_STATUS_ACCEPTED) {
+        return Err(Error::InvalidArgument(format!(
+            "aliyun-ecs: Cloud Image ID {image_id:?} with {TAG_CUA_BOOTSTRAP}={BOOTSTRAP_ECS_V1} requires tag {TAG_CR_STATUS}={CR_STATUS_ACCEPTED:?} (got {status:?})"
+        )));
+    }
+
+    let cold_boot = tags.get(TAG_COLD_BOOT_VERIFIED).map(String::as_str);
+    if cold_boot != Some(COLD_BOOT_VERIFIED_TRUE) {
+        return Err(Error::InvalidArgument(format!(
+            "aliyun-ecs: Cloud Image ID {image_id:?} with {TAG_CUA_BOOTSTRAP}={BOOTSTRAP_ECS_V1} requires tag {TAG_COLD_BOOT_VERIFIED}={COLD_BOOT_VERIFIED_TRUE:?} (got {cold_boot:?})"
+        )));
+    }
+
+    let disk_mode = match tags.get(TAG_CUA_DISK).map(String::as_str) {
+        None | Some(DISK_STANDARD) => WindowsDiskMode::Standard,
+        Some(DISK_SYSTEM_ONLY) => {
+            validate_system_only_disk_layout(img, image_id)?;
+            WindowsDiskMode::SystemOnly
+        }
+        Some(other) => {
+            return Err(Error::InvalidArgument(format!(
+                "aliyun-ecs: Cloud Image ID {image_id:?} has unsupported {TAG_CUA_DISK} value {other:?} (expected {DISK_STANDARD:?} or {DISK_SYSTEM_ONLY:?})"
+            )));
+        }
+    };
+
+    Ok(WindowsBootstrapMode::AliyunEcsV1 { disk_mode })
 }
 
 fn parse_size_and_owner(img: &Value, default_owner: Option<&str>) -> (Option<u32>, Option<String>) {
@@ -195,16 +336,20 @@ pub(crate) async fn validate_image_id(
         )));
     }
     let (size_gb, owner_alias) = parse_size_and_owner(img, None);
+    let resolved_id = img["ImageId"]
+        .as_str()
+        .unwrap_or(image_id)
+        .trim()
+        .to_string();
+    let bootstrap =
+        classify_image_bootstrap(img, &resolved_id, &os_type, owner_alias.as_deref(), true)?;
     Ok(ResolvedCloudImage {
-        image_id: img["ImageId"]
-            .as_str()
-            .unwrap_or(image_id)
-            .trim()
-            .to_string(),
+        image_id: resolved_id,
         os_type,
         size_gb,
         source: "explicit",
         owner_alias,
+        bootstrap,
     })
 }
 
@@ -282,12 +427,16 @@ pub(crate) async fn resolve_official_image(
         .trim()
         .to_string();
     let (size_gb, owner_alias) = parse_size_and_owner(&img, Some("system"));
+    let os_type = if is_windows { "windows" } else { "linux" };
+    let bootstrap =
+        classify_image_bootstrap(&img, &image_id, os_type, owner_alias.as_deref(), false)?;
     Ok(ResolvedCloudImage {
         image_id,
-        os_type: if is_windows { "windows" } else { "linux" }.into(),
+        os_type: os_type.into(),
         size_gb,
         source: "official-fallback",
         owner_alias,
+        bootstrap,
     })
 }
 
@@ -431,5 +580,49 @@ mod tests {
 
         let only_core = vec![images[0].clone(), images[1].clone()];
         assert!(pick_official_image(&only_core, true).is_none());
+    }
+
+    #[test]
+    fn classify_image_bootstrap_rejects_conflicting_duplicate_cr_tags_and_official_fallback() {
+        let dup = serde_json::json!({
+            "ImageId": "m-dup-status",
+            "ImageOwnerAlias": "self",
+            "IsPublic": false,
+            "Tags": { "Tag": [
+                { "TagKey": "cr-cua-bootstrap", "TagValue": "ecs-v1" },
+                { "TagKey": "cr-status", "TagValue": "accepted" },
+                { "TagKey": "cr-status", "TagValue": "candidate" },
+                { "TagKey": "cr-cold-boot-verified", "TagValue": "true" }
+            ]}
+        });
+        let err = classify_image_bootstrap(&dup, "m-dup-status", "windows", Some("self"), true)
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("conflicting duplicate tag"),
+            "{err}"
+        );
+
+        let official_tagged = serde_json::json!({
+            "ImageId": "win2025_tagged.vhd",
+            "ImageOwnerAlias": "self",
+            "IsPublic": false,
+            "Tags": { "Tag": [
+                { "TagKey": "cr-cua-bootstrap", "TagValue": "ecs-v1" },
+                { "TagKey": "cr-status", "TagValue": "accepted" },
+                { "TagKey": "cr-cold-boot-verified", "TagValue": "true" }
+            ]}
+        });
+        let err_off = classify_image_bootstrap(
+            &official_tagged,
+            "win2025_tagged.vhd",
+            "windows",
+            Some("self"),
+            false,
+        )
+        .unwrap_err();
+        assert!(
+            err_off.to_string().contains("explicitly requested"),
+            "{err_off}"
+        );
     }
 }
