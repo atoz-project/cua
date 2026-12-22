@@ -1,0 +1,619 @@
+#!/usr/bin/env python3
+"""Hermetic unit tests for the opt-in live Windows desktop probe (T2/T3)."""
+
+from __future__ import annotations
+
+import base64
+import builtins
+import importlib.util
+import io
+import json
+import os
+import stat
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+import warnings
+from collections.abc import Callable, Sequence
+from contextlib import redirect_stderr, redirect_stdout
+from pathlib import Path
+from typing import Any, TypeVar
+from unittest import mock
+
+SUITE = Path(__file__).resolve().parent
+sys.path.insert(0, str(SUITE))
+
+import desktop_probe  # noqa: E402
+
+_HAS_PILLOW = importlib.util.find_spec("PIL") is not None
+_T = TypeVar("_T")
+
+
+class FakeClock:
+    def __init__(self, start: float = 160.0) -> None:
+        self.now = start
+
+    def __call__(self) -> float:
+        return self.now
+
+    def sleep(self, seconds: float) -> None:
+        self.now += seconds
+
+
+class FakePopen:
+    def __init__(
+        self,
+        result_fn: Callable[[], subprocess.CompletedProcess[str]],
+        *,
+        exit_early: bool = False,
+        wait_timeout: bool = False,
+    ) -> None:
+        self._result_fn = result_fn
+        self._wait_timeout = wait_timeout
+        self.returncode: int | None = 0 if exit_early else None
+        self.terminated = False
+
+    def poll(self) -> int | None:
+        return -15 if self.terminated else self.returncode
+
+    def communicate(self, timeout: float | None = None) -> tuple[str, str]:
+        if self._wait_timeout and not self.terminated:
+            raise subprocess.TimeoutExpired(["cua"], timeout or 1.0)
+        res = self._result_fn()
+        self.returncode = res.returncode
+        return res.stdout, res.stderr
+
+    def terminate(self) -> None:
+        self.terminated, self.returncode = True, -15
+
+    def kill(self) -> None:
+        self.terminated, self.returncode = True, -9
+
+
+def _healthy_desktop(**overrides: object) -> dict[str, object]:
+    return {
+        "session_id": 1,
+        "active_console_session_id": 1,
+        "username": "sandbox",
+        "input_desktop": "Default",
+        "explorer_count": 1,
+        "spacesd_count": 1,
+        "foreground_hwnd": 1001,
+        "foreground_pid": 2002,
+        "foreground_process": "explorer",
+        "visible_processes": ["explorer", "RuntimeBroker"],
+        "oobe_in_progress": False,
+        "system_setup_in_progress": False,
+        **overrides,
+    }
+
+
+def _ready_confirmed(**overrides: object) -> dict[str, object]:
+    return {
+        "ready_file": True,
+        "form_hwnd": 77777,
+        "form_pid": 8888,
+        "fg_hwnd": 77777,
+        "fg_pid": 8888,
+        "fg_process": "powershell",
+        "input_desktop": "Default",
+        "session": 1,
+        "active_console_session": 1,
+        **overrides,
+    }
+
+
+class FakeCli:
+    """Drop-in `subprocess.run` + `subprocess.Popen` seam matching Cua CLI contracts."""
+
+    def __init__(self, clock: FakeClock, **cfg: Any) -> None:
+        self.clock = clock
+        self.cfg = cfg
+        self.calls: list[list[str]] = []
+        self.scripts: list[str] = []
+        self.shot_paths: list[Path] = []
+        self.typed: list[str] = []
+        self.procs: list[FakePopen] = []
+        self._idx = {"desk": 0, "shot": 0, "ready": 0, "type": 0}
+        self._last_typed = ""
+
+    def _next(self, key: str, items: Sequence[_T]) -> _T:
+        i = self._idx[key]
+        self._idx[key] = i + 1
+        return items[min(i, len(items) - 1)]
+
+    def validate_shot(self, path: Path) -> desktop_probe.ScreenshotReport:
+        assert path.is_file()
+        reports: Sequence[desktop_probe.ScreenshotReport] = self.cfg.get("shot_reports") or [
+            desktop_probe.ScreenshotReport(True, 640, 480, 32, 4096)
+        ]
+        return self._next("shot", reports)
+
+    def run(self, argv: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        self.calls.append(list(argv))
+        self.clock.now += 0.5
+        if argv[1:4] == ["--embedded", "sb", "screenshot"]:
+            out = Path(argv[argv.index("-o") + 1])
+            self.shot_paths.append(out)
+            rc = int(self.cfg.get("shot_rc", 0))
+            if rc == 0:
+                out.write_bytes(b"\x89PNG\r\n\x1a\n" + b"x" * 128)
+            return subprocess.CompletedProcess(argv, rc, f"wrote {out}\n", "")
+        if argv[1:5] == ["--embedded", "do", "--no-record", "switch"]:
+            target = argv[5]
+            exp = target.split(":", 1)[1] if target.startswith("relay:") else target
+            home = Path(kwargs["env"]["CUA_HOME"])
+            home.mkdir(parents=True, exist_ok=True)
+            target_json = self.cfg.get("switch_target_json", {"provider": "sandbox", "name": exp})
+            (home / "do_target.json").write_text(json.dumps(target_json), encoding="utf-8")
+            stdout = self.cfg.get("switch_stdout", f"✅ Switched to {exp}\n")
+            return subprocess.CompletedProcess(argv, int(self.cfg.get("switch_rc", 0)), stdout, "")
+        if argv[1:5] == ["--embedded", "do", "--no-record", "type"]:
+            rc = self._next("type", self.cfg.get("type_rcs", (0,)))
+            if rc == 0:
+                self.typed.append(argv[5])
+                self._last_typed = argv[5]
+            return subprocess.CompletedProcess(argv, rc, "✅ typed\n" if rc == 0 else "", "")
+        if argv[1:4] == ["--embedded", "sb", "exec"]:
+            script = base64.b64decode(argv[argv.index("-EncodedCommand") + 1]).decode("utf-16-le")
+            self.scripts.append(script)
+            if "CUA_DESKTOP_STATE=" in script:
+                item = self._next("desk", self.cfg.get("desktop_states") or [_healthy_desktop()])
+                if isinstance(item, Exception):
+                    raise item
+                return subprocess.CompletedProcess(
+                    argv, 0, f"CUA_DESKTOP_STATE={json.dumps(item)}\n", ""
+                )
+            if "CUA_T3_READY=" in script:
+                ready = self._next("ready", self.cfg.get("ready_checks") or [_ready_confirmed()])
+                if isinstance(ready, Exception):
+                    raise ready
+                return subprocess.CompletedProcess(
+                    argv, 0, f"CUA_T3_READY={json.dumps(ready)}\n", ""
+                )
+        raise AssertionError(f"unexpected CLI argv: {argv}")
+
+    def spawn(self, argv: list[str], **_kwargs: Any) -> FakePopen:
+        self.calls.append(list(argv))
+        self.clock.now += 0.5
+        self.scripts.append(
+            base64.b64decode(argv[argv.index("-EncodedCommand") + 1]).decode("utf-16-le")
+        )
+        self._last_typed = ""
+
+        def make_res() -> subprocess.CompletedProcess[str]:
+            self.clock.now += 0.5
+            rb = self.cfg.get("readback_override")
+            payload = {
+                "readback": self._last_typed if rb is None else rb,
+                "session": self.cfg.get("form_session", 1),
+                "hwnd": 77777,
+                "pid": 8888,
+                "foreground_confirmed": self.cfg.get("form_fg_confirmed", True),
+                "closed": self.cfg.get("window_closed", True),
+            }
+            return subprocess.CompletedProcess(
+                argv, 0, f"CUA_T3_RESULT={json.dumps(payload)}\n", ""
+            )
+
+        proc = FakePopen(
+            make_res,
+            exit_early=bool(self.cfg.get("form_exit_early", False)),
+            wait_timeout=bool(self.cfg.get("form_wait_timeout", False)),
+        )
+        self.procs.append(proc)
+        return proc
+
+
+class SafetyDesktopAndScreenshotTests(unittest.TestCase):
+    def test_sandbox_name_and_isolated_env_guards(self) -> None:
+        self.assertEqual(desktop_probe.validate_sandbox_name("win-trial-01"), "win-trial-01")
+        self.assertEqual(desktop_probe.validate_sandbox_name("relay:0123abcd"), "relay:0123abcd")
+        for bad in ("", "host", "HOST", "host:x", "url", "local", "--help", "a b", "../x"):
+            with self.assertRaises(desktop_probe.ProbeConfigError) as ctx:
+                desktop_probe.validate_sandbox_name(bad)
+            self.assertEqual(ctx.exception.error_code, "invalid_target_name")
+
+        for bad_home in (None, desktop_probe.real_user_home() / ".cua"):
+            with self.assertRaises(desktop_probe.ProbeConfigError) as ctx:
+                desktop_probe.prepare_isolated_env(cua_home=bad_home, base_env={"PATH": "/usr/bin"})
+            self.assertEqual(ctx.exception.error_code, "unsafe_cua_home")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp) / "cua-home"
+            home.mkdir()
+            env = desktop_probe.prepare_isolated_env(
+                cua_home=home,
+                base_env={
+                    "PATH": "/usr/bin",
+                    "CUA_DAEMON": "http://127.0.0.1:9",
+                    "CUA_HOST_ENV_URL": "x",
+                },
+            )
+            self.assertEqual(env["CUA_HOME"], str(home.resolve()))
+            self.assertNotIn("CUA_DAEMON", env)
+            self.assertNotIn("CUA_HOST_ENV_URL", env)
+
+            (home / "host_consented").write_text("consented", encoding="utf-8")
+            with self.assertRaises(desktop_probe.ProbeConfigError) as consent_ctx:
+                desktop_probe.prepare_isolated_env(cua_home=home, base_env={"PATH": "/usr/bin"})
+            self.assertEqual(consent_ctx.exception.error_code, "host_consent_present")
+
+    def test_ps51_encoded_commands_fit_7950_limit_and_check_actual_foreground(self) -> None:
+        self.assertEqual(desktop_probe.encode_powershell_utf16le_b64("hi"), "aABpAA==")
+        with self.assertRaises(ValueError):
+            desktop_probe.encode_powershell_utf16le_b64("x" * 3000)
+
+        for script in (
+            desktop_probe.build_desktop_inspect_script(),
+            desktop_probe.build_desktop_inspect_script(ready_trial_id="abc123def456"),
+            desktop_probe.build_textbox_form_script(trial_id="abc123def456"),
+            desktop_probe.build_textbox_form_script(trial_id="abc123def456", expected_user=None),
+        ):
+            encoded = desktop_probe.encode_powershell_utf16le_b64(script)
+            self.assertLessEqual(len(encoded), desktop_probe.MAX_ENCODED_COMMAND_CHARS)
+            self.assertIn("GetForegroundWindow", script)
+            self.assertIn("WTSGetActiveConsoleSessionId", script)
+            for forbidden in ("Clipboard", "SendKeys", "Set-ItemProperty"):
+                self.assertNotIn(forbidden, script)
+
+        seen = {desktop_probe.generate_probe_digits() for _ in range(15)}
+        self.assertEqual(len(seen), 15)
+        self.assertTrue(
+            all(len(v) == 12 and v.isascii() and v.isdigit() and len(set(v)) >= 6 for v in seen)
+        )
+
+    def test_desktop_state_accepts_session1_console_and_rejects_wrong_or_blocked_ui(self) -> None:
+        self.assertIsNone(desktop_probe.validate_desktop_state(_healthy_desktop()))
+        self.assertIsNone(
+            desktop_probe.validate_desktop_state(
+                _healthy_desktop(username="alice"), expected_user=None
+            )
+        )
+        for overrides, expected in (
+            ({"session_id": 0}, "wrong_session"),
+            ({"active_console_session_id": 0xFFFFFFFF}, "inactive_console"),
+            ({"username": "defaultuser0"}, "wrong_user"),
+            ({"username": "SYSTEM"}, "wrong_user"),
+            ({"explorer_count": 0}, "explorer_missing"),
+            ({"spacesd_count": 0}, "spacesd_missing"),
+            ({"input_desktop": "OtherDesk"}, "wrong_desktop"),
+            ({"input_desktop": "Winlogon"}, "desktop_blocked"),
+            ({"oobe_in_progress": True}, "desktop_blocked"),
+            ({"foreground_process": "WWAHost"}, "desktop_blocked"),
+            ({"visible_processes": ["explorer", "CloudExperienceHost"]}, "desktop_blocked"),
+            ({"visible_processes": ["explorer", "LogonUI"]}, "desktop_blocked"),
+        ):
+            self.assertEqual(
+                desktop_probe.validate_desktop_state(_healthy_desktop(**overrides)), expected
+            )
+
+    def test_missing_pillow_fails_clearly_before_cli_calls(self) -> None:
+        real_import = builtins.__import__
+
+        def block_pil(name: str, *args: Any, **kwargs: Any) -> Any:
+            if name == "PIL" or name.startswith("PIL."):
+                raise ImportError("No module named 'PIL'")
+            return real_import(name, *args, **kwargs)
+
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            mock.patch("builtins.__import__", side_effect=block_pil),
+        ):
+            home = Path(tmp) / "home"
+            home.mkdir()
+            with self.assertRaises(desktop_probe.MissingDependencyError) as ctx:
+                desktop_probe.validate_screenshot(Path(tmp) / "x.png")
+            self.assertEqual(ctx.exception.error_code, "missing_pillow")
+            self.assertIn("uv run --with pillow", str(ctx.exception))
+
+            called: list[list[str]] = []
+            with self.assertRaises(desktop_probe.MissingDependencyError):
+                desktop_probe.probe(
+                    "/bin/cua",
+                    "win-1",
+                    0.0,
+                    cua_home=home,
+                    runner=lambda argv, **_: called.append(argv),  # type: ignore[arg-type,return-value]
+                )
+            self.assertEqual(called, [])
+
+    @unittest.skipUnless(_HAS_PILLOW, "Pillow not installed (run with `uv run --with pillow`)")
+    def test_pillow_screenshot_validation_positive_blank_and_invalid(self) -> None:
+        from PIL import Image  # type: ignore[import-not-found]
+
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp)
+            desk = Image.new("RGB", (360, 260))
+            px = desk.load()
+            assert px is not None
+            for y in range(260):
+                color = (24, 28, 36) if y >= 220 else (20 + (y // 15) * 10, 60 + (y // 15) * 8, 140)
+                for x in range(360):
+                    px[x, y] = color
+            good = p / "good.png"
+            desk.save(good, format="PNG")
+            rep = desktop_probe.validate_screenshot(good)
+            self.assertTrue(
+                rep.valid and (rep.width, rep.height) == (360, 260) and rep.distinct_colors >= 8
+            )
+
+            black = Image.new("RGB", (360, 260), (0, 0, 0))
+            black_p = p / "black.png"
+            black.save(black_p, format="PNG")
+            self.assertEqual(
+                desktop_probe.validate_screenshot(black_p).error_code, "blank_screenshot"
+            )
+
+            bpx = black.load()
+            assert bpx is not None
+            bpx[10, 10] = (255, 255, 255)
+            cursor_p = p / "cursor.png"
+            black.save(cursor_p, format="PNG")
+            self.assertEqual(
+                desktop_probe.validate_screenshot(cursor_p).error_code, "blank_screenshot"
+            )
+
+            tiny_p = p / "tiny.png"
+            desk.resize((64, 48)).save(tiny_p, format="PNG")
+            self.assertEqual(
+                desktop_probe.validate_screenshot(tiny_p).error_code, "invalid_screenshot"
+            )
+
+            trunc_p = p / "trunc.png"
+            raw = good.read_bytes()
+            trunc_p.write_bytes(raw[: len(raw) // 2])
+            self.assertEqual(
+                desktop_probe.validate_screenshot(trunc_p).error_code, "invalid_screenshot"
+            )
+
+            bad_p = p / "bad.png"
+            bad_p.write_bytes(b"not-a-png" * 20)
+            self.assertEqual(
+                desktop_probe.validate_screenshot(bad_p).error_code, "invalid_screenshot"
+            )
+
+
+class ProbeOrchestrationTests(unittest.TestCase):
+    def _run(
+        self, home: Path, cli: FakeCli, clock: FakeClock, **kw: Any
+    ) -> desktop_probe.DesktopProbeResult:
+        return desktop_probe.probe(
+            "/usr/local/bin/cua",
+            kw.pop("name", "win-trial-01"),
+            100.0,
+            cua_home=home,
+            runner=cli.run,
+            spawner=cli.spawn,
+            screenshot_validator=cli.validate_shot,
+            clock=clock,
+            sleep=clock.sleep,
+            **kw,
+        )
+
+    def test_positive_probe_with_retries_monotonic_timing_and_cleanup(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp) / "home"
+            home.mkdir()
+            clock = FakeClock(160.0)
+            cli = FakeCli(
+                clock,
+                shot_reports=[
+                    desktop_probe.ScreenshotReport(False, 640, 480, 1, 1000, "blank_screenshot"),
+                    desktop_probe.ScreenshotReport(True, 640, 480, 24, 5000, None),
+                ],
+                ready_checks=[
+                    _ready_confirmed(ready_file=False, fg_hwnd=1001, fg_pid=2002),
+                    _ready_confirmed(),
+                ],
+                type_rcs=[1, 0],
+            )
+            digits = "482910375621"
+            res = self._run(home, cli, clock, digit_generator=lambda: digits)
+            self.assertTrue(
+                res.ok and res.foreground_confirmed and res.readback_matched and res.window_closed
+            )
+            self.assertAlmostEqual(res.t2_seconds or 0.0, 63.0, places=3)
+            self.assertGreater(res.t3_seconds or 0.0, res.t2_seconds or 0.0)
+            self.assertEqual(res.failure_counts, {"blank_screenshot": 1, "type_command_failed": 1})
+            self.assertEqual(cli.typed, [digits])
+            self.assertFalse(any(digits in s for s in cli.scripts))
+            self.assertFalse(any(p.exists() for p in cli.shot_paths))
+            self.assertNotIn(digits, json.dumps(res.to_dict()))
+
+    def test_blocked_wrong_desktop_and_t3_wwahost_have_no_typing_side_effects(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp) / "home"
+            home.mkdir()
+            for state, code in (
+                (_healthy_desktop(session_id=0), "wrong_session"),
+                (
+                    _healthy_desktop(
+                        foreground_process="WWAHost", visible_processes=["explorer", "WWAHost"]
+                    ),
+                    "desktop_blocked",
+                ),
+            ):
+                c = FakeClock()
+                cli = FakeCli(c, desktop_states=[state])
+                r = self._run(home, cli, c, t2_timeout=1.5)
+                self.assertEqual((r.ok, r.error_code, r.t2_seconds), (False, code, None))
+                self.assertEqual((cli.shot_paths, cli.typed, cli.procs), ([], [], []))
+
+            c_t3 = FakeClock()
+            cli_t3 = FakeCli(
+                c_t3,
+                ready_checks=[
+                    _ready_confirmed(ready_file=False, fg_hwnd=9, fg_pid=9, fg_process="WWAHost")
+                ],
+            )
+            r_t3 = self._run(home, cli_t3, c_t3, max_t3_attempts=1, ready_timeout=1.5)
+            self.assertEqual((r_t3.ok, r_t3.error_code), (False, "desktop_blocked"))
+            self.assertEqual(cli_t3.typed, [])
+            self.assertTrue(cli_t3.procs[0].terminated)
+
+    def test_invalid_shot_timeouts_mismatch_unclosed_early_exit_and_host_switch(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp) / "home"
+            home.mkdir()
+            cases: list[tuple[dict[str, Any], dict[str, Any], str]] = [
+                (
+                    {
+                        "shot_reports": [
+                            desktop_probe.ScreenshotReport(False, error_code="invalid_screenshot")
+                        ]
+                    },
+                    {"t2_timeout": 1.0},
+                    "invalid_screenshot",
+                ),
+                (
+                    {"desktop_states": [subprocess.TimeoutExpired(["cua"], 1.0)]},
+                    {"t2_timeout": 1.0},
+                    "desktop_inspect_timeout",
+                ),
+                (
+                    {"ready_checks": [_ready_confirmed(fg_hwnd=1001, fg_pid=2002)]},
+                    {"ready_timeout": 1.0, "max_t3_attempts": 1},
+                    "foreground_timeout",
+                ),
+                ({"form_wait_timeout": True}, {"max_t3_attempts": 1}, "readback_timeout"),
+                (
+                    {"readback_override": "SENSITIVE_GUEST_TEXT"},
+                    {"max_t3_attempts": 2},
+                    "readback_mismatch",
+                ),
+                ({"window_closed": False}, {"max_t3_attempts": 1}, "window_not_closed"),
+                (
+                    {"form_exit_early": True, "form_session": 0},
+                    {"max_t3_attempts": 1},
+                    "wrong_session",
+                ),
+                (
+                    {
+                        "switch_stdout": "✅ Switched to host (local PC)\n",
+                        "switch_target_json": {"provider": "host", "name": "host"},
+                    },
+                    {},
+                    "switch_target_mismatch",
+                ),
+            ]
+            for cli_cfg, probe_kw, expected_code in cases:
+                with self.subTest(expected_code=expected_code):
+                    c = FakeClock()
+                    cli = FakeCli(c, **cli_cfg)
+                    res = self._run(home, cli, c, **probe_kw)
+                    self.assertFalse(res.ok)
+                    self.assertEqual(res.error_code, expected_code)
+                    self.assertNotIn("SENSITIVE_GUEST_TEXT", json.dumps(res.to_dict()))
+                    if expected_code in (
+                        "foreground_timeout",
+                        "switch_target_mismatch",
+                        "invalid_screenshot",
+                    ):
+                        self.assertEqual(cli.typed, [])
+                    if expected_code in ("foreground_timeout", "readback_timeout"):
+                        self.assertTrue(cli.procs[0].terminated)
+
+    def test_cli_opt_in_and_real_subprocess_pipes_without_warnings(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            home, state = root / "home", root / "guest"
+            home.mkdir()
+            state.mkdir()
+            c = FakeClock()
+            cli = FakeCli(c)
+
+            err_buf = io.StringIO()
+            with redirect_stderr(err_buf):
+                rc = desktop_probe.main(
+                    ["--binary", "/bin/cua", "--sandbox", "win-cli", "--cua-home", str(home)],
+                    runner=cli.run,
+                    spawner=cli.spawn,
+                    screenshot_validator=cli.validate_shot,
+                    clock=c,
+                    sleep=c.sleep,
+                    base_env={"PATH": "/usr/bin"},
+                )
+            self.assertEqual((rc, cli.calls), (2, []))
+            self.assertIn("--live", err_buf.getvalue())
+
+            out_buf = io.StringIO()
+            with redirect_stdout(out_buf):
+                rc_ok = desktop_probe.main(
+                    [
+                        "--live",
+                        "--binary",
+                        "/bin/cua",
+                        "--sandbox",
+                        "win-cli",
+                        "--cua-home",
+                        str(home),
+                        "--started-monotonic",
+                        "100.0",
+                    ],
+                    runner=cli.run,
+                    spawner=cli.spawn,
+                    screenshot_validator=cli.validate_shot,
+                    clock=c,
+                    sleep=c.sleep,
+                    base_env={"PATH": "/usr/bin"},
+                )
+            self.assertEqual(rc_ok, 0)
+            self.assertTrue(json.loads(out_buf.getvalue())["ok"])
+
+            # Real subprocess.run / subprocess.Popen seam against an ephemeral local fake CLI.
+            fake_cua = root / "fake-cua"
+            fake_cua.write_text(
+                f"#!{sys.executable}\n"
+                "import base64, json, os, sys, time\nfrom pathlib import Path\n"
+                f"S, A = Path({str(state)!r}), sys.argv[1:]\n"
+                "assert A[0] == '--embedded' and 'CUA_DAEMON' not in os.environ\n"
+                "if A[1:3] == ['sb', 'screenshot']:\n"
+                "    Path(A[A.index('-o')+1]).write_bytes(b'\\x89PNG\\r\\n\\x1a\\n' + b'x'*80); sys.exit(0)\n"
+                "if A[1:4] == ['do', '--no-record', 'switch']:\n"
+                "    (Path(os.environ['CUA_HOME'])/'do_target.json').write_text(json.dumps({'provider':'sandbox','name':A[4]}))\n"
+                "    print(f'✅ Switched to {A[4]}'); sys.exit(0)\n"
+                "if A[1:4] == ['do', '--no-record', 'type']:\n"
+                "    (S/'typed').write_text(A[4]); sys.exit(0)\n"
+                "src = base64.b64decode(A[A.index('-EncodedCommand')+1]).decode('utf-16-le')\n"
+                "if 'CUA_DESKTOP_STATE=' in src:\n"
+                "    print('CUA_DESKTOP_STATE=' + json.dumps({'session_id':1,'active_console_session_id':1,'username':'sandbox','input_desktop':'Default','explorer_count':1,'spacesd_count':1,'foreground_hwnd':11,'foreground_pid':22,'foreground_process':'explorer','visible_processes':['explorer']}))\n"
+                "elif 'CUA_T3_RESULT=' in src:\n"
+                "    (S/'ready').write_text('1'); end = time.monotonic() + 5.0\n"
+                "    while time.monotonic() < end and not (S/'typed').exists(): time.sleep(0.02)\n"
+                "    got = (S/'typed').read_text() if (S/'typed').exists() else ''\n"
+                "    print('CUA_T3_RESULT=' + json.dumps({'readback':got,'session':1,'hwnd':55,'pid':66,'foreground_confirmed':True,'closed':True}))\n"
+                "elif 'CUA_T3_READY=' in src:\n"
+                "    r = (S/'ready').exists()\n"
+                "    print('CUA_T3_READY=' + json.dumps({'ready_file':r,'form_hwnd':55 if r else 0,'form_pid':66 if r else 0,'fg_hwnd':55 if r else 11,'fg_pid':66 if r else 22,'fg_process':'powershell' if r else 'explorer','input_desktop':'Default','session':1,'active_console_session':1}))\n",
+                encoding="utf-8",
+            )
+            fake_cua.chmod(fake_cua.stat().st_mode | stat.S_IXUSR)
+
+            with warnings.catch_warnings(record=True) as caught:
+                warnings.simplefilter("always", ResourceWarning)
+                res = desktop_probe.probe(
+                    fake_cua,
+                    "win-subproc",
+                    time.monotonic() - 10.0,
+                    cua_home=home,
+                    env={"PATH": os.environ.get("PATH", ""), "CUA_DAEMON": "http://127.0.0.1:9"},
+                    screenshot_validator=lambda p: desktop_probe.ScreenshotReport(
+                        True, 640, 480, 20, p.stat().st_size
+                    ),
+                    retry_interval=0.05,
+                    t2_timeout=5.0,
+                    t3_timeout=10.0,
+                    ready_timeout=5.0,
+                )
+            self.assertTrue(
+                res.ok and res.foreground_confirmed and res.readback_matched and res.window_closed
+            )
+            self.assertGreaterEqual(res.t2_seconds or 0.0, 10.0)
+            self.assertEqual(caught, [])
+
+
+if __name__ == "__main__":
+    unittest.main()
