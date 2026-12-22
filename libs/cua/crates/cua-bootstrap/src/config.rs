@@ -1,0 +1,440 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Cua AI, Inc.
+
+//! Versioned v1 bootstrap configuration contract and strict UserData envelope.
+
+use std::collections::BTreeMap;
+use std::fmt;
+
+use base64::Engine as _;
+use serde::{Deserialize, Serialize};
+use sha2::{Digest as _, Sha256};
+
+/// Current wire version of [`Config`] and its UserData envelope.
+pub const CONFIG_VERSION: u32 = 1;
+
+/// Supported Alibaba Cloud ECS provider identifier.
+pub const PROVIDER_ALIYUN_ECS: &str = "aliyun-ecs";
+
+/// Line-1 header required by Alibaba Cloud `vminit` (`Plugin_Main_CloudinitUserData`).
+pub const ALIYUN_VMINIT_HEADER: &str = "[powershell]";
+
+/// Cross-cloud ceiling for rendered `UserData` (16 KiB).
+pub const MAX_USER_DATA_BYTES: usize = 16 * 1024;
+
+/// Maximum envelope JSON payload accepted by the guest parser (64 KiB).
+pub const MAX_ENVELOPE_JSON_BYTES: usize = 64 * 1024;
+
+/// Fixed sentinel opening the strict v1 data envelope.
+pub const ENVELOPE_BEGIN: &str = "-----BEGIN CUA BOOTSTRAP V1-----";
+
+/// Fixed sentinel closing the strict v1 data envelope.
+pub const ENVELOPE_END: &str = "-----END CUA BOOTSTRAP V1-----";
+
+/// Canonical Windows install path of `cua-bootstrap.exe`.
+pub const DEFAULT_INSTALL_EXE_PATH: &str = r"C:\Program Files\Cua\bootstrap\cua-bootstrap.exe";
+
+/// Canonical Windows install path of `cua-spacesd.exe`.
+pub const DEFAULT_SPACESD_EXE_PATH: &str = r"C:\Program Files\Cua\spacesd\cua-spacesd.exe";
+
+/// Canonical Windows dynamic bootstrap state directory (SYSTEM + Administrators only).
+pub const DEFAULT_STATE_DIR: &str = r"C:\ProgramData\cua\bootstrap";
+
+/// Canonical Windows redacted milestone log path.
+pub const DEFAULT_LOG_FILE: &str = r"C:\ProgramData\cua\logs\bootstrap.log";
+
+/// Canonical Windows SYSTEM boot scheduled task name.
+pub const DEFAULT_BOOT_TASK_NAME: &str = "cua-bootstrap";
+
+const DIGEST_PREFIX: &str = "sha256:";
+
+/// Errors produced while validating, rendering, or parsing [`Config`].
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum ConfigError {
+    #[error("unsupported bootstrap config version: {0} (expected {CONFIG_VERSION})")]
+    UnsupportedVersion(u32),
+
+    #[error("unsupported bootstrap provider: {0:?}")]
+    UnsupportedProvider(String),
+
+    #[error("invalid machine_id: {0}")]
+    InvalidMachineId(&'static str),
+
+    #[error("invalid relay_url: {0}")]
+    InvalidRelayUrl(&'static str),
+
+    #[error("invalid machine_token: {0}")]
+    InvalidMachineToken(&'static str),
+
+    #[error("invalid jwks_json: {0}")]
+    InvalidJwksJson(&'static str),
+
+    #[error("invalid policy_json: {0}")]
+    InvalidPolicyJson(&'static str),
+
+    #[error("invalid environment entry for key {key:?}: {reason}")]
+    InvalidEnv { key: String, reason: &'static str },
+
+    #[error("invalid expires timestamp: {0}")]
+    InvalidExpires(&'static str),
+
+    #[error("bootstrap config expired (expires={expires}, now={now})")]
+    Expired { expires: u64, now: u64 },
+
+    #[error("rendered UserData size {size} exceeds limit {limit} bytes")]
+    UserDataTooLarge { size: usize, limit: usize },
+
+    #[error("malformed v1 bootstrap envelope: {0}")]
+    MalformedEnvelope(&'static str),
+
+    #[error("v1 bootstrap envelope digest mismatch")]
+    EnvelopeDigestMismatch,
+
+    #[error("invalid v1 bootstrap envelope JSON: {0}")]
+    InvalidEnvelopeJson(String),
+}
+
+/// Per-instance accelerated Windows bootstrap configuration shared between
+/// `cua-byoc` (producer) and `cua-bootstrap.exe` (guest consumer).
+///
+/// This type intentionally omits any deploy password and implements a custom
+/// [`fmt::Debug`] that redacts all secret material (`machine_token`,
+/// `jwks_json`, `policy_json`, `env` values, and URL query/userinfo).
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Config {
+    pub version: u32,
+    pub machine_id: String,
+    pub relay_url: String,
+    pub machine_token: String,
+    pub jwks_json: String,
+    pub policy_json: String,
+    pub env: BTreeMap<String, String>,
+    pub expires: u64,
+    pub provider: String,
+}
+
+impl fmt::Debug for Config {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Config")
+            .field("version", &self.version)
+            .field("machine_id", &self.machine_id)
+            .field("relay_url", &redact_url(&self.relay_url))
+            .field("machine_token", &"<redacted>")
+            .field("jwks_present", &!self.jwks_json.trim().is_empty())
+            .field("policy_present", &!self.policy_json.trim().is_empty())
+            .field("env_keys", &self.env.keys().collect::<Vec<_>>())
+            .field("expires", &self.expires)
+            .field("provider", &self.provider)
+            .finish()
+    }
+}
+
+/// Strips userinfo, query parameters, and fragments from a URL for safe logging.
+pub fn redact_url(raw: &str) -> String {
+    match url::Url::parse(raw) {
+        Ok(mut parsed) => {
+            let _ = parsed.set_username("");
+            let _ = parsed.set_password(None);
+            parsed.set_query(None);
+            parsed.set_fragment(None);
+            parsed.to_string()
+        }
+        Err(_) => "<invalid-url>".to_string(),
+    }
+}
+
+impl Config {
+    /// Validates structural contract invariants (without checking wall clock).
+    pub fn validate(&self) -> Result<(), ConfigError> {
+        if self.version != CONFIG_VERSION {
+            return Err(ConfigError::UnsupportedVersion(self.version));
+        }
+        if self.provider != PROVIDER_ALIYUN_ECS {
+            return Err(ConfigError::UnsupportedProvider(self.provider.clone()));
+        }
+        validate_machine_id(&self.machine_id)?;
+        validate_relay_url(&self.relay_url)?;
+        validate_machine_token(&self.machine_token)?;
+        validate_optional_json_object(&self.jwks_json).map_err(ConfigError::InvalidJwksJson)?;
+        validate_required_json_object(&self.policy_json).map_err(ConfigError::InvalidPolicyJson)?;
+        for (k, v) in &self.env {
+            validate_env_entry(k, v)?;
+        }
+        if self.expires == 0 {
+            return Err(ConfigError::InvalidExpires(
+                "expires must be a finite non-zero unix timestamp",
+            ));
+        }
+        Ok(())
+    }
+
+    /// Returns `true` when `now_unix` is at or past `self.expires`.
+    pub fn is_expired(&self, now_unix: u64) -> bool {
+        self.expires == 0 || now_unix >= self.expires
+    }
+
+    /// Validates structural contract invariants AND enforces expiry against `now_unix`.
+    pub fn validate_at(&self, now_unix: u64) -> Result<(), ConfigError> {
+        self.validate()?;
+        if now_unix >= self.expires {
+            return Err(ConfigError::Expired {
+                expires: self.expires,
+                now: now_unix,
+            });
+        }
+        Ok(())
+    }
+
+    /// Canonical SHA-256 hex digest of this immutable configuration.
+    ///
+    /// Used to compare durable identity and immutable config across early and
+    /// `vminit` recovery runs without storing secrets in state or logs.
+    pub fn fingerprint(&self) -> String {
+        let json = serde_json::to_vec(self).expect("Config serialization is infallible");
+        let digest = Sha256::digest(&json);
+        hex::encode(digest)
+    }
+
+    /// Renders compact `[powershell]` UserData carrying a single strict v1 data
+    /// envelope consumed by both guest entrypoints (`early` via IMDSv2 and
+    /// `vminit` via PowerShell stdin pipe).
+    pub fn user_data(&self) -> Result<String, ConfigError> {
+        self.validate()?;
+        let json = serde_json::to_vec(self).expect("Config serialization is infallible");
+        let digest = hex::encode(Sha256::digest(&json));
+        let b64 = base64::engine::general_purpose::STANDARD.encode(&json);
+
+        let rendered = format!(
+            "{ALIYUN_VMINIT_HEADER}\n\
+             $ErrorActionPreference = 'Stop'\n\
+             $cuaEnvelope = @'\n\
+             {ENVELOPE_BEGIN}\n\
+             {DIGEST_PREFIX}{digest}\n\
+             {b64}\n\
+             {ENVELOPE_END}\n\
+             '@\n\
+             $cuaExe = '{DEFAULT_INSTALL_EXE_PATH}'\n\
+             if (-not (Test-Path -LiteralPath $cuaExe)) {{ throw \"cua-bootstrap.exe not found at $cuaExe\" }}\n\
+             $ErrorActionPreference = 'Continue'\n\
+             $cuaEnvelope | & $cuaExe vminit --stdin\n\
+             exit $LASTEXITCODE\n"
+        );
+        if rendered.len() > MAX_USER_DATA_BYTES {
+            return Err(ConfigError::UserDataTooLarge {
+                size: rendered.len(),
+                limit: MAX_USER_DATA_BYTES,
+            });
+        }
+        Ok(rendered)
+    }
+
+    /// Strictly extracts and validates a single v1 data envelope from raw UserData
+    /// or stdin without executing any script.
+    ///
+    /// Returns:
+    /// - `Ok(None)` when neither envelope sentinel appears (ordinary unconfigured guest).
+    /// - `Ok(Some(cfg))` when exactly one valid v1 envelope is present.
+    /// - `Err(_)` when any sentinel is present but malformed, duplicated,
+    ///   corrupted, or fails validation.
+    pub fn parse_user_data(raw: &str) -> Result<Option<Config>, ConfigError> {
+        let begin_count = raw.matches(ENVELOPE_BEGIN).count();
+        let end_count = raw.matches(ENVELOPE_END).count();
+        if begin_count == 0 && end_count == 0 {
+            return Ok(None);
+        }
+        if begin_count != 1 || end_count != 1 {
+            return Err(ConfigError::MalformedEnvelope(
+                "expected exactly one begin and end sentinel",
+            ));
+        }
+
+        let lines: Vec<&str> = raw.lines().map(|l| l.trim_end_matches('\r')).collect();
+        let begin_idx = lines.iter().position(|&l| l == ENVELOPE_BEGIN).ok_or(
+            ConfigError::MalformedEnvelope("begin sentinel must occupy its own line"),
+        )?;
+        let end_idx =
+            lines
+                .iter()
+                .position(|&l| l == ENVELOPE_END)
+                .ok_or(ConfigError::MalformedEnvelope(
+                    "end sentinel must occupy its own line",
+                ))?;
+        if end_idx <= begin_idx + 1 {
+            return Err(ConfigError::MalformedEnvelope(
+                "envelope delimiters out of order or empty",
+            ));
+        }
+
+        let body = &lines[begin_idx + 1..end_idx];
+        let digest_line = body
+            .first()
+            .and_then(|l| l.strip_prefix(DIGEST_PREFIX))
+            .ok_or(ConfigError::MalformedEnvelope(
+                "missing sha256 digest header line",
+            ))?;
+        if digest_line.len() != 64
+            || !digest_line
+                .bytes()
+                .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+        {
+            return Err(ConfigError::MalformedEnvelope(
+                "invalid sha256 digest format",
+            ));
+        }
+
+        let b64_lines = &body[1..];
+        if b64_lines.is_empty() {
+            return Err(ConfigError::MalformedEnvelope(
+                "missing base64 payload inside envelope",
+            ));
+        }
+        let mut b64_joined = String::new();
+        for line in b64_lines {
+            if line.is_empty()
+                || !line
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'='))
+            {
+                return Err(ConfigError::MalformedEnvelope(
+                    "invalid characters in base64 payload",
+                ));
+            }
+            b64_joined.push_str(line);
+        }
+
+        let json_bytes = base64::engine::general_purpose::STANDARD
+            .decode(&b64_joined)
+            .map_err(|_| ConfigError::MalformedEnvelope("base64 decode failed"))?;
+        if json_bytes.len() > MAX_ENVELOPE_JSON_BYTES {
+            return Err(ConfigError::MalformedEnvelope(
+                "decoded envelope exceeds maximum JSON size",
+            ));
+        }
+
+        let actual_digest = hex::encode(Sha256::digest(&json_bytes));
+        if actual_digest != digest_line {
+            return Err(ConfigError::EnvelopeDigestMismatch);
+        }
+
+        let cfg: Config = serde_json::from_slice(&json_bytes).map_err(|e| {
+            let kind = match e.classify() {
+                serde_json::error::Category::Io => "io",
+                serde_json::error::Category::Syntax => "syntax",
+                serde_json::error::Category::Data => "schema_or_type",
+                serde_json::error::Category::Eof => "unexpected_eof",
+            };
+            ConfigError::InvalidEnvelopeJson(format!(
+                "{kind} error at line {} column {}",
+                e.line(),
+                e.column()
+            ))
+        })?;
+        cfg.validate()?;
+        Ok(Some(cfg))
+    }
+
+    /// Same as [`Config::parse_user_data`] plus wall-clock expiry validation.
+    pub fn parse_user_data_at(raw: &str, now_unix: u64) -> Result<Option<Config>, ConfigError> {
+        match Self::parse_user_data(raw)? {
+            None => Ok(None),
+            Some(cfg) => {
+                cfg.validate_at(now_unix)?;
+                Ok(Some(cfg))
+            }
+        }
+    }
+}
+
+fn validate_machine_id(id: &str) -> Result<(), ConfigError> {
+    if id.is_empty() || id.len() > 128 {
+        return Err(ConfigError::InvalidMachineId(
+            "must be 1..=128 ASCII characters",
+        ));
+    }
+    if !id
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+    {
+        return Err(ConfigError::InvalidMachineId(
+            "must contain only ASCII alphanumeric, '-', '_', or '.'",
+        ));
+    }
+    if id == "." || id == ".." {
+        return Err(ConfigError::InvalidMachineId(
+            "must not be a relative path segment",
+        ));
+    }
+    Ok(())
+}
+
+fn validate_relay_url(raw: &str) -> Result<(), ConfigError> {
+    if raw.is_empty() || raw.trim() != raw || raw.chars().any(|c| c.is_control()) {
+        return Err(ConfigError::InvalidRelayUrl(
+            "must be non-empty without surrounding whitespace or control chars",
+        ));
+    }
+    let parsed = url::Url::parse(raw).map_err(|_| ConfigError::InvalidRelayUrl("malformed URL"))?;
+    match parsed.scheme() {
+        "https" | "http" | "wss" | "ws" => {}
+        _ => {
+            return Err(ConfigError::InvalidRelayUrl(
+                "scheme must be https, http, wss, or ws",
+            ));
+        }
+    }
+    if parsed.host_str().is_none_or(str::is_empty) {
+        return Err(ConfigError::InvalidRelayUrl("URL must include a host"));
+    }
+    Ok(())
+}
+
+fn validate_machine_token(tok: &str) -> Result<(), ConfigError> {
+    if tok.trim().is_empty() {
+        return Err(ConfigError::InvalidMachineToken("must be non-empty"));
+    }
+    if tok.chars().any(|c| c.is_control()) {
+        return Err(ConfigError::InvalidMachineToken(
+            "must not contain control characters",
+        ));
+    }
+    Ok(())
+}
+
+fn validate_optional_json_object(raw: &str) -> Result<(), &'static str> {
+    if raw.trim().is_empty() {
+        return Ok(());
+    }
+    validate_required_json_object(raw)
+}
+
+fn validate_required_json_object(raw: &str) -> Result<(), &'static str> {
+    if raw.trim().is_empty() {
+        return Err("must be a non-empty JSON object");
+    }
+    match serde_json::from_str::<serde_json::Value>(raw) {
+        Ok(serde_json::Value::Object(_)) => Ok(()),
+        Ok(_) => Err("must be a JSON object"),
+        Err(_) => Err("must be valid JSON"),
+    }
+}
+
+fn validate_env_entry(key: &str, val: &str) -> Result<(), ConfigError> {
+    if key.is_empty()
+        || key.starts_with('#')
+        || key.contains(['=', '\n', '\r', '\0'])
+        || key.chars().any(|c| c.is_control())
+    {
+        return Err(ConfigError::InvalidEnv {
+            key: key.to_string(),
+            reason: "invalid environment variable name",
+        });
+    }
+    if val.contains('\0') {
+        return Err(ConfigError::InvalidEnv {
+            key: key.to_string(),
+            reason: "value must not contain NUL bytes",
+        });
+    }
+    Ok(())
+}
