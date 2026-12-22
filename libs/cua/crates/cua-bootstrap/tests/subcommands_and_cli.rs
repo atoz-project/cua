@@ -344,8 +344,9 @@ fn cli_binary_enforces_explicit_adapter_and_reports_version() {
 
     let ver = Command::new(bin).arg("--version").output().unwrap();
     assert!(ver.status.success());
+    let expected_ver = format!("cua-bootstrap {}", env!("CARGO_PKG_VERSION"));
     assert!(
-        String::from_utf8_lossy(&ver.stdout).starts_with("cua-bootstrap 0.1.0"),
+        String::from_utf8_lossy(&ver.stdout).starts_with(&expected_ver),
         "{}",
         String::from_utf8_lossy(&ver.stdout)
     );
