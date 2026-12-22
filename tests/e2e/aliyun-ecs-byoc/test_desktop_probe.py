@@ -9,6 +9,8 @@ import importlib.util
 import io
 import json
 import os
+import re
+import shutil
 import stat
 import subprocess
 import sys
@@ -28,7 +30,253 @@ sys.path.insert(0, str(SUITE))
 import desktop_probe  # noqa: E402
 
 _HAS_PILLOW = importlib.util.find_spec("PIL") is not None
+_POWERSHELL_BIN = (
+    shutil.which("pwsh") or shutil.which("powershell") or shutil.which("powershell.exe")
+)
+_PS_AST_CHECK_SCRIPT = (
+    "$ErrorActionPreference='Stop';$ProgressPreference='SilentlyContinue'\n"
+    "$src=[System.Text.Encoding]::Unicode.GetString("
+    "[System.Convert]::FromBase64String($env:CUA_PS_AST_B64))\n"
+    "$tokens=$null;$errors=$null\n"
+    "[void][System.Management.Automation.Language.Parser]::ParseInput("
+    "$src,[ref]$tokens,[ref]$errors)\n"
+    "if($errors -and $errors.Count -gt 0){\n"
+    "foreach($e in $errors){\n"
+    "[Console]::Error.WriteLine(('{0}:{1}:{2}:{3}' -f "
+    "$e.ErrorId,$e.Extent.StartLineNumber,$e.Extent.StartColumnNumber,$e.Message))\n"
+    "}\nexit 1\n}\n"
+)
+_BROKEN_TEXTCHANGED_REGRESSION = (
+    "$t.add_TextChanged({if($t.Text.Length -ge 12){"
+    "$script:got=$t.Text;$f.BeginInvoke([Action]{$f.Close()})|Out-Null}}})\n"
+)
+_OPEN_TO_CLOSE = {"(": ")", "{": "}", "[": "]"}
+_CLOSE_TO_OPEN = {v: k for k, v in _OPEN_TO_CLOSE.items()}
 _T = TypeVar("_T")
+
+
+def _run_powershell_ast_check(script: str) -> subprocess.CompletedProcess[str]:
+    assert _POWERSHELL_BIN is not None
+    env = {
+        **os.environ,
+        "CUA_PS_AST_B64": desktop_probe.encode_powershell_utf16le_b64(script),
+        "POWERSHELL_TELEMETRY_OPTOUT": "1",
+    }
+    return subprocess.run(
+        [
+            _POWERSHELL_BIN,
+            "-NoProfile",
+            "-NonInteractive",
+            "-EncodedCommand",
+            desktop_probe.encode_powershell_utf16le_b64(_PS_AST_CHECK_SCRIPT),
+        ],
+        env=env,
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=15.0,
+        check=False,
+    )
+
+
+def _advance_pos(text: str, start: int, end: int, line: int, col: int) -> tuple[int, int]:
+    segment = text[start:end]
+    newlines = segment.count("\n")
+    if newlines:
+        return line + newlines, len(segment) - segment.rfind("\n")
+    return line, col + (end - start)
+
+
+def _assert_csharp_syntax_balanced(source: str, *, line_offset: int = 0) -> None:
+    """Validate delimiter and literal balance for embedded C# in Add-Type blocks."""
+    i, n = 0, len(source)
+    line, col = line_offset + 1, 1
+    stack: list[tuple[str, int, int]] = []
+    while i < n:
+        ch = source[i]
+        nxt = source[i + 1] if i + 1 < n else ""
+        if ch == "/" and nxt == "/":
+            nl = source.find("\n", i + 2)
+            end = n if nl == -1 else nl + 1
+            line, col = _advance_pos(source, i, end, line, col)
+            i = end
+            continue
+        if ch == "/" and nxt == "*":
+            end_idx = source.find("*/", i + 2)
+            if end_idx == -1:
+                raise AssertionError(f"unterminated C# block comment at line {line} col {col}")
+            end = end_idx + 2
+            line, col = _advance_pos(source, i, end, line, col)
+            i = end
+            continue
+        if ch == "@" and nxt == '"':
+            open_line, open_col = line, col
+            j = i + 2
+            while j < n:
+                if source[j] == '"':
+                    if j + 1 < n and source[j + 1] == '"':
+                        j += 2
+                        continue
+                    j += 1
+                    break
+                j += 1
+            else:
+                raise AssertionError(
+                    f"unterminated C# verbatim string at line {open_line} col {open_col}"
+                )
+            line, col = _advance_pos(source, i, j, line, col)
+            i = j
+            continue
+        if ch in ('"', "'"):
+            open_line, open_col = line, col
+            quote = ch
+            j = i + 1
+            while j < n:
+                if source[j] == "\\":
+                    j += 2
+                    continue
+                if source[j] == "\n":
+                    raise AssertionError(
+                        f"unterminated C# literal {quote} at line {open_line} col {open_col}"
+                    )
+                if source[j] == quote:
+                    j += 1
+                    break
+                j += 1
+            else:
+                raise AssertionError(
+                    f"unterminated C# literal {quote} at line {open_line} col {open_col}"
+                )
+            line, col = _advance_pos(source, i, j, line, col)
+            i = j
+            continue
+        if ch in _OPEN_TO_CLOSE:
+            stack.append((ch, line, col))
+        elif ch in _CLOSE_TO_OPEN:
+            if not stack:
+                raise AssertionError(f"unexpected C# {ch!r} at line {line} col {col}")
+            top_ch, top_line, top_col = stack.pop()
+            if _OPEN_TO_CLOSE[top_ch] != ch:
+                raise AssertionError(
+                    f"mismatched C# {ch!r} at line {line} col {col}: expected "
+                    f"{_OPEN_TO_CLOSE[top_ch]!r} for {top_ch!r} opened at "
+                    f"line {top_line} col {top_col}"
+                )
+        line, col = _advance_pos(source, i, i + 1, line, col)
+        i += 1
+    if stack:
+        top_ch, top_line, top_col = stack[-1]
+        raise AssertionError(f"unclosed C# {top_ch!r} opened at line {top_line} col {top_col}")
+
+
+def _assert_powershell_syntax_valid(script: str) -> None:
+    """Portably validate PowerShell lexical tokens, here-strings, delimiters, and embedded C#."""
+    i, n = 0, len(script)
+    line, col = 1, 1
+    stack: list[tuple[str, int, int]] = []
+    while i < n:
+        ch = script[i]
+        nxt = script[i + 1] if i + 1 < n else ""
+        if ch == "@" and nxt in ("'", '"'):
+            m = re.match(r"[ \t]*\r?\n", script[i + 2 :])
+            if m is not None:
+                open_line, open_col = line, col
+                quote = nxt
+                body_start = i + 2 + m.end()
+                close_re = re.compile(rf"(?m)^{re.escape(quote)}@")
+                close_match = close_re.search(script, body_start)
+                if close_match is None:
+                    raise AssertionError(
+                        f"unterminated PowerShell here-string @{quote} at "
+                        f"line {open_line} col {open_col}"
+                    )
+                body = script[body_start : close_match.start()]
+                if quote == "'" and ("public static class" in body or "using System;" in body):
+                    _assert_csharp_syntax_balanced(body, line_offset=open_line)
+                end = close_match.end()
+                line, col = _advance_pos(script, i, end, line, col)
+                i = end
+                continue
+        if ch == "<" and nxt == "#":
+            open_line, open_col = line, col
+            end_idx = script.find("#>", i + 2)
+            if end_idx == -1:
+                raise AssertionError(
+                    f"unterminated PowerShell block comment at line {open_line} col {open_col}"
+                )
+            end = end_idx + 2
+            line, col = _advance_pos(script, i, end, line, col)
+            i = end
+            continue
+        if ch == "#" and (col == 1 or script[i - 1] in " \t\r\n;{(|"):
+            nl = script.find("\n", i + 1)
+            end = n if nl == -1 else nl + 1
+            line, col = _advance_pos(script, i, end, line, col)
+            i = end
+            continue
+        if ch == "'":
+            open_line, open_col = line, col
+            j = i + 1
+            while j < n:
+                if script[j] == "'":
+                    if j + 1 < n and script[j + 1] == "'":
+                        j += 2
+                        continue
+                    j += 1
+                    break
+                j += 1
+            else:
+                raise AssertionError(
+                    f"unterminated PowerShell single-quoted string at "
+                    f"line {open_line} col {open_col}"
+                )
+            line, col = _advance_pos(script, i, j, line, col)
+            i = j
+            continue
+        if ch == '"':
+            open_line, open_col = line, col
+            j = i + 1
+            while j < n:
+                if script[j] == "`":
+                    j += 2
+                    continue
+                if script[j] == '"':
+                    if j + 1 < n and script[j + 1] == '"':
+                        j += 2
+                        continue
+                    j += 1
+                    break
+                j += 1
+            else:
+                raise AssertionError(
+                    f"unterminated PowerShell double-quoted string at "
+                    f"line {open_line} col {open_col}"
+                )
+            line, col = _advance_pos(script, i, j, line, col)
+            i = j
+            continue
+        if ch == "`" and i + 1 < n:
+            line, col = _advance_pos(script, i, i + 2, line, col)
+            i += 2
+            continue
+        if ch in _OPEN_TO_CLOSE:
+            stack.append((ch, line, col))
+        elif ch in _CLOSE_TO_OPEN:
+            if not stack:
+                raise AssertionError(f"unexpected {ch!r} at line {line} col {col}")
+            top_ch, top_line, top_col = stack.pop()
+            if _OPEN_TO_CLOSE[top_ch] != ch:
+                raise AssertionError(
+                    f"mismatched {ch!r} at line {line} col {col}: expected "
+                    f"{_OPEN_TO_CLOSE[top_ch]!r} for {top_ch!r} opened at "
+                    f"line {top_line} col {top_col}"
+                )
+        line, col = _advance_pos(script, i, i + 1, line, col)
+        i += 1
+    if stack:
+        top_ch, top_line, top_col = stack[-1]
+        raise AssertionError(f"unclosed {top_ch!r} opened at line {top_line} col {top_col}")
 
 
 class FakeClock:
@@ -270,6 +518,81 @@ class SafetyDesktopAndScreenshotTests(unittest.TestCase):
         self.assertTrue(
             all(len(v) == 12 and v.isascii() and v.isdigit() and len(set(v)) >= 6 for v in seen)
         )
+
+    def _generated_scripts(self) -> dict[str, str]:
+        return {
+            "desktop_inspect": desktop_probe.build_desktop_inspect_script(),
+            "ready_inspect": desktop_probe.build_desktop_inspect_script(
+                ready_trial_id="abc123def456"
+            ),
+            "form_default_user": desktop_probe.build_textbox_form_script(trial_id="abc123def456"),
+            "form_spaced_user": desktop_probe.build_textbox_form_script(
+                trial_id="trial_01-max_length_id_123456789",
+                expected_user="sandbox user 01",
+                timeout_ms=2000,
+            ),
+            "form_any_user": desktop_probe.build_textbox_form_script(
+                trial_id="trial_01-max_length_id_123456789",
+                expected_user=None,
+                timeout_ms=120000,
+            ),
+        }
+
+    def test_generated_powershell_scripts_pass_portable_syntax_and_csharp_checks(self) -> None:
+        # Sanity-check the portable validator itself against the exact PS 5.1 line-21 regression.
+        with self.assertRaisesRegex(AssertionError, r"mismatched '\}' at line 1 col 114"):
+            _assert_powershell_syntax_valid(_BROKEN_TEXTCHANGED_REGRESSION)
+        _assert_powershell_syntax_valid(_PS_AST_CHECK_SCRIPT)
+
+        for label, script in self._generated_scripts().items():
+            with self.subTest(script=label):
+                _assert_powershell_syntax_valid(script)
+                encoded = desktop_probe.encode_powershell_utf16le_b64(script)
+                self.assertLessEqual(len(encoded), desktop_probe.MAX_ENCODED_COMMAND_CHARS)
+
+    @unittest.skipUnless(_POWERSHELL_BIN, "PowerShell (pwsh/powershell) not installed")
+    def test_generated_powershell_scripts_pass_powershell_ast_parser(self) -> None:
+        bad = _run_powershell_ast_check(_BROKEN_TEXTCHANGED_REGRESSION)
+        self.assertNotEqual(bad.returncode, 0)
+        self.assertIn("MissingEndParenthesisInMethodCall", bad.stderr)
+
+        for label, script in self._generated_scripts().items():
+            with self.subTest(script=label):
+                res = _run_powershell_ast_check(script)
+                self.assertEqual(res.returncode, 0, msg=f"{label}: {res.stderr or res.stdout}")
+
+    def test_textbox_form_defers_close_past_textchanged_for_driver_input_drain(self) -> None:
+        script = desktop_probe.build_textbox_form_script(trial_id="abc123def456")
+        text_changed_lines = [line for line in script.splitlines() if "$t.add_TextChanged(" in line]
+        self.assertEqual(len(text_changed_lines), 1)
+        handler = text_changed_lines[0]
+        # Closing synchronously or via BeginInvoke (PostMessage) inside TextChanged
+        # preempts QS_KEY hardware input (final WM_KEYUP + driver drain sentinel 0xE8),
+        # causing Windows SendInput delivery to stall for 2000 ms.
+        self.assertNotIn("BeginInvoke", handler)
+        self.assertNotIn(".Close()", handler)
+        self.assertIn("$ct.Start()", handler)
+        self.assertIn("$script:fgOk", handler)
+        # Deferred close uses a low-priority Windows.Forms.Timer (WM_TIMER < QS_KEY)
+        # requiring at least 2 ticks after input arrives, and is disposed in finally.
+        self.assertRegex(script, r"\$ct=New-Object Windows\.Forms\.Timer;\$ct\.Interval=\d+;")
+        self.assertRegex(
+            script,
+            r"\$ct\.add_Tick\(\{[^}]*-ge 2[^}]*\$ct\.Stop\(\);\$script:got=\$t\.Text;\$f\.Close\(\)",
+        )
+        finally_lines = [line for line in script.splitlines() if "finally{" in line]
+        self.assertEqual(len(finally_lines), 1)
+        self.assertIn("$ct.Stop();$ct.Dispose();", finally_lines[0])
+        # Strict T3 readback, foreground, IME, and closure checks remain intact.
+        for required in (
+            "$t.MaxLength=12",
+            "$t.ImeMode=[Windows.Forms.ImeMode]::Disable",
+            "[F]::GetForegroundWindow() -eq $f.Handle -and $t.Focused",
+            "$f.ShowDialog()",
+            "foreground_confirmed=$script:fgOk;closed=$f.IsDisposed",
+            "CUA_T3_RESULT=",
+        ):
+            self.assertIn(required, script)
 
     def test_desktop_state_accepts_session1_console_and_rejects_wrong_or_blocked_ui(self) -> None:
         self.assertIsNone(desktop_probe.validate_desktop_state(_healthy_desktop()))
