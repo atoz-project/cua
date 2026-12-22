@@ -4,6 +4,14 @@
 //! Versioned Windows guest bootstrap contract and native bootstrapper.
 
 pub mod config;
+pub mod engine;
+pub mod imds;
+pub mod log;
+pub mod ops;
+pub mod platform;
+pub mod session;
+pub mod state;
+pub mod tasks;
 
 pub use config::{
     ALIYUN_VMINIT_HEADER, CONFIG_VERSION, Config, ConfigError, DEFAULT_BOOT_TASK_NAME,

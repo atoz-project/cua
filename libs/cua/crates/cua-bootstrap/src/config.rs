@@ -54,8 +54,8 @@ pub enum ConfigError {
     #[error("unsupported bootstrap config version: {0} (expected {CONFIG_VERSION})")]
     UnsupportedVersion(u32),
 
-    #[error("unsupported bootstrap provider: {0:?}")]
-    UnsupportedProvider(String),
+    #[error("unsupported bootstrap provider (expected {PROVIDER_ALIYUN_ECS})")]
+    UnsupportedProvider,
 
     #[error("invalid machine_id: {0}")]
     InvalidMachineId(&'static str),
@@ -72,8 +72,8 @@ pub enum ConfigError {
     #[error("invalid policy_json: {0}")]
     InvalidPolicyJson(&'static str),
 
-    #[error("invalid environment entry for key {key:?}: {reason}")]
-    InvalidEnv { key: String, reason: &'static str },
+    #[error("invalid environment entry: {0}")]
+    InvalidEnv(&'static str),
 
     #[error("invalid expires timestamp: {0}")]
     InvalidExpires(&'static str),
@@ -91,7 +91,7 @@ pub enum ConfigError {
     EnvelopeDigestMismatch,
 
     #[error("invalid v1 bootstrap envelope JSON: {0}")]
-    InvalidEnvelopeJson(String),
+    InvalidEnvelopeJson(&'static str),
 }
 
 /// Per-instance accelerated Windows bootstrap configuration shared between
@@ -151,7 +151,7 @@ impl Config {
             return Err(ConfigError::UnsupportedVersion(self.version));
         }
         if self.provider != PROVIDER_ALIYUN_ECS {
-            return Err(ConfigError::UnsupportedProvider(self.provider.clone()));
+            return Err(ConfigError::UnsupportedProvider);
         }
         validate_machine_id(&self.machine_id)?;
         validate_relay_url(&self.relay_url)?;
@@ -324,11 +324,7 @@ impl Config {
                 serde_json::error::Category::Data => "schema_or_type",
                 serde_json::error::Category::Eof => "unexpected_eof",
             };
-            ConfigError::InvalidEnvelopeJson(format!(
-                "{kind} error at line {} column {}",
-                e.line(),
-                e.column()
-            ))
+            ConfigError::InvalidEnvelopeJson(kind)
         })?;
         cfg.validate()?;
         Ok(Some(cfg))
@@ -375,16 +371,40 @@ fn validate_relay_url(raw: &str) -> Result<(), ConfigError> {
         ));
     }
     let parsed = url::Url::parse(raw).map_err(|_| ConfigError::InvalidRelayUrl("malformed URL"))?;
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err(ConfigError::InvalidRelayUrl(
+            "relay_url must not contain userinfo",
+        ));
+    }
+    if parsed.query().is_some() {
+        return Err(ConfigError::InvalidRelayUrl(
+            "relay_url must not contain query parameters",
+        ));
+    }
+    if parsed.fragment().is_some() {
+        return Err(ConfigError::InvalidRelayUrl(
+            "relay_url must not contain a fragment",
+        ));
+    }
+    let Some(host) = parsed.host() else {
+        return Err(ConfigError::InvalidRelayUrl("URL must include a host"));
+    };
+    let is_loopback = match host {
+        url::Host::Ipv4(ip) => ip.is_loopback(),
+        url::Host::Ipv6(ip) => ip.is_loopback(),
+        url::Host::Domain(d) => d.eq_ignore_ascii_case("localhost"),
+    };
     match parsed.scheme() {
-        "https" | "http" | "wss" | "ws" => {}
-        _ => {
+        "https" | "wss" => {}
+        "http" | "ws" if is_loopback => {}
+        "http" | "ws" => {
             return Err(ConfigError::InvalidRelayUrl(
-                "scheme must be https, http, wss, or ws",
+                "non-loopback relay_url must use TLS (https or wss)",
             ));
         }
-    }
-    if parsed.host_str().is_none_or(str::is_empty) {
-        return Err(ConfigError::InvalidRelayUrl("URL must include a host"));
+        _ => {
+            return Err(ConfigError::InvalidRelayUrl("scheme must be https or wss"));
+        }
     }
     Ok(())
 }
@@ -425,16 +445,10 @@ fn validate_env_entry(key: &str, val: &str) -> Result<(), ConfigError> {
         || key.contains(['=', '\n', '\r', '\0'])
         || key.chars().any(|c| c.is_control())
     {
-        return Err(ConfigError::InvalidEnv {
-            key: key.to_string(),
-            reason: "invalid environment variable name",
-        });
+        return Err(ConfigError::InvalidEnv("invalid environment variable name"));
     }
     if val.contains('\0') {
-        return Err(ConfigError::InvalidEnv {
-            key: key.to_string(),
-            reason: "value must not contain NUL bytes",
-        });
+        return Err(ConfigError::InvalidEnv("value must not contain NUL bytes"));
     }
     Ok(())
 }

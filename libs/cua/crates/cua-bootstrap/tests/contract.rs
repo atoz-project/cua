@@ -81,19 +81,69 @@ fn valid_config_renders_compact_powershell_userdata_and_round_trips() {
 }
 
 #[test]
-fn static_relay_mode_allows_empty_jwks_and_redacts_url_credentials() {
+fn static_relay_mode_allows_empty_jwks_and_rejects_url_secrets_and_cleartext() {
     let mut cfg = sample_config();
     cfg.jwks_json = String::new();
-    cfg.relay_url = "https://user:pass_secret@relay.example.com/path?sig=QuerySecret#frag".into();
-
-    let dbg = format!("{cfg:?}");
-    assert!(!dbg.contains("pass_secret"), "{dbg}");
-    assert!(!dbg.contains("QuerySecret"), "{dbg}");
-    assert!(dbg.contains("https://relay.example.com/path"), "{dbg}");
-
     let ud = cfg.user_data().expect("static relay config is valid");
     let parsed = Config::parse_user_data(&ud).unwrap().unwrap();
     assert_eq!(parsed, cfg);
+
+    // Userinfo, query, and fragment are strictly rejected to prevent secrets in CLI args.
+    for bad_url in [
+        "https://user:pass_secret@relay.example.com/path",
+        "https://relay.example.com/path?sig=QuerySecret",
+        "https://relay.example.com/path#FragSecret",
+        "http://relay.example.com",
+        "ws://10.0.0.5:8080",
+    ] {
+        let mut bad = sample_config();
+        bad.relay_url = bad_url.into();
+        let err = bad.user_data().unwrap_err();
+        assert!(
+            matches!(err, cua_bootstrap::ConfigError::InvalidRelayUrl(_)),
+            "expected InvalidRelayUrl for {bad_url}, got {err:?}"
+        );
+        let msg = format!("{err} / {err:?}");
+        assert!(!msg.contains("pass_secret"), "{msg}");
+        assert!(!msg.contains("QuerySecret"), "{msg}");
+        assert!(!msg.contains("FragSecret"), "{msg}");
+        assert!(!msg.contains("relay.example.com"), "{msg}");
+    }
+
+    // TLS wss:// and loopback local test http://127.0.0.1 are accepted (without secrets).
+    for ok_url in [
+        "wss://relay.example.com/ws",
+        "https://relay.example.com:8443/gw",
+        "http://127.0.0.1:18080",
+    ] {
+        let mut ok = sample_config();
+        ok.relay_url = ok_url.into();
+        ok.user_data()
+            .unwrap_or_else(|e| panic!("{ok_url} failed: {e}"));
+    }
+}
+
+#[test]
+fn config_errors_never_echo_raw_external_field_values() {
+    let mut bad_provider = sample_config();
+    bad_provider.provider = "ExternalSecretProvider999".into();
+    let err = bad_provider.validate().unwrap_err();
+    let rendered = format!("{err} / {err:?}");
+    assert!(
+        !rendered.contains("ExternalSecretProvider999"),
+        "provider error echoed external value: {rendered}"
+    );
+
+    let mut bad_env = sample_config();
+    bad_env
+        .env
+        .insert("BAD=SecretKeyValue999".into(), "SecretVal999".into());
+    let err = bad_env.validate().unwrap_err();
+    let rendered = format!("{err} / {err:?}");
+    assert!(
+        !rendered.contains("SecretKeyValue999") && !rendered.contains("SecretVal999"),
+        "env error echoed external value: {rendered}"
+    );
 }
 
 #[test]
@@ -109,7 +159,7 @@ fn validation_rejects_invalid_contracts_before_provisioning() {
     bad_provider.provider = "qemu".into();
     assert!(matches!(
         bad_provider.user_data(),
-        Err(cua_bootstrap::ConfigError::UnsupportedProvider(_))
+        Err(cua_bootstrap::ConfigError::UnsupportedProvider)
     ));
 
     let mut bad_mid = sample_config();
@@ -151,7 +201,7 @@ fn validation_rejects_invalid_contracts_before_provisioning() {
     bad_env.env.insert("BAD=KEY".into(), "ok".into());
     assert!(matches!(
         bad_env.user_data(),
-        Err(cua_bootstrap::ConfigError::InvalidEnv { .. })
+        Err(cua_bootstrap::ConfigError::InvalidEnv(_))
     ));
 
     let mut zero_exp = sample_config();
