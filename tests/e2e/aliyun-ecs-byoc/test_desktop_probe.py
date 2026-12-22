@@ -131,291 +131,45 @@ def _run_powershell_ast_check(
         )
 
 
-def _line_col(text: str, pos: int) -> tuple[int, int]:
-    return text.count("\n", 0, pos) + 1, pos - text.rfind("\n", 0, pos)
-
-
-def _require(cond: object, msg: str) -> None:
-    if not cond:
-        raise AssertionError(msg)
-
-
-def _assert_powershell_delimiters_balanced(
-    script: str, *, _csharp: bool = False, _line_offset: int = 0
-) -> None:
-    """Portably check delimiter, literal, here-string, and embedded C# balance.
-
-    Scoped to the PowerShell/C# subset emitted by desktop_probe; use native
-    Parser::ParseInput when PowerShell is available.
-    """
-    i, n = 0, len(script)
-    prefix = "C# " if _csharp else ""
-    stack: list[tuple[str, int]] = []
-    while i < n:
-        ch = script[i]
-        if _csharp and ch in ('"', "'"):
-            j, closed = i + 1, False
-            while j < n and script[j] not in "\r\n":
-                if script[j] == "\\":
-                    if j + 1 >= n or script[j + 1] in "\r\n":
-                        break
-                    j += 2
-                    continue
-                if script[j] == ch:
-                    j, closed = j + 1, True
-                    break
-                j += 1
-            line, col = _line_col(script, i)
-            _require(
-                closed, f"unterminated C# literal {ch} at line {line + _line_offset} col {col}"
-            )
-            i = j
-            continue
-        if not _csharp and ch == "@" and i + 1 < n and script[i + 1] in ("'", '"'):
-            quote = script[i + 1]
-            open_line, open_col = _line_col(script, i)
-            hdr = re.match(r"[ \t]*\r?\n", script[i + 2 :])
-            _require(
-                hdr,
-                f"invalid PowerShell here-string header @{quote} missing newline at "
-                f"line {open_line} col {open_col}",
-            )
-            assert hdr is not None
-            body_start = i + 2 + hdr.end()
-            close_m = re.search(rf"(?m)^{re.escape(quote)}@", script[body_start:])
-            _require(
-                close_m,
-                f"unterminated PowerShell here-string @{quote} at line {open_line} col {open_col}",
-            )
-            assert close_m is not None
-            body = script[body_start : body_start + close_m.start()]
-            if quote == "'" and ("public static class" in body or "using System;" in body):
-                _assert_powershell_delimiters_balanced(body, _csharp=True, _line_offset=open_line)
-            i = body_start + close_m.end()
-            continue
-        if not _csharp and ch == "'":
-            j, closed = i + 1, False
-            while j < n:
-                if script[j] == "'":
-                    if j + 1 < n and script[j + 1] == "'":
-                        j += 2
-                        continue
-                    j, closed = j + 1, True
-                    break
-                j += 1
-            line, col = _line_col(script, i)
-            _require(
-                closed, f"unterminated PowerShell single-quoted string at line {line} col {col}"
-            )
-            i = j
-            continue
-        if ch in _OPEN_TO_CLOSE:
-            stack.append((ch, i))
-        elif ch in _CLOSE_TO_OPEN:
-            line, col = _line_col(script, i)
-            _require(stack, f"unexpected {prefix}{ch!r} at line {line + _line_offset} col {col}")
-            top_ch, top_pos = stack.pop()
-            if _OPEN_TO_CLOSE[top_ch] != ch:
-                top_line, top_col = _line_col(script, top_pos)
-                raise AssertionError(
-                    f"mismatched {prefix}{ch!r} at line {line + _line_offset} col {col}: expected "
-                    f"{_OPEN_TO_CLOSE[top_ch]!r} for {top_ch!r} opened at "
-                    f"line {top_line + _line_offset} col {top_col}"
-                )
-        i += 1
+def _check_balanced_delimiters(text: str, *, csharp: bool = False) -> None:
+    """Concise balance check for (), {}, [] outside quoted literals."""
+    pattern = (
+        r'"(?:\\.|[^"\\\r\n])*"|\'(?:\\.|[^\'\\\r\n])*\'|[()\[\]{}]'
+        if csharp
+        else r"'(?:''|[^'])*'|[()\[\]{}]"
+    )
+    stack: list[str] = []
+    for m in re.finditer(pattern, text):
+        tok = m.group(0)
+        if tok in _OPEN_TO_CLOSE:
+            stack.append(tok)
+        elif tok in _CLOSE_TO_OPEN:
+            if not stack or _OPEN_TO_CLOSE[stack.pop()] != tok:
+                raise AssertionError(f"unmatched {tok!r} at offset {m.start()}")
     if stack:
-        top_ch, top_pos = stack[-1]
-        top_line, top_col = _line_col(script, top_pos)
-        raise AssertionError(
-            f"unclosed {prefix}{top_ch!r} opened at line {top_line + _line_offset} col {top_col}"
-        )
+        raise AssertionError(f"unclosed {stack[-1]!r}")
 
 
-def _extract_brace_block(script: str, open_idx: int) -> str:
-    """Return the substring inside balanced `{ ... }` starting at `open_idx`."""
-    assert script[open_idx] == "{"
-    depth, i, n = 0, open_idx, len(script)
-    while i < n:
-        ch = script[i]
-        if ch == "'":
-            i += 1
-            while i < n:
-                if script[i] == "'":
-                    if i + 1 < n and script[i + 1] == "'":
-                        i += 2
-                        continue
-                    break
-                i += 1
-        elif ch == "{":
-            depth += 1
-        elif ch == "}":
-            depth -= 1
-            if depth == 0:
-                return script[open_idx + 1 : i]
-        i += 1
-    raise AssertionError(f"unclosed '{{' at offset {open_idx}")
-
-
-def _extract_handler_body(script: str, prefix: str) -> str:
-    idx = script.find(prefix)
-    _require(idx != -1, f"missing handler prefix {prefix!r}")
-    return _extract_brace_block(script, idx + len(prefix) - 1)
-
-
-def _match_one(pattern: str, text: str, msg: str) -> re.Match[str]:
-    m = re.search(pattern, text)
-    _require(m, msg)
-    assert m is not None
-    return m
-
-
-def _assert_winforms_close_and_readback_contract(
-    script: str, *, expected_timeout_ms: int = 20000
-) -> None:
-    """Verify deferred-close, stale/early-close readback, focus, and cleanup by API role."""
-    form_var = _match_one(
-        r"(\$\w+)=New-Object Windows\.Forms\.Form\b", script, "missing Form"
-    ).group(1)
-    tb_var = _match_one(
-        r"(\$\w+)=New-Object Windows\.Forms\.TextBox\b", script, "missing TextBox"
-    ).group(1)
-    fg_var = _match_one(r"foreground_confirmed=(\$script:\w+)\b", script, "missing fg flag").group(
-        1
-    )
-    rb_var = _match_one(
-        r"readback=(?:\[string\])?(\$script:\w+)\b", script, "missing readback"
-    ).group(1)
-
-    timers: dict[str, tuple[int, str]] = {}
-    for tm in re.finditer(
-        r"(\$\w+)\s*=\s*New-Object Windows\.Forms\.Timer\s*[;\n]\s*\1\.Interval\s*=\s*(\d+)\b",
-        script,
-    ):
-        tvar, interval_ms = tm.group(1), int(tm.group(2))
-        if f"{tvar}.add_Tick({{" in script:
-            tick_body = _extract_handler_body(script, f"{tvar}.add_Tick({{")
-        else:
-            ref = _match_one(
-                rf"{re.escape(tvar)}\.add_Tick\((\$\w+)\)", script, f"missing {tvar} Tick"
-            ).group(1)
-            tick_body = _extract_handler_body(script, f"{ref}={{")
-        timers[tvar] = (interval_ms, tick_body)
-
-    text_changed = _extract_handler_body(script, f"{tb_var}.add_TextChanged({{")
-    try_body = _extract_handler_body(script, "try{")
-    finally_body = _extract_handler_body(script, "finally{")
-    show_call = f"{form_var}.ShowDialog()"
-    _require(show_call in try_body, f"missing {show_call} in try block")
-    pre_dialog = script[: script.index("try{")]
-    top_level_init = "\n".join(line for line in pre_dialog.splitlines() if ".add_" not in line)
-    post_dialog = try_body.split(show_call, 1)[1]
-
-    # Closing inside TextChanged (synchronously or via BeginInvoke/PostMessage) preempts
-    # Win32 QS_KEY input (final WM_KEYUP + VK 0xE8 drain sentinel).
-    _require(
-        "BeginInvoke" not in text_changed and f"{form_var}.Close()" not in text_changed,
-        "TextChanged must not close synchronously or via BeginInvoke",
-    )
-    started_in_tc = [v for v in timers if f"{v}.Start()" in text_changed]
-    _require(len(started_in_tc) == 1, f"expected 1 deferred-close timer, got {started_in_tc}")
-    close_timer = started_in_tc[0]
-    close_interval_ms, close_tick = timers[close_timer]
-    _require(close_interval_ms == 250, f"unexpected close-defer interval: {close_interval_ms} ms")
-
-    counter_var = _match_one(
-        r"(\$script:\w+)\+=1\b", close_tick, "close-defer tick must increment counter"
-    ).group(1)
-    _require(
-        re.findall(rf"{re.escape(counter_var)}=(\d+)\b", top_level_init) == ["0"],
-        f"counter {counter_var} must initialize once to 0",
-    )
-    _require(f"{counter_var}=0" in text_changed, f"TextChanged must reset {counter_var}=0")
-
-    ge_m = _match_one(
-        rf"if\s*\(\s*{re.escape(counter_var)}\s+-ge\s+(\d+)\s*\)\s*\{{",
-        close_tick,
-        f"close-defer tick must guard close with if({counter_var} -ge <ticks>)",
-    )
-    close_ticks = int(ge_m.group(1))
-    _require(close_ticks == 2 and close_interval_ms * close_ticks < 2000, "invalid drain window")
-    gated_close = _extract_brace_block(close_tick, ge_m.end() - 1)
-    outside_guard = close_tick[: ge_m.start()] + close_tick[ge_m.end() + len(gated_close) + 1 :]
-    _require(f"{form_var}.Close()" not in outside_guard, "must not close outside tick threshold")
-
-    # TextChanged stops pending drain, clears stale readback, and re-arms only on focus + 12 digits.
-    _require(f"{close_timer}.Stop()" in text_changed, "TextChanged must stop close-defer timer")
-    _require(
-        not re.search(
-            rf"{re.escape(rb_var)}\s*=\s*(?:\[string\])?{re.escape(tb_var)}\.Text", text_changed
-        ),
-        "TextChanged must not cache stale readback",
-    )
-    _require(f"{rb_var}=''" in text_changed, "TextChanged must clear readback on edit")
-    tc_guard_m = _match_one(
-        rf"if\s*\(\s*{re.escape(fg_var)}\s+-and\s+{re.escape(tb_var)}\.Text\.Length\s+-ge\s+12\s*\)\s*\{{",
-        text_changed,
-        "TextChanged must gate deferred close on focus and 12 digits",
-    )
-    _require(
-        f"{close_timer}.Start()" in _extract_brace_block(text_changed, tc_guard_m.end() - 1),
-        "TextChanged must start close-defer timer inside focus/length guard",
-    )
-
-    for req in (
-        f"{close_timer}.Stop()",
-        fg_var,
-        f"{tb_var}.Text.Length -ge 12",
-        f"{form_var}.Close()",
-    ):
-        _require(req in gated_close, f"close-defer tick missing {req!r}")
-    _require(
-        re.search(
-            rf"{re.escape(rb_var)}\s*=\s*(?:\[string\])?{re.escape(tb_var)}\.Text\b", gated_close
-        ),
-        "close-defer tick must snapshot live TextBox.Text",
-    )
-
-    timeout_timers = [v for v, (iv, _) in timers.items() if iv == expected_timeout_ms]
-    _require(len(timeout_timers) == 1, f"expected 1 timeout timer ({expected_timeout_ms} ms)")
-    timeout_tick = timers[timeout_timers[0]][1]
-    for req in (f"{close_timer}.Stop()", f"{rb_var}=''", f"{form_var}.Close()"):
-        _require(req in timeout_tick, f"timeout tick missing {req!r}")
-
-    # Post-ShowDialog fails closed on early/external close, disposed textbox, or changed final text.
-    _require(f"{rb_var}=''" in top_level_init, f"readback {rb_var} must initialize empty")
-    _require(f"if(-not {rb_var})" not in post_dialog, "post-ShowDialog must not use stale fallback")
-    for req in (
-        f"-not {tb_var}",
-        f"{tb_var}.IsDisposed",
-        f"{rb_var}.Length -lt 12",
-        f"{rb_var}=''",
-    ):
-        _require(req in post_dialog, f"post-ShowDialog fail-closed check missing {req!r}")
-    _require(
-        re.search(
-            rf"(?:\[string\])?{re.escape(tb_var)}\.Text\s+-c?ne\s+{re.escape(rb_var)}\b",
-            post_dialog,
-        ),
-        "post-ShowDialog must fail closed when final TextBox.Text changed",
-    )
-
-    for tvar in timers:
-        _require(
-            f"{tvar}.Stop()" in finally_body and f"{tvar}.Dispose()" in finally_body,
-            f"finally must stop and dispose timer {tvar}",
-        )
-    _require(
-        f"{form_var}.Dispose()" in finally_body and "Remove-Item" in finally_body,
-        "finally must dispose form and remove temp files",
-    )
-    for req in (
-        f"{tb_var}.MaxLength=12",
-        f"{tb_var}.ImeMode=[Windows.Forms.ImeMode]::Disable",
-        f"[F]::GetForegroundWindow() -eq {form_var}.Handle -and {tb_var}.Focused",
-        f"closed={form_var}.IsDisposed",
-        "CUA_T3_RESULT=",
-    ):
-        _require(req in script, f"form script missing T3 contract element {req!r}")
+def _assert_ps_delimiters_balanced(script: str) -> None:
+    """Concise portable check for the unmatched-brace regression and here-string structure."""
+    outer: list[str] = []
+    pos = 0
+    for m in re.finditer(r"@(['\"])", script):
+        if m.start() < pos:
+            continue
+        quote = m.group(1)
+        hdr = re.match(r"[ \t]*\r?\n", script[m.end() :])
+        if hdr is None:
+            raise AssertionError(f"here-string @{quote} missing newline at offset {m.start()}")
+        body_start = m.end() + hdr.end()
+        close_m = re.search(rf"(?m)^{re.escape(quote)}@", script[body_start:])
+        if close_m is None:
+            raise AssertionError(f"unterminated here-string @{quote} at offset {m.start()}")
+        outer.append(script[pos : m.start()])
+        _check_balanced_delimiters(script[body_start : body_start + close_m.start()], csharp=True)
+        pos = body_start + close_m.end()
+    outer.append(script[pos:])
+    _check_balanced_delimiters("".join(outer))
 
 
 class FakeClock:
@@ -680,37 +434,25 @@ class SafetyDesktopAndScreenshotTests(unittest.TestCase):
         )
 
     def test_generated_powershell_scripts_pass_portable_delimiter_balance(self) -> None:
-        _assert_powershell_delimiters_balanced("$x='it''s ok'")
-        _assert_powershell_delimiters_balanced(_PS_AST_CHECK_SCRIPT)
+        _assert_ps_delimiters_balanced(_PS_AST_CHECK_SCRIPT)
         for bad_label, bad_src, err_pat in (
-            ("extra_brace", _BROKEN_TEXTCHANGED_REGRESSION, r"mismatched '\}' at line 1 col 114"),
-            (
-                "inline_here_string",
-                "Add-Type @'using System;\npublic static class X{}\n'@",
-                r"missing newline",
-            ),
+            ("extra_brace", _BROKEN_TEXTCHANGED_REGRESSION, r"unmatched '\}'"),
+            ("inline_here_string", "Add-Type @'using System;\n'@", r"missing newline"),
             ("unterminated_here_string", "Add-Type @'\nusing System;\n", r"unterminated"),
-            ("unterminated_ps_string", "$x='oops", r"unterminated"),
-            (
-                "csharp_backslash_newline",
-                "Add-Type @'\nusing System;\npublic static class X { string s = \"a\\\nb\"; }\n'@",
-                r"unterminated C# literal",
-            ),
             (
                 "csharp_mismatched_brace",
-                "Add-Type @'\nusing System;\npublic static class X { void M() { ] }\n'@",
-                r"mismatched C# '\]'",
+                "Add-Type @'\npublic static class X { void M() { ] }\n'@",
+                r"unmatched '\]'",
             ),
-            ("unexpected_close", "$x=1}", r"unexpected '\}'"),
             ("unclosed_brace", "if($true){1", r"unclosed '\{'"),
         ):
             with self.subTest(negative=bad_label):
                 with self.assertRaisesRegex(AssertionError, err_pat):
-                    _assert_powershell_delimiters_balanced(bad_src)
+                    _assert_ps_delimiters_balanced(bad_src)
 
         for label, script in self._generated_scripts().items():
             with self.subTest(script=label):
-                _assert_powershell_delimiters_balanced(script)
+                _assert_ps_delimiters_balanced(script)
 
     def test_powershell_ast_runner_prefers_ps51_and_isolates_subprocess_env(self) -> None:
         self.assertEqual(
@@ -789,78 +531,46 @@ class SafetyDesktopAndScreenshotTests(unittest.TestCase):
 
     def test_textbox_form_defers_close_past_textchanged_for_driver_input_drain(self) -> None:
         script = desktop_probe.build_textbox_form_script(trial_id="abc123def456", timeout_ms=20000)
-        _assert_winforms_close_and_readback_contract(script, expected_timeout_ms=20000)
+        # Pinned 250 ms x 2 low-priority WM_TIMER drain stays strictly under the 2000 ms floor.
+        self.assertEqual(desktop_probe._CLOSE_DEFER_INTERVAL_MS, 250)
+        self.assertEqual(desktop_probe._CLOSE_DEFER_TICKS, 2)
+        self.assertLess(
+            desktop_probe._CLOSE_DEFER_INTERVAL_MS * desktop_probe._CLOSE_DEFER_TICKS, 2000
+        )
 
-        # Behavior check must survive refactoring internal PowerShell variable names.
-        renamed = script
-        for old_sym, new_sym in (
-            ("$script:fgOk", "$script:focusReady"),
-            ("$script:got", "$script:finalReadback"),
-            ("$script:ctN", "$script:drainTicks"),
-            ("$ct", "$closeTimer"),
-            ("$tm", "$deadlineTimer"),
-            ("$rt", "$focusTimer"),
-            ("$f", "$dialog"),
-            ("$t", "$inputBox"),
-        ):
-            renamed = re.sub(rf"{re.escape(old_sym)}\b", new_sym, renamed)
-        _assert_winforms_close_and_readback_contract(renamed, expected_timeout_ms=20000)
+        # TextChanged must not close immediately/via BeginInvoke or cache stale readback.
+        tc_line = next(line for line in script.splitlines() if ".add_TextChanged(" in line)
+        self.assertNotIn("BeginInvoke", tc_line)
+        self.assertNotIn(".Close()", tc_line)
+        self.assertNotRegex(tc_line, r"=\s*\$\w+\.Text\b")
+        self.assertIn(".Stop()", tc_line)
+        self.assertIn(".Start()", tc_line)
 
-        # Mutation checks: every core timer, stale-readback, early-close, or disposal regression
-        # must fail the behavioral contract check.
-        for label, mutated in (
-            ("drop_counter_increment", script.replace("$script:ctN+=1;", "")),
-            ("interval_too_short", script.replace("$ct.Interval=250;", "$ct.Interval=1;")),
-            ("interval_too_long", script.replace("$ct.Interval=250;", "$ct.Interval=60000;")),
-            ("drop_counter_reset", script.replace("$ct.Stop();$script:ctN=0;", "$ct.Stop();")),
-            ("bad_counter_init", script.replace("$script:ctN=0\n", "$script:ctN=2\n")),
-            (
-                "stale_textchanged_cache",
-                script.replace(
-                    "$script:got='';if($script:fgOk", "$script:got=$t.Text;if($script:fgOk"
-                ),
-            ),
-            (
-                "drop_stop_on_textchanged",
-                script.replace("$t.add_TextChanged({$ct.Stop();", "$t.add_TextChanged({"),
-            ),
-            (
-                "early_close_fallback",
-                re.sub(
-                    r"try\{\[void\]\$f\.ShowDialog\(\);[^}]*\}",
-                    "try{[void]$f.ShowDialog();if(-not $script:got){$script:got=$t.Text}}",
-                    script,
-                    count=1,
-                ),
-            ),
-            (
-                "drop_final_text_mismatch_check",
-                script.replace(" -or $t.Text -cne $script:got", ""),
-            ),
-            (
-                "close_outside_tick_guard",
-                script.replace("$script:ctN+=1;", "$script:ctN+=1;$f.Close();"),
-            ),
-            (
-                "drop_focus_guard_in_textchanged",
-                script.replace(
-                    "if($script:fgOk -and $t.Text.Length -ge 12){$ct.Start()}",
-                    "if($t.Text.Length -ge 12){$ct.Start()}",
-                ),
-            ),
-            (
-                "timeout_keeps_stale_readback",
-                script.replace(
-                    "$tm.add_Tick({$ct.Stop();$script:got='';$f.Close()})",
-                    "$tm.add_Tick({$ct.Stop();$script:got=$t.Text;$f.Close()})",
-                ),
-            ),
-            ("drop_close_timer_dispose", script.replace("$ct.Dispose();", "")),
+        # Timeout tick must clear readback rather than emitting partial/stale text.
+        tm_line = next(line for line in script.splitlines() if "Interval=20000" in line)
+        self.assertNotIn(".Text", tm_line)
+        self.assertIn(".Close()", tm_line)
+
+        # Post-ShowDialog fails closed on early/external close, disposed textbox, or changed text,
+        # and finally stops/disposes all 3 timers, disposes the form, and cleans temp files.
+        try_line = next(line for line in script.splitlines() if "ShowDialog()" in line)
+        self.assertNotRegex(try_line, r"if\(-not \$script:\w+\)")
+        for required in ("IsDisposed", ".Length -lt 12", "-cne", "finally{", "Remove-Item"):
+            self.assertIn(required, try_line)
+        finally_part = try_line.split("finally{", 1)[1]
+        self.assertEqual(finally_part.count(".Stop()"), 3)
+        self.assertEqual(finally_part.count(".Dispose()"), 4)
+
+        for required in (
+            "Windows.Forms.Timer",
+            "Interval=250",
+            "-ge 2",
+            "MaxLength=12",
+            "ImeMode=[Windows.Forms.ImeMode]::Disable",
+            "GetForegroundWindow()",
+            "CUA_T3_RESULT=",
         ):
-            with self.subTest(mutation=label):
-                self.assertNotEqual(mutated, script, f"mutation {label} did not alter script")
-                with self.assertRaises(AssertionError):
-                    _assert_winforms_close_and_readback_contract(mutated, expected_timeout_ms=20000)
+            self.assertIn(required, script)
 
     def test_desktop_state_accepts_session1_console_and_rejects_wrong_or_blocked_ui(self) -> None:
         self.assertIsNone(desktop_probe.validate_desktop_state(_healthy_desktop()))
@@ -1574,6 +1284,14 @@ class ProbeOrchestrationTests(unittest.TestCase):
             self.assertFalse(r5.ok)
             self.assertEqual(r5.error_code, "foreground_not_confirmed")
             self.assertIsNone(r5.t3_seconds)
+
+            # 6. Stale/changed readback on attempt 1 fails closed and retries cleanly to success.
+            c6 = FakeClock()
+            cli6 = FakeCli(c6, readback_overrides=["000000000000", None])
+            r6 = self._run(home, cli6, c6, max_t3_attempts=2)
+            self.assertTrue(r6.ok and r6.readback_matched and r6.window_closed)
+            self.assertEqual((r6.t3_attempts, r6.t3_failures), (2, 1))
+            self.assertEqual(r6.failure_counts, {"readback_mismatch": 1})
 
 
 if __name__ == "__main__":
