@@ -1422,25 +1422,20 @@ where
         },
     ) {
         Ok(live) => Ok(live),
-        Err(ConvergeFailure::Hook(CoordinatorHookError::WrongIdentity { pid, reason }))
-        | Err(ConvergeFailure::WrongIdentity { pid, reason }) => {
-            let persist = expect.sticky.record(ctx, cfg, reason, held_launcher_lock);
-            ctx.log(
-                &format!("{}_wrong_spacesd_identity", expect.event_prefix),
-                &[("pid", &pid.to_string()), ("reason", reason)],
-            );
-            Err(permanent_rejection_with_persist(
-                format!("spacesd_wrong_identity:{reason}"),
-                persist,
-            ))
-        }
-        Err(ConvergeFailure::Hook(CoordinatorHookError::Permanent(code))) => {
-            let persist = expect.sticky.record(ctx, cfg, code, held_launcher_lock);
-            Err(permanent_rejection_with_persist(code, persist))
-        }
-        Err(ConvergeFailure::Hook(CoordinatorHookError::Transient(detail))) => {
-            Err(BootstrapError::Transient(detail))
-        }
+        Err(ConvergeFailure::Hook(err)) => Err(handle_coordinator_hook_error(
+            ctx,
+            cfg,
+            expect,
+            held_launcher_lock,
+            err,
+        )),
+        Err(ConvergeFailure::WrongIdentity { pid, reason }) => Err(handle_coordinator_hook_error(
+            ctx,
+            cfg,
+            expect,
+            held_launcher_lock,
+            CoordinatorHookError::WrongIdentity { pid, reason },
+        )),
         Err(ConvergeFailure::Expired) => {
             let persist = expect
                 .sticky
@@ -1479,66 +1474,97 @@ where
     }
 }
 
+fn handle_coordinator_hook_error(
+    ctx: &RunContext<'_>,
+    cfg: &Config,
+    expect: &CoordinatorLiveExpectation<'_>,
+    held_launcher_lock: &Option<ExclusiveFileLock>,
+    err: CoordinatorHookError,
+) -> BootstrapError {
+    match err {
+        CoordinatorHookError::WrongIdentity { pid, reason } => {
+            let persist = expect.sticky.record(ctx, cfg, reason, held_launcher_lock);
+            ctx.log(
+                &format!("{}_wrong_spacesd_identity", expect.event_prefix),
+                &[("pid", &pid.to_string()), ("reason", reason)],
+            );
+            permanent_rejection_with_persist(format!("spacesd_wrong_identity:{reason}"), persist)
+        }
+        CoordinatorHookError::Permanent(code) => {
+            let persist = expect.sticky.record(ctx, cfg, code, held_launcher_lock);
+            permanent_rejection_with_persist(code, persist)
+        }
+        CoordinatorHookError::Transient(detail) => BootstrapError::Transient(detail),
+    }
+}
+
+fn read_validated_launcher_record(
+    ctx: &RunContext<'_>,
+    cfg: &Config,
+    first_recorded: &mut Option<ProcessIdentity>,
+    pinned: Option<&ProcessIdentity>,
+) -> Result<Option<ProcessIdentity>, CoordinatorHookError> {
+    match read_launcher_record(&ctx.paths.launcher_record_file()) {
+        Ok(Some(rec)) => {
+            if rec.machine_id != cfg.machine_id {
+                ctx.log(
+                    "launcher_record_machine_id_mismatch",
+                    &[
+                        ("record_machine_id", &rec.machine_id),
+                        ("incoming_machine_id", &cfg.machine_id),
+                    ],
+                );
+                return Err(CoordinatorHookError::Permanent(
+                    "launcher_record_machine_id_mismatch",
+                ));
+            }
+            if let Some(first) = first_recorded.as_ref()
+                && !rec.identity.matches_normalized(first)
+            {
+                return Err(CoordinatorHookError::WrongIdentity {
+                    pid: first.pid,
+                    reason: rec.identity.mismatch_reason(first),
+                });
+            }
+            if let Some(pin) = pinned
+                && !rec.identity.matches_normalized(pin)
+            {
+                return Err(CoordinatorHookError::WrongIdentity {
+                    pid: pin.pid,
+                    reason: rec.identity.mismatch_reason(pin),
+                });
+            }
+            if first_recorded.is_none() {
+                *first_recorded = Some(rec.identity.clone());
+            }
+            Ok(Some(rec.identity))
+        }
+        Ok(None) => {
+            if let Some(first) = first_recorded.as_ref() {
+                return Err(CoordinatorHookError::WrongIdentity {
+                    pid: first.pid,
+                    reason: "recorded_identity_mismatch",
+                });
+            }
+            Ok(None)
+        }
+        Err(StateError::Corrupt) => Err(CoordinatorHookError::Permanent("corrupt_launcher_record")),
+        Err(StateError::Io(e)) => Err(CoordinatorHookError::Transient(format!(
+            "launcher_record_read_error:{}",
+            e.kind()
+        ))),
+    }
+}
+
 fn converge_coordinator_with_launcher_record_lock(
     ctx: &RunContext<'_>,
     cfg: &Config,
     expect: &CoordinatorLiveExpectation<'_>,
-    mut first_recorded: Option<ProcessIdentity>,
+    first_recorded: &mut Option<ProcessIdentity>,
     held_launcher_lock: &mut Option<ExclusiveFileLock>,
 ) -> Result<LiveCheck, BootstrapError> {
     converge_coordinator_live_spacesd(ctx, cfg, expect, held_launcher_lock, |pinned| {
-        match read_launcher_record(&ctx.paths.launcher_record_file()) {
-            Ok(Some(rec)) => {
-                if rec.machine_id != cfg.machine_id {
-                    ctx.log(
-                        "launcher_record_machine_id_mismatch",
-                        &[
-                            ("record_machine_id", &rec.machine_id),
-                            ("incoming_machine_id", &cfg.machine_id),
-                        ],
-                    );
-                    return Err(CoordinatorHookError::Permanent(
-                        "launcher_record_machine_id_mismatch",
-                    ));
-                }
-                if let Some(first) = first_recorded.as_ref()
-                    && !rec.identity.matches_normalized(first)
-                {
-                    return Err(CoordinatorHookError::WrongIdentity {
-                        pid: first.pid,
-                        reason: rec.identity.mismatch_reason(first),
-                    });
-                }
-                if first_recorded.is_none() {
-                    first_recorded = Some(rec.identity.clone());
-                }
-                if let Some(pin) = pinned
-                    && !rec.identity.matches_normalized(pin)
-                {
-                    return Err(CoordinatorHookError::WrongIdentity {
-                        pid: pin.pid,
-                        reason: rec.identity.mismatch_reason(pin),
-                    });
-                }
-                Ok(Some(rec.identity))
-            }
-            Ok(None) => {
-                if let Some(first) = first_recorded.as_ref() {
-                    return Err(CoordinatorHookError::WrongIdentity {
-                        pid: first.pid,
-                        reason: "recorded_identity_mismatch",
-                    });
-                }
-                Ok(None)
-            }
-            Err(StateError::Corrupt) => {
-                Err(CoordinatorHookError::Permanent("corrupt_launcher_record"))
-            }
-            Err(StateError::Io(e)) => Err(CoordinatorHookError::Transient(format!(
-                "launcher_record_read_error:{}",
-                e.kind()
-            ))),
-        }
+        read_validated_launcher_record(ctx, cfg, first_recorded, pinned)
     })
 }
 
@@ -1547,8 +1573,15 @@ fn converge_coordinator_with_launcher_record(
     cfg: &Config,
     expect: &CoordinatorLiveExpectation<'_>,
 ) -> Result<LiveCheck, BootstrapError> {
+    let mut first_recorded = None;
     let mut no_lock = None;
-    converge_coordinator_with_launcher_record_lock(ctx, cfg, expect, None, &mut no_lock)
+    converge_coordinator_with_launcher_record_lock(
+        ctx,
+        cfg,
+        expect,
+        &mut first_recorded,
+        &mut no_lock,
+    )
 }
 
 fn check_live_spacesd(
@@ -1589,37 +1622,6 @@ fn acquire_launcher_lock_if_present(
                 )));
             }
         }
-    }
-}
-
-fn read_validated_launcher_record(
-    ctx: &RunContext<'_>,
-    cfg: &Config,
-) -> Result<Option<ProcessIdentity>, BootstrapError> {
-    match read_launcher_record(&ctx.paths.launcher_record_file()) {
-        Ok(Some(rec)) => {
-            if rec.machine_id != cfg.machine_id {
-                ctx.log(
-                    "launcher_record_machine_id_mismatch",
-                    &[
-                        ("record_machine_id", &rec.machine_id),
-                        ("incoming_machine_id", &cfg.machine_id),
-                    ],
-                );
-                return Err(BootstrapError::PermanentRejection(
-                    "launcher_record_machine_id_mismatch".into(),
-                ));
-            }
-            Ok(Some(rec.identity))
-        }
-        Ok(None) => Ok(None),
-        Err(StateError::Corrupt) => Err(BootstrapError::PermanentRejection(
-            "corrupt_launcher_record".into(),
-        )),
-        Err(StateError::Io(e)) => Err(BootstrapError::Transient(format!(
-            "launcher_record_read_error:{}",
-            e.kind()
-        ))),
     }
 }
 
@@ -1685,13 +1687,13 @@ fn check_pre_write_conflicts(
         }
     }
 
-    // 3. Durable launcher record must belong to this machine_id and match live state.
-    let launcher_rec = read_validated_launcher_record(ctx, cfg)?;
-
-    // 4. Live process conflict/adoption check BEFORE any side effect.
-    // `converge_coordinator_live_spacesd` drops `launcher_lock` before sleeping on
-    // any `TransientHelperOverlap` so `spacesd-launcher.lock` is never held across
-    // multi-second waits; if dropped, re-acquire briefly before committing `HandedOff`.
+    // 3. Durable launcher record and live process conflict/adoption check BEFORE
+    // any side effect. `converge_coordinator_live_spacesd` validates
+    // `spacesd-proc.json` on the initial poll and every refresh, dropping
+    // `launcher_lock` before sleeping on any `TransientHelperOverlap` so
+    // `spacesd-launcher.lock` is never held across multi-second waits; if
+    // dropped, re-acquire briefly and re-verify against the retained pinned
+    // identity before committing `HandedOff`.
     let expect = CoordinatorLiveExpectation {
         expected_session_id: existing_state.and_then(|s| s.session_id),
         expected_owner_sid: existing_state.and_then(|s| s.session_sid.as_deref()),
@@ -1707,11 +1709,12 @@ fn check_pre_write_conflicts(
         },
         empty_policy: EmptySnapshotPolicy::ReturnNone,
     };
+    let mut first_recorded = None;
     let live_outcome = converge_coordinator_with_launcher_record_lock(
         ctx,
         cfg,
         &expect,
-        launcher_rec,
+        &mut first_recorded,
         &mut launcher_lock,
     )?;
 
@@ -1727,28 +1730,16 @@ fn check_pre_write_conflicts(
             ctx.log(&format!("{}_expired", expect.event_prefix), &[]);
             return Err(permanent_rejection_with_persist("expired", persist));
         }
-        match read_validated_launcher_record(ctx, cfg) {
-            Ok(Some(rec_id)) if !rec_id.matches_normalized(&proc_info.identity) => {
-                let reason = rec_id.mismatch_reason(&proc_info.identity);
-                let persist = expect.sticky.record(ctx, cfg, reason, &launcher_lock);
-                ctx.log(
-                    &format!("{}_wrong_spacesd_identity", expect.event_prefix),
-                    &[
-                        ("pid", &proc_info.identity.pid.to_string()),
-                        ("reason", reason),
-                    ],
-                );
-                return Err(permanent_rejection_with_persist(
-                    format!("spacesd_wrong_identity:{reason}"),
-                    persist,
-                ));
-            }
-            Ok(_) => {}
-            Err(BootstrapError::PermanentRejection(code)) => {
-                let persist = expect.sticky.record(ctx, cfg, &code, &launcher_lock);
-                return Err(permanent_rejection_with_persist(code, persist));
-            }
-            Err(err) => return Err(err),
+        if let Err(err) =
+            read_validated_launcher_record(ctx, cfg, &mut first_recorded, Some(&proc_info.identity))
+        {
+            return Err(handle_coordinator_hook_error(
+                ctx,
+                cfg,
+                &expect,
+                &launcher_lock,
+                err,
+            ));
         }
     }
     let _commit_lock = launcher_lock;
