@@ -68,6 +68,31 @@ pub struct ProcessIdentity {
     pub owner_sid: String,
 }
 
+impl ProcessIdentity {
+    /// Returns `true` when two durable identities refer to the same process:
+    /// exact `pid`, `creation_time_100ns`, and `session_id`, normalizing only
+    /// `exe_path` (`\\?\` prefix, slash direction, ASCII case) and `owner_sid`
+    /// (ASCII case).
+    pub fn matches_normalized(&self, other: &Self) -> bool {
+        self.pid == other.pid
+            && self.creation_time_100ns == other.creation_time_100ns
+            && self.session_id == other.session_id
+            && normalize_exe_path(&self.exe_path) == normalize_exe_path(&other.exe_path)
+            && self.owner_sid.eq_ignore_ascii_case(&other.owner_sid)
+    }
+
+    /// Returns the durable mismatch reason code for two non-matching identities,
+    /// distinguishing recycled PIDs (`pid` equal, `creation_time_100ns` changed)
+    /// from general identity drift.
+    pub fn mismatch_reason(&self, other: &Self) -> &'static str {
+        if self.pid == other.pid && self.creation_time_100ns != other.creation_time_100ns {
+            "recorded_creation_time_mismatch"
+        } else {
+            "recorded_identity_mismatch"
+        }
+    }
+}
+
 /// Durable launcher record written atomically by `launch-spacesd` while holding
 /// `spacesd-launcher.lock`, before exiting immediately after detached spawn.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -483,24 +508,12 @@ fn validate_single_spacesd(
     }
 
     if let Some(rec) = recorded_identity {
-        let exact = cand.identity.pid == rec.pid
-            && cand.identity.creation_time_100ns == rec.creation_time_100ns
-            && cand.identity.session_id == rec.session_id
-            && normalize_exe_path(&cand.identity.exe_path) == normalize_exe_path(&rec.exe_path)
-            && cand.identity.owner_sid.eq_ignore_ascii_case(&rec.owner_sid);
-        if exact {
+        if cand.identity.matches_normalized(rec) {
             return SpacesdMatchOutcome::ExactMatch(cand.clone());
         }
-        let reason = if cand.identity.pid == rec.pid
-            && cand.identity.creation_time_100ns != rec.creation_time_100ns
-        {
-            "recorded_creation_time_mismatch"
-        } else {
-            "recorded_identity_mismatch"
-        };
         return SpacesdMatchOutcome::WrongIdentity {
             pid: cand.identity.pid,
-            reason,
+            reason: cand.identity.mismatch_reason(rec),
         };
     }
 

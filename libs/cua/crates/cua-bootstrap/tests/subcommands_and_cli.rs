@@ -1051,3 +1051,110 @@ fn launch_spacesd_pins_identity_rechecks_state_and_enforces_cumulative_and_defau
         );
     }
 }
+
+#[test]
+fn launch_spacesd_normalizes_exe_and_sid_without_relaxing_other_identity_fields() {
+    use cua_bootstrap::ops::LaunchedSpacesdRecord;
+    use cua_bootstrap::state::write_bytes_atomic;
+
+    let mid = "cloud-0123456789abcdef";
+    let sha = "e".repeat(64);
+    let clock = FixedClock::new(NOW);
+    let clean_fg = MockProbe::new(
+        Vec::new(),
+        Some(ForegroundDesktopInfo {
+            input_desktop_name: Some("Default".into()),
+            foreground_process: None,
+        }),
+    );
+
+    // 1. ExactMatch & HandedOff state vs spacesd-proc.json differing only in \\?\ prefix,
+    //    path separator/case, and SID ASCII case must adopt cleanly (never false conflict).
+    let dir = tempfile::tempdir().unwrap();
+    let paths = BootstrapPaths::under_root(dir.path());
+    stage_launch_gate(&paths, BootstrapPhase::HandedOff, NOW + 3600, mid, &sha);
+    let (parent, helper) = make_spacesd_pair(&paths, mid);
+    let mut normalized_variant = parent.identity.clone();
+    normalized_variant.exe_path = format!(
+        r"\\?\{}",
+        parent
+            .identity
+            .exe_path
+            .strip_prefix(r"\\?\")
+            .unwrap_or(&parent.identity.exe_path)
+            .replace('\\', "/")
+            .to_ascii_lowercase()
+    );
+    normalized_variant.owner_sid = USER_SID.to_ascii_lowercase();
+
+    // Put canonical identity in state.json and normalized variant in spacesd-proc.json.
+    let mut state = cua_bootstrap::state::read_state(&paths.state_file())
+        .unwrap()
+        .unwrap();
+    state.spacesd_pid = Some(parent.identity.pid);
+    state.spacesd_identity = Some(parent.identity.clone());
+    write_state_atomic(&paths.state_file(), &state).unwrap();
+    write_bytes_atomic(
+        &paths.launcher_record_file(),
+        &serde_json::to_vec_pretty(&LaunchedSpacesdRecord {
+            identity: normalized_variant.clone(),
+            machine_id: mid.into(),
+        })
+        .unwrap(),
+    )
+    .unwrap();
+
+    let sys =
+        ScriptedLiveSys::from_snapshots(vec![vec![parent.clone(), helper], vec![parent.clone()]]);
+    let adopted =
+        run_launch_spacesd_with_budgets(&paths, 1, &clean_fg, &sys, &clock, &fast_launch_budgets())
+            .expect("exe path prefix/case/slash and SID case differences must normalize cleanly");
+    assert_eq!(adopted, parent.identity);
+    assert_eq!(sys.spawn_calls.load(Ordering::Relaxed), 0);
+
+    // 2. Non-normalized fields MUST remain strict: different exe dir, SID, session, creation_time,
+    //    or machine_id casing must still fail closed.
+    let mut bad_cases: Vec<(&str, ProcessIdentity, &str)> = Vec::new();
+    let mut diff_exe = normalized_variant.clone();
+    diff_exe.exe_path = r"C:\Temp\cua-spacesd.exe".into();
+    bad_cases.push(("diff_exe", diff_exe, mid));
+    let mut diff_sid = normalized_variant.clone();
+    diff_sid.owner_sid = "S-1-5-21-1-2-3-1002".into();
+    bad_cases.push(("diff_sid", diff_sid, mid));
+    let mut diff_session = normalized_variant.clone();
+    diff_session.session_id = 2;
+    bad_cases.push(("diff_session", diff_session, mid));
+    let mut diff_ctime = normalized_variant.clone();
+    diff_ctime.creation_time_100ns += 1;
+    bad_cases.push(("diff_ctime", diff_ctime, mid));
+    bad_cases.push((
+        "diff_mid_case",
+        normalized_variant,
+        "CLOUD-0123456789ABCDEF",
+    ));
+
+    for (label, bad_id, rec_mid) in bad_cases {
+        let d = tempfile::tempdir().unwrap();
+        let p = BootstrapPaths::under_root(d.path());
+        stage_launch_gate(&p, BootstrapPhase::Staged, NOW + 3600, mid, &sha);
+        let (live_parent, _) = make_spacesd_pair(&p, mid);
+        write_bytes_atomic(
+            &p.launcher_record_file(),
+            &serde_json::to_vec_pretty(&LaunchedSpacesdRecord {
+                identity: bad_id,
+                machine_id: rec_mid.into(),
+            })
+            .unwrap(),
+        )
+        .unwrap();
+        let s = ScriptedLiveSys::from_snapshots(vec![vec![live_parent]]);
+        let err =
+            run_launch_spacesd_with_budgets(&p, 1, &clean_fg, &s, &clock, &fast_launch_budgets())
+                .unwrap_err();
+        assert!(
+            err.contains("mismatch") || err.contains("conflict"),
+            "{label}: expected strict identity failure, got {err}"
+        );
+        assert_eq!(s.spawn_calls.load(Ordering::Relaxed), 0);
+    }
+}
