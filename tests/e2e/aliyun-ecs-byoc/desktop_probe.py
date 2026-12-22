@@ -78,6 +78,41 @@ _SAFE_USER_RE = re.compile(r"^[A-Za-z0-9._ -]{1,64}$")
 _SAFE_PROC_RE = re.compile(r"[^A-Za-z0-9_.-]+")
 _TIMEOUTS = (subprocess.TimeoutExpired, TimeoutError)
 _JSON_ERRS = (ValueError, json.JSONDecodeError)
+_CLI_ERRS = (OSError, UnicodeDecodeError)
+
+_DESKTOP_STATE_SCHEMA: dict[str, type[Any]] = {
+    "session_id": int,
+    "active_console_session_id": int,
+    "username": str,
+    "input_desktop": str,
+    "explorer_count": int,
+    "spacesd_count": int,
+    "foreground_hwnd": int,
+    "foreground_pid": int,
+    "foreground_process": str,
+    "visible_processes": list,
+    "oobe_in_progress": bool,
+    "system_setup_in_progress": bool,
+}
+_T3_READY_SCHEMA: dict[str, type[Any]] = {
+    "ready_file": bool,
+    "form_hwnd": int,
+    "form_pid": int,
+    "fg_hwnd": int,
+    "fg_pid": int,
+    "fg_process": str,
+    "input_desktop": str,
+    "session": int,
+    "active_console_session": int,
+}
+_T3_RESULT_SCHEMA: dict[str, type[Any]] = {
+    "readback": str,
+    "session": int,
+    "hwnd": int,
+    "pid": int,
+    "foreground_confirmed": bool,
+    "closed": bool,
+}
 
 
 class ProbeConfigError(ValueError):
@@ -294,12 +329,13 @@ _WIN32_ENUM_CS = (
 
 def build_desktop_inspect_script(*, ready_trial_id: str | None = None) -> str:
     """Build a PowerShell 5.1 script for T2 desktop inspection or T3 foreground readiness."""
+    ps_head = "$ErrorActionPreference='Stop';$ProgressPreference='SilentlyContinue'\n"
     if ready_trial_id is not None:
         if not _SAFE_TRIAL_ID_RE.fullmatch(ready_trial_id):
             raise ValueError("invalid trial_id")
         cs = _WIN32_BASE_CS.format(cls="R", extra="")
         return (
-            f"$ErrorActionPreference='Stop'\nAdd-Type @'\n{cs}'@\n"
+            f"{ps_head}Add-Type @'\n{cs}'@\n"
             "$s=(gps -Id $PID).SessionId;$fg=[R]::GetForegroundWindow();$fp=[uint32][R]::P($fg)\n"
             f"$rp=Join-Path $env:TEMP 'cua-t3-{ready_trial_id}.ready';$rf=$false;$fh=0;$fpid=0\n"
             "if(Test-Path -LiteralPath $rp){try{$j=[IO.File]::ReadAllText($rp)|ConvertFrom-Json;"
@@ -311,11 +347,11 @@ def build_desktop_inspect_script(*, ready_trial_id: str | None = None) -> str:
         )
     cs = _WIN32_BASE_CS.format(cls="D", extra=_WIN32_ENUM_CS)
     return (
-        f"$ErrorActionPreference='Stop'\nAdd-Type @'\n{cs}'@\n"
+        f"{ps_head}Add-Type @'\n{cs}'@\n"
         "$s=(gps -Id $PID).SessionId;$fg=[D]::GetForegroundWindow();$fp=[uint32][D]::P($fg)\n"
         "$st=gp 'HKLM:\\SYSTEM\\Setup' -EA 0\n"
         "$o=[ordered]@{session_id=$s;active_console_session_id=[int64]([uint32][D]::WTSGetActiveConsoleSessionId());"
-        "username=$env:USERNAME;input_desktop=[D]::N();"
+        "username=[string]$env:USERNAME;input_desktop=[D]::N();"
         "explorer_count=@(gps explorer -EA 0|?{$_.SessionId -eq $s}).Count;"
         "spacesd_count=@(gps cua-spacesd -EA 0|?{$_.SessionId -eq $s}).Count;"
         "foreground_hwnd=$fg.ToInt64();foreground_pid=[int64]$fp;foreground_process=[D]::PN($fp);"
@@ -346,7 +382,8 @@ def build_textbox_form_script(
             "defaultuser[0-9]+|WDAGUtilityAccount)$' -or $env:USERNAME.EndsWith('$')"
         )
     return (
-        "$ErrorActionPreference='Stop'\nAdd-Type -AssemblyName System.Windows.Forms,System.Drawing\n"
+        "$ErrorActionPreference='Stop';$ProgressPreference='SilentlyContinue'\n"
+        "Add-Type -AssemblyName System.Windows.Forms,System.Drawing\n"
         "Add-Type @'\nusing System;using System.Runtime.InteropServices;\npublic static class F{\n"
         '[DllImport("kernel32")]public static extern uint WTSGetActiveConsoleSessionId();\n'
         '[DllImport("user32")]public static extern IntPtr GetForegroundWindow();\n'
@@ -378,7 +415,7 @@ def build_textbox_form_script(
         "try{[void]$f.ShowDialog();if(-not $script:got){$script:got=$t.Text}}"
         "finally{$rt.Stop();$rt.Dispose();$tm.Stop();$tm.Dispose();$f.Dispose();"
         "Remove-Item -LiteralPath $ready,$tmp -Force -EA 0}\n"
-        "$o=[ordered]@{readback=$script:got;session=$s;hwnd=$script:hwnd;pid=$PID;"
+        "$o=[ordered]@{readback=[string]$script:got;session=$s;hwnd=$script:hwnd;pid=$PID;"
         "foreground_confirmed=$script:fgOk;closed=$f.IsDisposed}\n"
         f"Write-Output ('{T3_RESULT_MARKER}'+($o|ConvertTo-Json -Compress))"
     )
@@ -435,21 +472,44 @@ def validate_screenshot(
     return ScreenshotReport(True, w, h, distinct, size)
 
 
-def _extract_json(stdout: str, marker: str) -> dict[str, object]:
-    for line in reversed(stdout.splitlines()):
+def _as_text(data: object) -> str:
+    if isinstance(data, str):
+        return data
+    if isinstance(data, (bytes, bytearray)):
+        return data.decode("utf-8", errors="replace")
+    return ""
+
+
+def _extract_json(
+    stdout: object, marker: str, schema: Mapping[str, type[Any]]
+) -> dict[str, object]:
+    for line in reversed(_as_text(stdout).splitlines()):
         stripped = line.strip()
         if stripped.startswith(marker):
             data = json.loads(stripped[len(marker) :].strip())
-            if isinstance(data, dict):
-                return data
-            raise ValueError(f"expected JSON object after {marker}")
+            if not isinstance(data, dict) or set(data.keys()) != set(schema.keys()):
+                raise ValueError(f"unexpected JSON fields after {marker}")
+            for key, expected_type in schema.items():
+                val = data[key]
+                if expected_type is int:
+                    if type(val) is not int:
+                        raise ValueError(f"invalid int field {key}")
+                elif expected_type is bool:
+                    if type(val) is not bool:
+                        raise ValueError(f"invalid bool field {key}")
+                elif expected_type is list:
+                    if not isinstance(val, list) or not all(isinstance(x, str) for x in val):
+                        raise ValueError(f"invalid list[str] field {key}")
+                elif not isinstance(val, expected_type):
+                    raise ValueError(f"invalid field {key}")
+            return data
     raise ValueError(f"missing {marker}")
 
 
 def _verify_switch(name: str, cua_home: Path, res: subprocess.CompletedProcess[str]) -> str | None:
     if res.returncode != 0:
         return "switch_failed"
-    out = (res.stdout or "").lower()
+    out = _as_text(res.stdout).lower()
     expected = name.split(":", 1)[1] if name.lower().startswith("relay:") else name
     if (
         "switched to host" in out
@@ -481,8 +541,10 @@ def _cleanup_proc(proc: Any) -> None:
         proc.kill()
         try:
             proc.communicate(timeout=2.0)
-        except _TIMEOUTS:
+        except (*_TIMEOUTS, *_CLI_ERRS):
             pass
+    except _CLI_ERRS:
+        pass
 
 
 def _read_t3_result(
@@ -492,17 +554,19 @@ def _read_t3_result(
         out, _ = proc.communicate(timeout=wait_s)
     except _TIMEOUTS:
         return False, False, "readback_timeout"
+    except _CLI_ERRS:
+        return False, False, "readback_malformed"
     if proc.returncode != 0:
         return False, False, "readback_malformed"
     try:
-        fd = _extract_json(out, T3_RESULT_MARKER)
+        fd = _extract_json(out, T3_RESULT_MARKER, _T3_RESULT_SCHEMA)
     except _JSON_ERRS:
         return False, False, "readback_malformed"
-    closed = bool(fd.get("closed", False))
-    raw_rb = str(fd.get("readback") or "")
-    if _opt_int(fd.get("session")) != expected_session:
+    closed = bool(fd["closed"])
+    raw_rb = str(fd["readback"])
+    if _opt_int(fd["session"]) != expected_session:
         return False, closed, "wrong_session"
-    if not bool(fd.get("foreground_confirmed", False)):
+    if not bool(fd["foreground_confirmed"]):
         return False, closed, "foreground_not_confirmed"
     if not closed:
         return False, False, "window_not_closed"
@@ -563,7 +627,8 @@ def probe(
             env=dict(proc_env),
             stdin=subprocess.DEVNULL,
             capture_output=True,
-            text=True,
+            encoding="utf-8",
+            errors="replace",
             timeout=cmd_timeout,
             check=False,
         )
@@ -583,16 +648,18 @@ def probe(
         ]
 
     def exec_json(
-        argv: list[str], marker: str, prefix: str
+        argv: list[str], marker: str, schema: Mapping[str, type[Any]], prefix: str
     ) -> tuple[dict[str, object] | None, str | None]:
         try:
             res = run_cli(argv)
         except _TIMEOUTS:
             return None, f"{prefix}_timeout"
+        except _CLI_ERRS:
+            return None, f"{prefix}_failed"
         if res.returncode != 0:
             return None, f"{prefix}_failed"
         try:
-            return _extract_json(res.stdout, marker), None
+            return _extract_json(res.stdout, marker, schema), None
         except _JSON_ERRS:
             return None, (
                 f"{prefix}_malformed" if prefix == "desktop_inspect" else f"{prefix}_failed"
@@ -636,32 +703,30 @@ def probe(
             if proc.poll() is not None:
                 try:
                     out, _ = proc.communicate(timeout=1.0)
-                    if (
-                        _opt_int(_extract_json(out, T3_RESULT_MARKER).get("session"))
-                        != expected_session
-                    ):
+                    edata = _extract_json(out, T3_RESULT_MARKER, _T3_RESULT_SCHEMA)
+                    if _opt_int(edata["session"]) != expected_session:
                         return False, "wrong_session"
-                except (*_TIMEOUTS, *_JSON_ERRS):
+                except (*_TIMEOUTS, *_JSON_ERRS, *_CLI_ERRS):
                     pass
                 return False, "form_exited_early"
-            rd, rerr = exec_json(ready_argv, T3_READY_MARKER, "ready_check")
+            rd, rerr = exec_json(ready_argv, T3_READY_MARKER, _T3_READY_SCHEMA, "ready_check")
             if rerr is not None or rd is None:
                 err = rerr or "ready_check_failed"
             else:
-                fg_proc = _clean_proc(str(rd.get("fg_process") or "")).lower()
-                desk = str(rd.get("input_desktop") or "").strip().lower()
+                fg_proc = _clean_proc(str(rd["fg_process"])).lower()
+                desk = str(rd["input_desktop"]).strip().lower()
                 if fg_proc in BLOCKING_UI_PROCESSES or desk in _BLOCKING_DESKTOPS:
                     return False, "desktop_blocked"
-                if _opt_int(rd.get("session")) != expected_session:
+                if _opt_int(rd["session"]) != expected_session:
                     return False, "wrong_session"
-                if _opt_int(rd.get("active_console_session")) != expected_session:
+                if _opt_int(rd["active_console_session"]) != expected_session:
                     return False, "inactive_console"
-                fh, fp = _opt_int(rd.get("form_hwnd")) or 0, _opt_int(rd.get("form_pid")) or 0
+                fh, fp = _opt_int(rd["form_hwnd"]) or 0, _opt_int(rd["form_pid"]) or 0
                 if (
-                    bool(rd.get("ready_file"))
+                    bool(rd["ready_file"])
                     and fh > 0
-                    and (_opt_int(rd.get("fg_hwnd")) or 0) == fh
-                    and (_opt_int(rd.get("fg_pid")) or 0) == fp
+                    and (_opt_int(rd["fg_hwnd"]) or 0) == fh
+                    and (_opt_int(rd["fg_pid"]) or 0) == fp
                     and desk == "default"
                 ):
                     return True, None
@@ -674,13 +739,15 @@ def probe(
     t2_deadline = clock() + max(0.0, t2_timeout)
     while True:
         counts[0] += 1
-        data, err = exec_json(inspect_argv, DESKTOP_STATE_MARKER, "desktop_inspect")
+        data, err = exec_json(
+            inspect_argv, DESKTOP_STATE_MARKER, _DESKTOP_STATE_SCHEMA, "desktop_inspect"
+        )
         if err is None and data is not None:
             meta.update(
-                session_id=_opt_int(data.get("session_id")),
-                active_console_session_id=_opt_int(data.get("active_console_session_id")),
-                input_desktop=str(data.get("input_desktop") or "").strip() or None,
-                foreground_process=_clean_proc(str(data.get("foreground_process") or "")) or None,
+                session_id=_opt_int(data["session_id"]),
+                active_console_session_id=_opt_int(data["active_console_session_id"]),
+                input_desktop=str(data["input_desktop"]).strip() or None,
+                foreground_process=_clean_proc(str(data["foreground_process"])) or None,
             )
             err = validate_desktop_state(
                 data, expected_session=expected_session, expected_user=expected_user
@@ -708,6 +775,8 @@ def probe(
                         err = rep.error_code or "invalid_screenshot"
                 except _TIMEOUTS:
                     err = "screenshot_timeout"
+                except _CLI_ERRS:
+                    err = "screenshot_command_failed"
                 finally:
                     shot_path.unlink(missing_ok=True)
         counts[1] += 1
@@ -723,7 +792,7 @@ def probe(
         counts[2] += 1
         try:
             sw_err = _verify_switch(safe_name, home_dir, run_cli(switch_argv))
-        except _TIMEOUTS:
+        except (*_TIMEOUTS, *_CLI_ERRS):
             sw_err = "switch_failed"
         if sw_err is None:
             counts[2] -= 1
@@ -763,7 +832,8 @@ def probe(
                 stdin=subprocess.DEVNULL,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
-                text=True,
+                encoding="utf-8",
+                errors="replace",
             )
         except OSError:
             counts[3] += 1
@@ -784,6 +854,8 @@ def probe(
                         err = "type_command_failed"
                 except _TIMEOUTS:
                     err = "type_timeout"
+                except _CLI_ERRS:
+                    err = "type_command_failed"
             if fg_ok and err is None:
                 wait_s = max(1.0, min(form_timeout + 5.0, max(1.0, t3_deadline - clock())))
                 matched, closed, err = _read_t3_result(proc, digits, expected_session, wait_s)

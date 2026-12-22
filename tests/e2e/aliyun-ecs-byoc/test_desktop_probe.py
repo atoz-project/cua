@@ -254,6 +254,7 @@ class SafetyDesktopAndScreenshotTests(unittest.TestCase):
         ):
             encoded = desktop_probe.encode_powershell_utf16le_b64(script)
             self.assertLessEqual(len(encoded), desktop_probe.MAX_ENCODED_COMMAND_CHARS)
+            self.assertIn("$ProgressPreference='SilentlyContinue'", script)
             self.assertIn("GetForegroundWindow", script)
             self.assertIn("WTSGetActiveConsoleSessionId", script)
             for forbidden in ("Clipboard", "SendKeys", "Set-ItemProperty"):
@@ -579,7 +580,7 @@ class ProbeOrchestrationTests(unittest.TestCase):
                 "    (S/'typed').write_text(A[4]); sys.exit(0)\n"
                 "src = base64.b64decode(A[A.index('-EncodedCommand')+1]).decode('utf-16-le')\n"
                 "if 'CUA_DESKTOP_STATE=' in src:\n"
-                "    print('CUA_DESKTOP_STATE=' + json.dumps({'session_id':1,'active_console_session_id':1,'username':'sandbox','input_desktop':'Default','explorer_count':1,'spacesd_count':1,'foreground_hwnd':11,'foreground_pid':22,'foreground_process':'explorer','visible_processes':['explorer']}))\n"
+                "    print('CUA_DESKTOP_STATE=' + json.dumps({'session_id':1,'active_console_session_id':1,'username':'sandbox','input_desktop':'Default','explorer_count':1,'spacesd_count':1,'foreground_hwnd':11,'foreground_pid':22,'foreground_process':'explorer','visible_processes':['explorer'],'oobe_in_progress':False,'system_setup_in_progress':False}))\n"
                 "elif 'CUA_T3_RESULT=' in src:\n"
                 "    (S/'ready').write_text('1'); end = time.monotonic() + 5.0\n"
                 "    while time.monotonic() < end and not (S/'typed').exists(): time.sleep(0.02)\n"
@@ -613,6 +614,201 @@ class ProbeOrchestrationTests(unittest.TestCase):
             )
             self.assertGreaterEqual(res.t2_seconds or 0.0, 10.0)
             self.assertEqual(caught, [])
+
+    def test_cp936_stderr_on_real_subprocess_run_and_popen_and_timeouts_without_leaking_stderr(
+        self,
+    ) -> None:
+        cp936_sentinel = "CLIXML_SECRET_SENTINEL"
+        # CP936/GBK bytes from localized Windows PowerShell 5.1 CLIXML progress output (invalid UTF-8).
+        cp936_bytes = (
+            f"#< CLIXML\n<Objs>{cp936_sentinel}: ".encode("ascii")
+            + b"\xd5\xfd\xd4\xda\xd7\xbc\xb1\xb8\xca\xd7\xb4\xce\xca\xb9\xd3\xc3\xc4\xa3\xbf\xe9"
+            + b"</Objs>\n"
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            home, state = root / "home", root / "guest"
+            home.mkdir()
+            state.mkdir()
+            fake_cua = root / "fake-cua-cp936"
+            fake_cua.write_text(
+                f"#!{sys.executable}\n"
+                "import base64, json, os, sys, time\nfrom pathlib import Path\n"
+                f"S, A = Path({str(state)!r}), sys.argv[1:]\n"
+                f"MODE = os.environ.get('FAKE_MODE', 'wwahost')\n"
+                f"CP936 = {cp936_bytes!r}\n"
+                "sys.stderr.buffer.write(CP936); sys.stderr.buffer.flush()\n"
+                "if MODE == 'timeout_inspect':\n"
+                "    time.sleep(5.0); sys.exit(0)\n"
+                "if MODE == 'bad_stdout':\n"
+                "    sys.stdout.buffer.write(b'\\xff\\xfe not-json\\n'); sys.exit(0)\n"
+                "if A[1:3] == ['sb', 'screenshot']:\n"
+                "    Path(A[A.index('-o')+1]).write_bytes(b'\\x89PNG\\r\\n\\x1a\\n' + b'x'*80); sys.exit(0)\n"
+                "if A[1:4] == ['do', '--no-record', 'switch']:\n"
+                "    (Path(os.environ['CUA_HOME'])/'do_target.json').write_text(json.dumps({'provider':'sandbox','name':A[4]}))\n"
+                "    print(f'✅ Switched to {A[4]}'); sys.exit(0)\n"
+                "if A[1:4] == ['do', '--no-record', 'type']:\n"
+                "    (S/'typed').write_text(A[4]); sys.exit(0)\n"
+                "src = base64.b64decode(A[A.index('-EncodedCommand')+1]).decode('utf-16-le')\n"
+                "if 'CUA_DESKTOP_STATE=' in src:\n"
+                "    fg = 'WWAHost' if MODE == 'wwahost' else 'explorer'\n"
+                "    print('CUA_DESKTOP_STATE=' + json.dumps({'session_id':1,'active_console_session_id':1,'username':'sandbox','input_desktop':'Default','explorer_count':1,'spacesd_count':1,'foreground_hwnd':11,'foreground_pid':22,'foreground_process':fg,'visible_processes':[fg],'oobe_in_progress':False,'system_setup_in_progress':False}))\n"
+                "elif 'CUA_T3_RESULT=' in src:\n"
+                "    (S/'ready').write_text('1')\n"
+                "    if MODE == 'timeout_form':\n"
+                "        time.sleep(5.0); sys.exit(0)\n"
+                "    end = time.monotonic() + 5.0\n"
+                "    while time.monotonic() < end and not (S/'typed').exists(): time.sleep(0.02)\n"
+                "    got = (S/'typed').read_text() if (S/'typed').exists() else ''\n"
+                "    print('CUA_T3_RESULT=' + json.dumps({'readback':got,'session':1,'hwnd':55,'pid':66,'foreground_confirmed':True,'closed':True}))\n"
+                "elif 'CUA_T3_READY=' in src:\n"
+                "    r = (S/'ready').exists()\n"
+                "    print('CUA_T3_READY=' + json.dumps({'ready_file':r,'form_hwnd':55 if r else 0,'form_pid':66 if r else 0,'fg_hwnd':55 if r else 11,'fg_pid':66 if r else 22,'fg_process':'powershell' if r else 'explorer','input_desktop':'Default','session':1,'active_console_session':1}))\n",
+                encoding="utf-8",
+            )
+            fake_cua.chmod(fake_cua.stat().st_mode | stat.S_IXUSR)
+
+            base_env = {"PATH": os.environ.get("PATH", "")}
+            ok_shot = lambda p: desktop_probe.ScreenshotReport(True, 640, 480, 20, p.stat().st_size)
+
+            # 1. Exact live repro: rc=0 ASCII JSON with WWAHost + CP936 zh CLIXML on stderr.
+            res_wwa = desktop_probe.probe(
+                fake_cua,
+                "win-cp936",
+                time.monotonic() - 5.0,
+                cua_home=home,
+                env={**base_env, "FAKE_MODE": "wwahost"},
+                screenshot_validator=ok_shot,
+                t2_timeout=0.05,
+                retry_interval=0.02,
+            )
+            self.assertFalse(res_wwa.ok)
+            self.assertEqual(res_wwa.error_code, "desktop_blocked")
+            self.assertEqual(res_wwa.foreground_process, "WWAHost")
+            self.assertNotIn(cp936_sentinel, json.dumps(res_wwa.to_dict()))
+
+            # 2. Full T2 + T3 success across real subprocess.run + subprocess.Popen with CP936 stderr.
+            res_ok = desktop_probe.probe(
+                fake_cua,
+                "win-cp936-ok",
+                time.monotonic() - 5.0,
+                cua_home=home,
+                env={**base_env, "FAKE_MODE": "ok"},
+                screenshot_validator=ok_shot,
+                t2_timeout=5.0,
+                t3_timeout=5.0,
+                ready_timeout=3.0,
+                retry_interval=0.05,
+            )
+            self.assertTrue(res_ok.ok, res_ok)
+            self.assertNotIn(cp936_sentinel, json.dumps(res_ok.to_dict()))
+
+            # 3. Non-UTF-8 garbage stdout returns sanitized malformed code without leaking stderr.
+            res_bad = desktop_probe.probe(
+                fake_cua,
+                "win-cp936-bad",
+                time.monotonic() - 5.0,
+                cua_home=home,
+                env={**base_env, "FAKE_MODE": "bad_stdout"},
+                screenshot_validator=ok_shot,
+                t2_timeout=0.05,
+                retry_interval=0.02,
+            )
+            self.assertEqual(res_bad.error_code, "desktop_inspect_malformed")
+            self.assertNotIn(cp936_sentinel, json.dumps(res_bad.to_dict()))
+
+            # 4. Real subprocess.run timeout with CP936 stderr.
+            res_to = desktop_probe.probe(
+                fake_cua,
+                "win-cp936-timeout",
+                time.monotonic() - 5.0,
+                cua_home=home,
+                env={**base_env, "FAKE_MODE": "timeout_inspect"},
+                screenshot_validator=ok_shot,
+                cmd_timeout=0.15,
+                t2_timeout=0.1,
+                retry_interval=0.02,
+            )
+            self.assertEqual(res_to.error_code, "desktop_inspect_timeout")
+            self.assertNotIn(cp936_sentinel, json.dumps(res_to.to_dict()))
+
+            # 5. Real subprocess.Popen readback timeout + kill/cleanup with CP936 stderr.
+            for f in ("ready", "typed"):
+                (state / f).unlink(missing_ok=True)
+            res_fto = desktop_probe.probe(
+                fake_cua,
+                "win-cp936-form-timeout",
+                time.monotonic() - 5.0,
+                cua_home=home,
+                env={**base_env, "FAKE_MODE": "timeout_form"},
+                screenshot_validator=ok_shot,
+                t2_timeout=3.0,
+                t3_timeout=1.2,
+                ready_timeout=2.0,
+                form_timeout=0.2,
+                max_t3_attempts=1,
+                retry_interval=0.05,
+            )
+            self.assertEqual(res_fto.error_code, "readback_timeout")
+            self.assertNotIn(cp936_sentinel, json.dumps(res_fto.to_dict()))
+
+    def test_exact_json_schema_required_for_inspect_ready_and_readback(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp) / "home"
+            home.mkdir()
+
+            # Missing required field in CUA_DESKTOP_STATE fails closed as malformed.
+            missing_oobe = _healthy_desktop()
+            missing_oobe.pop("oobe_in_progress")
+            c1 = FakeClock()
+            r1 = self._run(home, FakeCli(c1, desktop_states=[missing_oobe]), c1, t2_timeout=1.0)
+            self.assertEqual(r1.error_code, "desktop_inspect_malformed")
+
+            # Extra unexpected field or wrong field type in CUA_DESKTOP_STATE fails closed.
+            extra_field = _healthy_desktop(unexpected_key=1)
+            c2 = FakeClock()
+            r2 = self._run(home, FakeCli(c2, desktop_states=[extra_field]), c2, t2_timeout=1.0)
+            self.assertEqual(r2.error_code, "desktop_inspect_malformed")
+
+            wrong_type = _healthy_desktop(session_id="1")
+            c3 = FakeClock()
+            r3 = self._run(home, FakeCli(c3, desktop_states=[wrong_type]), c3, t2_timeout=1.0)
+            self.assertEqual(r3.error_code, "desktop_inspect_malformed")
+
+            # Missing required field in CUA_T3_READY fails closed without typing.
+            bad_ready = _ready_confirmed()
+            bad_ready.pop("fg_hwnd")
+            c4 = FakeClock()
+            cli4 = FakeCli(c4, ready_checks=[bad_ready])
+            r4 = self._run(home, cli4, c4, ready_timeout=1.0, max_t3_attempts=1)
+            self.assertEqual(r4.error_code, "ready_check_failed")
+            self.assertEqual(cli4.typed, [])
+
+            # Missing required field in CUA_T3_RESULT fails closed as readback_malformed.
+            c5 = FakeClock()
+            cli5 = FakeCli(c5)
+            orig_spawn = cli5.spawn
+
+            def spawn_bad_result(argv: list[str], **kw: Any) -> FakePopen:
+                proc = orig_spawn(argv, **kw)
+                proc._result_fn = lambda: subprocess.CompletedProcess(
+                    argv, 0, 'CUA_T3_RESULT={"readback":"123456789012","session":1}\n', ""
+                )
+                return proc
+
+            r5 = desktop_probe.probe(
+                "/usr/local/bin/cua",
+                "win-bad-schema",
+                100.0,
+                cua_home=home,
+                runner=cli5.run,
+                spawner=spawn_bad_result,
+                screenshot_validator=cli5.validate_shot,
+                clock=c5,
+                sleep=c5.sleep,
+                max_t3_attempts=1,
+            )
+            self.assertEqual(r5.error_code, "readback_malformed")
 
 
 if __name__ == "__main__":
