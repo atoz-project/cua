@@ -34,6 +34,7 @@ testing = ["dep:axum"]
 
 [dependencies]
 axum = { workspace = true, features = ["json"], optional = true }
+cua-bootstrap.workspace = true
 cua-sandbox-core.workspace = true
 cua-share.workspace = true
 cua-spacesd-client.workspace = true

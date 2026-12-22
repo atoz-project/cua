@@ -41,6 +41,7 @@ const SECRET_WORDS: &[&str] = &[
     "sandbox.env",
     "spacesd.env",
     "jwks",
+    "cuaenvelope",
 ];
 
 /// A secret value shorter than this is not matched as a value (it would
@@ -202,12 +203,24 @@ pub fn filter(raw: &str, secrets: &[&str]) -> Vec<String> {
         .copied()
         .filter(|s| s.len() >= MIN_SECRET_LEN)
         .collect();
+    let mut in_bootstrap_envelope = false;
     let mut lines: Vec<String> = raw
         .lines()
         .map(strip_escapes)
         .filter(|l| !l.trim().is_empty())
         .filter(|l| {
             let low = l.to_ascii_lowercase();
+            if low.contains("begin cua bootstrap") {
+                in_bootstrap_envelope = true;
+                return false;
+            }
+            if low.contains("end cua bootstrap") {
+                in_bootstrap_envelope = false;
+                return false;
+            }
+            if in_bootstrap_envelope {
+                return false;
+            }
             !SECRET_WORDS.iter().any(|w| low.contains(w))
                 && !contains_url_secret(&low)
                 && !secrets.iter().any(|s| l.contains(s))
@@ -501,6 +514,35 @@ mirror https://mirror.example.com/@cua/cua-spacesd.tar.gz ok\n";
                 &[]
             ),
             vec!["first https://a.com/bin second https://b.com/@org/bin"]
+        );
+    }
+
+    #[test]
+    fn v1_bootstrap_envelope_and_truncated_blocks_are_stripped() {
+        let raw = format!(
+            "[cua-bootstrap] early boot start\n\
+             $cuaEnvelope = @'\n\
+             {}\n\
+             sha256:{}\n\
+             eyJ2ZXJzaW9uIjoxLCJtYWNoaW5lX3Rva2VuIjoic2VjcmV0In0=\n\
+             {}\n\
+             [cua-bootstrap] after complete envelope\n\
+             {}\n\
+             sha256:{}\n\
+             dHJ1bmNhdGVkLXNlY3JldC1wYXlsb2FkLWxpbmU=\n",
+            cua_bootstrap::ENVELOPE_BEGIN,
+            "a".repeat(64),
+            cua_bootstrap::ENVELOPE_END,
+            cua_bootstrap::ENVELOPE_BEGIN,
+            "b".repeat(64),
+        );
+        let out = filter(&raw, &[]);
+        assert_eq!(
+            out,
+            vec![
+                "[cua-bootstrap] early boot start",
+                "[cua-bootstrap] after complete envelope",
+            ]
         );
     }
 }

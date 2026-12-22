@@ -652,6 +652,48 @@ pub const DEFAULT_VPC: &str = "default_vpc";
 /// example stopped decommissioned Cua instances awaiting scheduled release).
 pub const DECOMMISSIONING_HOLD: &str = "decommissioning_hold";
 
+/// Disk initialization variant declared by an accelerated Windows ECS image
+/// (`cr-cua-disk` tag).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum WindowsDiskMode {
+    /// Standard disk initialization (default when `cr-cua-disk` is absent or `"standard"`).
+    #[default]
+    Standard,
+    /// Dedicated no-data-disk experiment variant (`cr-cua-disk=system-only`).
+    SystemOnly,
+}
+
+/// Selected Windows Direct VM first-boot contract for a resolved Cloud Image ID.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "mode", rename_all = "kebab-case")]
+pub enum WindowsBootstrapMode {
+    /// Ordinary Vminit PowerShell `UserData` path (`bootstrap::win::windows_user_data`).
+    #[default]
+    Standard,
+    /// Accelerated Alibaba Cloud ECS v1 bootstrap (`cr-cua-bootstrap=ecs-v1`)
+    /// using `cua_bootstrap::Config::user_data()`.
+    AliyunEcsV1 {
+        /// Disk variant labeled on the image (`cr-cua-disk`).
+        disk_mode: WindowsDiskMode,
+    },
+}
+
+impl WindowsBootstrapMode {
+    /// Returns `true` when this image uses the accelerated `ecs-v1` bootstrap contract.
+    pub fn is_accelerated(self) -> bool {
+        matches!(self, Self::AliyunEcsV1 { .. })
+    }
+
+    /// Short telemetry/logging label for the bootstrap mode.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Standard => "standard",
+            Self::AliyunEcsV1 { .. } => "ecs-v1",
+        }
+    }
+}
+
 /// What one Space asks a provider for.
 #[derive(Clone, Default)]
 pub struct ProvisionSpec {
@@ -728,6 +770,8 @@ pub struct ProvisionSpec {
     /// Whether [`crate::CloudApi::prepare_provision`] has already resolved and
     /// validated sizing, Cloud Image ID, and stock zones onto this spec.
     pub prepared: bool,
+    /// Selected Windows Direct VM first-boot contract (`Standard` vs accelerated `ecs-v1`).
+    pub windows_bootstrap: WindowsBootstrapMode,
 }
 
 impl std::fmt::Debug for ProvisionSpec {
@@ -749,6 +793,7 @@ impl std::fmt::Debug for ProvisionSpec {
             .field("cloud_image_id", &self.cloud_image_id)
             .field("candidate_zones", &self.candidate_zones)
             .field("prepared", &self.prepared)
+            .field("windows_bootstrap", &self.windows_bootstrap)
             .field(
                 "spacesd_download_url",
                 &self

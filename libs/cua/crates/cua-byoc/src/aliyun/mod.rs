@@ -38,7 +38,9 @@ use cua_sandbox_core::placement::Runtime;
 use crate::api::{
     CloudApi, PreparedProvision, ResolvedSizing, Result, SweepDelete, Target, Tested, cloud_err,
 };
-use crate::model::{self, Capabilities, Connection, ProvisionSpec, Resource, Tier, tag};
+use crate::model::{
+    self, Capabilities, Connection, ProvisionSpec, Resource, Tier, WindowsBootstrapMode, tag,
+};
 use crate::provider::detail;
 
 pub use auth::{
@@ -235,6 +237,41 @@ impl AliyunEcs {
         sizing::resolve_dynamic_instance_type_for_spec(self, conn, region, &spec)
             .await
             .instance_type
+    }
+
+    fn validate_accelerated_launch(
+        conn: &Connection,
+        spec: &ProvisionSpec,
+        bootstrap: WindowsBootstrapMode,
+    ) -> Result<()> {
+        if !bootstrap.is_accelerated() {
+            return Ok(());
+        }
+        if spec.family != "windows" || (!spec.runtime.is_empty() && spec.runtime != "native") {
+            return Err(Error::InvalidArgument(format!(
+                "aliyun-ecs: accelerated bootstrap ({}) applies only to Windows native Direct VM sandboxes",
+                bootstrap.as_str()
+            )));
+        }
+        if spec.is_host() || spec.peer_ports.is_some() {
+            return Err(Error::InvalidArgument(format!(
+                "aliyun-ecs: accelerated bootstrap ({}) allows only isolated single-sandbox instances (not pool hosts or peer-port groups)",
+                bootstrap.as_str()
+            )));
+        }
+        if !conn.no_public_ip {
+            return Err(Error::InvalidArgument(format!(
+                "aliyun-ecs: accelerated bootstrap ({}) requires --no-public-ip (isolated private instance without a public IP)",
+                bootstrap.as_str()
+            )));
+        }
+        if spec.ttl_secs == 0 {
+            return Err(Error::InvalidArgument(format!(
+                "aliyun-ecs: accelerated bootstrap ({}) requires a finite TTL (temporary instance; ttl must be > 0)",
+                bootstrap.as_str()
+            )));
+        }
+        Ok(())
     }
 
     fn validate_family_runtime(spec: &ProvisionSpec) -> Result<()> {
@@ -520,6 +557,7 @@ impl CloudApi for AliyunEcs {
         };
 
         let resolved_image = image::resolve_image_id(self, &effective_conn, spec).await?;
+        Self::validate_accelerated_launch(&effective_conn, spec, resolved_image.bootstrap)?;
 
         Ok(PreparedProvision {
             sizing: Some(ResolvedSizing {
@@ -531,6 +569,7 @@ impl CloudApi for AliyunEcs {
             }),
             cloud_image_id: Some(resolved_image.image_id),
             candidate_zones: stock_zones,
+            windows_bootstrap: resolved_image.bootstrap,
         })
     }
 
@@ -580,6 +619,73 @@ impl CloudApi for AliyunEcs {
         let mut effective_conn = conn.clone();
         if !region.is_empty() && effective_conn.region != region {
             effective_conn.region = region.clone();
+        }
+        if spec.windows_bootstrap.is_accelerated() {
+            Self::validate_accelerated_launch(&effective_conn, spec, spec.windows_bootstrap)?;
+            let Some(deploy_pw) = spec.desktop_password.as_deref().filter(|p| !p.is_empty()) else {
+                return Err(Error::InvalidArgument(format!(
+                    "aliyun-ecs: accelerated bootstrap ({}) requires a fresh per-instance Deploy Account password on RunInstances",
+                    spec.windows_bootstrap.as_str()
+                )));
+            };
+            if spec.user_data.len() > cua_bootstrap::MAX_USER_DATA_BYTES {
+                return Err(Error::InvalidArgument(format!(
+                    "aliyun-ecs: accelerated bootstrap UserData is {} bytes, over the {} byte limit",
+                    spec.user_data.len(),
+                    cua_bootstrap::MAX_USER_DATA_BYTES
+                )));
+            }
+            if !spec.user_data.starts_with("[powershell]\n")
+                && !spec.user_data.starts_with("[powershell]\r\n")
+            {
+                return Err(Error::InvalidArgument(format!(
+                    "aliyun-ecs: accelerated bootstrap ({}) requires a valid [powershell] v1 UserData payload",
+                    spec.windows_bootstrap.as_str()
+                )));
+            }
+            let cfg = cua_bootstrap::Config::parse_user_data_at(&spec.user_data, model::now())
+                .map_err(|e| {
+                    Error::InvalidArgument(format!(
+                        "aliyun-ecs: invalid accelerated bootstrap UserData contract: {e}"
+                    ))
+                })?
+                .ok_or_else(|| {
+                    Error::InvalidArgument(format!(
+                        "aliyun-ecs: accelerated bootstrap ({}) requires a strict v1 bootstrap envelope in UserData",
+                        spec.windows_bootstrap.as_str()
+                    ))
+                })?;
+            let deploy_pw_b64 =
+                base64::engine::general_purpose::STANDARD.encode(deploy_pw.as_bytes());
+            let cfg_contains_pw = spec.user_data.contains(deploy_pw)
+                || spec.user_data.contains(&deploy_pw_b64)
+                || cfg.machine_id.contains(deploy_pw)
+                || cfg.relay_url.contains(deploy_pw)
+                || cfg.machine_token.contains(deploy_pw)
+                || cfg.jwks_json.contains(deploy_pw)
+                || cfg.policy_json.contains(deploy_pw)
+                || cfg
+                    .env
+                    .iter()
+                    .any(|(k, v)| k.contains(deploy_pw) || v.contains(deploy_pw));
+            if cfg_contains_pw {
+                return Err(Error::InvalidArgument(
+                    "aliyun-ecs: accelerated bootstrap UserData must never contain the Deploy Account password"
+                        .into(),
+                ));
+            }
+            if spec.tags.get(tag::MACHINE).map(String::as_str) != Some(cfg.machine_id.as_str()) {
+                return Err(Error::InvalidArgument(
+                    "aliyun-ecs: accelerated bootstrap config machine_id does not match cua-machine tag"
+                        .into(),
+                ));
+            }
+            if model::tag_expires(&spec.tags) != cfg.expires {
+                return Err(Error::InvalidArgument(
+                    "aliyun-ecs: accelerated bootstrap config expires does not match cua-expires tag"
+                        .into(),
+                ));
+            }
         }
 
         let net_cfg = NetworkConfig::from_connection(&effective_conn)?;
@@ -699,6 +805,7 @@ impl CloudApi for AliyunEcs {
                 stage = "run_instances_request",
                 provider = "aliyun-ecs",
                 family = %spec.family,
+                bootstrap_mode = spec.windows_bootstrap.as_str(),
                 machine,
                 region = %region,
                 zone = %cand.zone_id,
