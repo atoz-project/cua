@@ -112,6 +112,7 @@ class FakeCli:
         self.clock = clock
         self.cfg = cfg
         self.calls: list[list[str]] = []
+        self.timeouts: list[float | None] = []
         self.scripts: list[str] = []
         self.shot_paths: list[Path] = []
         self.typed: list[str] = []
@@ -133,7 +134,8 @@ class FakeCli:
 
     def run(self, argv: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
         self.calls.append(list(argv))
-        self.clock.now += 0.5
+        self.timeouts.append(kwargs.get("timeout"))
+        self.clock.now += float(self.cfg.get("step_seconds", 0.5))
         if argv[1:4] == ["--embedded", "sb", "screenshot"]:
             out = Path(argv[argv.index("-o") + 1])
             self.shot_paths.append(out)
@@ -167,6 +169,9 @@ class FakeCli:
                     argv, 0, f"CUA_DESKTOP_STATE={json.dumps(item)}\n", ""
                 )
             if "CUA_T3_READY=" in script:
+                on_ready = self.cfg.get("on_ready_check")
+                if callable(on_ready):
+                    on_ready(Path(kwargs["env"]["CUA_HOME"]), self.procs)
                 ready = self._next("ready", self.cfg.get("ready_checks") or [_ready_confirmed()])
                 if isinstance(ready, Exception):
                     raise ready
@@ -189,8 +194,8 @@ class FakeCli:
             payload = {
                 "readback": self._last_typed if rb is None else rb,
                 "session": self.cfg.get("form_session", 1),
-                "hwnd": 77777,
-                "pid": 8888,
+                "hwnd": self.cfg.get("result_hwnd", 77777),
+                "pid": self.cfg.get("result_pid", 8888),
                 "foreground_confirmed": self.cfg.get("form_fg_confirmed", True),
                 "closed": self.cfg.get("window_closed", True),
             }
@@ -679,8 +684,8 @@ class ProbeOrchestrationTests(unittest.TestCase):
                 cua_home=home,
                 env={**base_env, "FAKE_MODE": "wwahost"},
                 screenshot_validator=ok_shot,
-                t2_timeout=0.05,
-                retry_interval=0.02,
+                t2_timeout=0.5,
+                retry_interval=0.6,
             )
             self.assertFalse(res_wwa.ok)
             self.assertEqual(res_wwa.error_code, "desktop_blocked")
@@ -711,8 +716,8 @@ class ProbeOrchestrationTests(unittest.TestCase):
                 cua_home=home,
                 env={**base_env, "FAKE_MODE": "bad_stdout"},
                 screenshot_validator=ok_shot,
-                t2_timeout=0.05,
-                retry_interval=0.02,
+                t2_timeout=0.5,
+                retry_interval=0.6,
             )
             self.assertEqual(res_bad.error_code, "desktop_inspect_malformed")
             self.assertNotIn(cp936_sentinel, json.dumps(res_bad.to_dict()))
@@ -809,6 +814,123 @@ class ProbeOrchestrationTests(unittest.TestCase):
                 max_t3_attempts=1,
             )
             self.assertEqual(r5.error_code, "readback_malformed")
+
+    def test_pre_type_target_and_form_liveness_and_readback_window_identity_are_enforced(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp) / "home"
+            home.mkdir()
+
+            # 1. Target file mutated to host during ready_check -> must refuse BEFORE typing!
+            def hijack_target(cua_home: Path, _procs: list[FakePopen]) -> None:
+                (cua_home / "do_target.json").write_text(
+                    json.dumps({"provider": "host", "name": "host"}), encoding="utf-8"
+                )
+
+            c1 = FakeClock()
+            cli1 = FakeCli(c1, on_ready_check=hijack_target)
+            r1 = self._run(home, cli1, c1, max_t3_attempts=1)
+            self.assertFalse(r1.ok)
+            self.assertEqual(r1.error_code, "switch_target_mismatch")
+            self.assertEqual(cli1.typed, [])
+
+            # 2. Form process exits during ready_check -> must refuse BEFORE typing!
+            def kill_form(_cua_home: Path, procs: list[FakePopen]) -> None:
+                procs[-1].returncode = 0
+
+            c2 = FakeClock()
+            cli2 = FakeCli(c2, on_ready_check=kill_form)
+            r2 = self._run(home, cli2, c2, max_t3_attempts=1)
+            self.assertFalse(r2.ok)
+            self.assertEqual(r2.error_code, "form_exited_early")
+            self.assertEqual(cli2.typed, [])
+
+            # 3. Ready check reports form_pid == 0 -> invalid foreground identity, must NOT type!
+            c3 = FakeClock()
+            cli3 = FakeCli(c3, ready_checks=[_ready_confirmed(form_pid=0, fg_pid=0)])
+            r3 = self._run(home, cli3, c3, ready_timeout=1.0, max_t3_attempts=1)
+            self.assertFalse(r3.ok)
+            self.assertEqual(r3.error_code, "foreground_timeout")
+            self.assertEqual(cli3.typed, [])
+
+            # 4. Readback PID/HWND disagrees with confirmed ready window -> must reject!
+            for overrides in ({"result_hwnd": 99999}, {"result_pid": 9999}):
+                with self.subTest(overrides=overrides):
+                    c4 = FakeClock()
+                    cli4 = FakeCli(c4, **overrides)
+                    r4 = self._run(home, cli4, c4, max_t3_attempts=1)
+                    self.assertFalse(r4.ok)
+                    self.assertEqual(r4.error_code, "window_identity_mismatch")
+
+    def test_cli_requires_started_monotonic_and_probe_enforces_stage_budgets_and_call_timeouts(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp) / "home"
+            home.mkdir()
+
+            # 1. CLI acceptance mode without --started-monotonic fails closed (exit 2).
+            c_cli = FakeClock(160.0)
+            cli_cli = FakeCli(c_cli)
+            err_buf = io.StringIO()
+            with redirect_stderr(err_buf):
+                rc = desktop_probe.main(
+                    [
+                        "--live",
+                        "--binary",
+                        "/bin/cua",
+                        "--sandbox",
+                        "win-no-start",
+                        "--cua-home",
+                        str(home),
+                    ],
+                    runner=cli_cli.run,
+                    spawner=cli_cli.spawn,
+                    screenshot_validator=cli_cli.validate_shot,
+                    clock=c_cli,
+                    sleep=c_cli.sleep,
+                    base_env={"PATH": "/usr/bin"},
+                )
+            self.assertEqual((rc, cli_cli.calls), (2, []))
+            self.assertIn("started_monotonic", err_buf.getvalue())
+
+            # 2. Invalid/future started_monotonic rejected in probe().
+            for bad_start in (float("nan"), -1.0, 200.0):
+                c_bad = FakeClock(160.0)
+                with self.assertRaises(desktop_probe.ProbeConfigError) as ctx:
+                    desktop_probe.probe(
+                        "/usr/local/bin/cua",
+                        "win-bad-start",
+                        bad_start,
+                        cua_home=home,
+                        runner=FakeCli(c_bad).run,
+                        spawner=FakeCli(c_bad).spawn,
+                        screenshot_validator=FakeCli(c_bad).validate_shot,
+                        clock=c_bad,
+                        sleep=c_bad.sleep,
+                    )
+                self.assertEqual(ctx.exception.error_code, "invalid_started_monotonic")
+
+            # 3. T2 budget 0.20s with 0.5s per CLI call (1.0s total) MUST fail with t2_timeout
+            #    and pass call timeout <= remaining T2 budget!
+            c_t2 = FakeClock(160.0)
+            cli_t2 = FakeCli(c_t2, step_seconds=0.5)
+            r_t2 = self._run(home, cli_t2, c_t2, t2_timeout=0.20, cmd_timeout=15.0)
+            self.assertFalse(r_t2.ok)
+            self.assertEqual(r_t2.error_code, "t2_timeout")
+            self.assertIsNone(r_t2.t2_seconds)
+            self.assertTrue(all(t is not None and t <= 0.20 + 1e-6 for t in cli_t2.timeouts))
+
+            # 4. T3 budget 0.55s with 0.5s per CLI call (would take 2.5s) MUST fail with t3_timeout
+            #    and pass call timeout <= remaining T3 budget!
+            c_t3 = FakeClock(160.0)
+            cli_t3 = FakeCli(c_t3, step_seconds=0.5)
+            r_t3 = self._run(home, cli_t3, c_t3, t2_timeout=5.0, t3_timeout=0.55, cmd_timeout=15.0)
+            self.assertFalse(r_t3.ok)
+            self.assertEqual(r_t3.error_code, "t3_timeout")
+            self.assertIsNone(r_t3.t3_seconds)
+            self.assertGreater(r_t3.failure_counts.get("t3_timeout", 0), 0)
 
 
 if __name__ == "__main__":

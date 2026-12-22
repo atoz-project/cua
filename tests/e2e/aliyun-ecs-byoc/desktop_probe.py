@@ -18,6 +18,7 @@ from __future__ import annotations
 import argparse
 import base64
 import json
+import math
 import os
 import re
 import secrets
@@ -506,6 +507,34 @@ def _extract_json(
     raise ValueError(f"missing {marker}")
 
 
+@dataclass
+class _StageCounters:
+    t2_attempts: int = 0
+    t2_failures: int = 0
+    t3_attempts: int = 0
+    t3_failures: int = 0
+
+
+def _verify_do_target_file(name: str, cua_home: Path) -> str | None:
+    if (cua_home / "host_consented").exists():
+        return "switch_target_mismatch"
+    expected = name.split(":", 1)[1] if name.lower().startswith("relay:") else name
+    target_file = cua_home / "do_target.json"
+    if not target_file.is_file() or target_file.is_symlink():
+        return "switch_target_mismatch"
+    try:
+        data = json.loads(target_file.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return "switch_target_mismatch"
+    if (
+        not isinstance(data, dict)
+        or str(data.get("provider") or "").lower() == "host"
+        or str(data.get("name") or "") != expected
+    ):
+        return "switch_target_mismatch"
+    return None
+
+
 def _verify_switch(name: str, cua_home: Path, res: subprocess.CompletedProcess[str]) -> str | None:
     if res.returncode != 0:
         return "switch_failed"
@@ -517,19 +546,7 @@ def _verify_switch(name: str, cua_home: Path, res: subprocess.CompletedProcess[s
         or f"switched to {expected.lower()}" not in out
     ):
         return "switch_target_mismatch"
-    target_file = cua_home / "do_target.json"
-    if target_file.is_file():
-        try:
-            data = json.loads(target_file.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError):
-            return "switch_target_mismatch"
-        if (
-            not isinstance(data, dict)
-            or str(data.get("provider") or "").lower() == "host"
-            or str(data.get("name") or "") != expected
-        ):
-            return "switch_target_mismatch"
-    return None
+    return _verify_do_target_file(name, cua_home)
 
 
 def _cleanup_proc(proc: Any) -> None:
@@ -548,8 +565,15 @@ def _cleanup_proc(proc: Any) -> None:
 
 
 def _read_t3_result(
-    proc: Any, digits: str, expected_session: int, wait_s: float
+    proc: Any,
+    digits: str,
+    expected_session: int,
+    expected_hwnd: int,
+    expected_pid: int,
+    wait_s: float,
 ) -> tuple[bool, bool, str | None]:
+    if wait_s <= 0:
+        return False, False, "readback_timeout"
     try:
         out, _ = proc.communicate(timeout=wait_s)
     except _TIMEOUTS:
@@ -566,6 +590,10 @@ def _read_t3_result(
     raw_rb = str(fd["readback"])
     if _opt_int(fd["session"]) != expected_session:
         return False, closed, "wrong_session"
+    res_hwnd = _opt_int(fd["hwnd"]) or 0
+    res_pid = _opt_int(fd["pid"]) or 0
+    if res_hwnd <= 0 or res_pid <= 0 or res_hwnd != expected_hwnd or res_pid != expected_pid:
+        return False, closed, "window_identity_mismatch"
     if not bool(fd["foreground_confirmed"]):
         return False, closed, "foreground_not_confirmed"
     if not closed:
@@ -614,14 +642,31 @@ def probe(
     else:
         check_shot = screenshot_validator
 
+    now_at_entry = clock()
+    if (
+        isinstance(started_monotonic, bool)
+        or not isinstance(started_monotonic, (int, float))
+        or not math.isfinite(started_monotonic)
+        or started_monotonic < 0.0
+        or started_monotonic > now_at_entry
+    ):
+        raise ProbeConfigError(
+            "invalid_started_monotonic",
+            "started_monotonic must be a finite non-negative monotonic timestamp <= now",
+        )
+
     home_dir, bin_str = Path(proc_env["CUA_HOME"]), str(binary)
     gen_digits = digit_generator or generate_probe_digits
     failures: Counter[str] = Counter()
     meta: dict[str, Any] = {}
-    counts = [0, 0, 0, 0]  # t2_attempts, t2_failures, t3_attempts, t3_failures
+    counters = _StageCounters()
     t2_seconds: float | None = None
 
-    def run_cli(argv: list[str]) -> subprocess.CompletedProcess[str]:
+    def run_cli(argv: list[str], *, deadline: float) -> subprocess.CompletedProcess[str]:
+        rem = deadline - clock()
+        if rem <= 0:
+            raise TimeoutError("stage_budget_exceeded")
+        call_timeout = min(cmd_timeout, rem)
         return runner(
             argv,
             env=dict(proc_env),
@@ -629,7 +674,7 @@ def probe(
             capture_output=True,
             encoding="utf-8",
             errors="replace",
-            timeout=cmd_timeout,
+            timeout=call_timeout,
             check=False,
         )
 
@@ -648,10 +693,15 @@ def probe(
         ]
 
     def exec_json(
-        argv: list[str], marker: str, schema: Mapping[str, type[Any]], prefix: str
+        argv: list[str],
+        marker: str,
+        schema: Mapping[str, type[Any]],
+        prefix: str,
+        *,
+        deadline: float,
     ) -> tuple[dict[str, object] | None, str | None]:
         try:
-            res = run_cli(argv)
+            res = run_cli(argv, deadline=deadline)
         except _TIMEOUTS:
             return None, f"{prefix}_timeout"
         except _CLI_ERRS:
@@ -685,10 +735,10 @@ def probe(
             sandbox_name=safe_name,
             t2_seconds=t2_seconds,
             t3_seconds=t3_s,
-            t2_attempts=counts[0],
-            t2_failures=counts[1],
-            t3_attempts=counts[2],
-            t3_failures=counts[3],
+            t2_attempts=counters.t2_attempts,
+            t2_failures=counters.t2_failures,
+            t3_attempts=counters.t3_attempts,
+            t3_failures=counters.t3_failures,
             failure_counts=dict(failures),
             error_code=code,
             foreground_confirmed=fg_ok,
@@ -697,50 +747,74 @@ def probe(
             **meta,
         )
 
-    def wait_ready(proc: Any, ready_argv: list[str], deadline: float) -> tuple[bool, str | None]:
+    def _classify_early_form_exit(proc: Any) -> str:
+        try:
+            out, _ = proc.communicate(timeout=1.0)
+            edata = _extract_json(out, T3_RESULT_MARKER, _T3_RESULT_SCHEMA)
+            if _opt_int(edata["session"]) != expected_session:
+                return "wrong_session"
+        except (*_TIMEOUTS, *_JSON_ERRS, *_CLI_ERRS):
+            pass
+        return "form_exited_early"
+
+    def wait_ready(
+        proc: Any, ready_argv: list[str], ready_deadline: float, stage_deadline: float
+    ) -> tuple[tuple[int, int] | None, str | None]:
         err = "foreground_timeout"
         while True:
+            if clock() >= stage_deadline:
+                return None, "t3_timeout"
             if proc.poll() is not None:
-                try:
-                    out, _ = proc.communicate(timeout=1.0)
-                    edata = _extract_json(out, T3_RESULT_MARKER, _T3_RESULT_SCHEMA)
-                    if _opt_int(edata["session"]) != expected_session:
-                        return False, "wrong_session"
-                except (*_TIMEOUTS, *_JSON_ERRS, *_CLI_ERRS):
-                    pass
-                return False, "form_exited_early"
-            rd, rerr = exec_json(ready_argv, T3_READY_MARKER, _T3_READY_SCHEMA, "ready_check")
+                return None, _classify_early_form_exit(proc)
+            rd, rerr = exec_json(
+                ready_argv,
+                T3_READY_MARKER,
+                _T3_READY_SCHEMA,
+                "ready_check",
+                deadline=min(ready_deadline, stage_deadline),
+            )
+            if proc.poll() is not None:
+                return None, _classify_early_form_exit(proc)
             if rerr is not None or rd is None:
-                err = rerr or "ready_check_failed"
+                err = "t3_timeout" if clock() >= stage_deadline else (rerr or "ready_check_failed")
             else:
                 fg_proc = _clean_proc(str(rd["fg_process"])).lower()
                 desk = str(rd["input_desktop"]).strip().lower()
                 if fg_proc in BLOCKING_UI_PROCESSES or desk in _BLOCKING_DESKTOPS:
-                    return False, "desktop_blocked"
+                    return None, "desktop_blocked"
                 if _opt_int(rd["session"]) != expected_session:
-                    return False, "wrong_session"
+                    return None, "wrong_session"
                 if _opt_int(rd["active_console_session"]) != expected_session:
-                    return False, "inactive_console"
+                    return None, "inactive_console"
                 fh, fp = _opt_int(rd["form_hwnd"]) or 0, _opt_int(rd["form_pid"]) or 0
                 if (
                     bool(rd["ready_file"])
                     and fh > 0
+                    and fp > 0
                     and (_opt_int(rd["fg_hwnd"]) or 0) == fh
                     and (_opt_int(rd["fg_pid"]) or 0) == fp
                     and desk == "default"
                 ):
-                    return True, None
+                    if clock() > stage_deadline:
+                        return None, "t3_timeout"
+                    return (fh, fp), None
                 err = "foreground_timeout"
-            if not sleep_until(deadline, min(0.25, retry_interval)):
-                return False, err
+            if clock() >= stage_deadline:
+                return None, "t3_timeout"
+            if not sleep_until(min(ready_deadline, stage_deadline), min(0.25, retry_interval)):
+                return None, ("t3_timeout" if clock() >= stage_deadline else err)
 
     # T2: Session 1 active console desktop validity + non-blank PNG screenshot.
     inspect_argv = ps_argv(build_desktop_inspect_script())
     t2_deadline = clock() + max(0.0, t2_timeout)
     while True:
-        counts[0] += 1
+        counters.t2_attempts += 1
         data, err = exec_json(
-            inspect_argv, DESKTOP_STATE_MARKER, _DESKTOP_STATE_SCHEMA, "desktop_inspect"
+            inspect_argv,
+            DESKTOP_STATE_MARKER,
+            _DESKTOP_STATE_SCHEMA,
+            "desktop_inspect",
+            deadline=t2_deadline,
         )
         if err is None and data is not None:
             meta.update(
@@ -752,34 +826,51 @@ def probe(
             err = validate_desktop_state(
                 data, expected_session=expected_session, expected_user=expected_user
             )
+        if err is None and clock() >= t2_deadline:
+            err = "t2_timeout"
         if err is None:
             with tempfile.TemporaryDirectory(prefix="cua-desktop-probe-") as tmpdir:
                 shot_path = Path(tmpdir) / "capture.png"
                 try:
                     sres = run_cli(
-                        [bin_str, "--embedded", "sb", "screenshot", safe_name, "-o", str(shot_path)]
+                        [
+                            bin_str,
+                            "--embedded",
+                            "sb",
+                            "screenshot",
+                            safe_name,
+                            "-o",
+                            str(shot_path),
+                        ],
+                        deadline=t2_deadline,
                     )
                     captured_at = clock()
                     if sres.returncode != 0:
                         err = "screenshot_command_failed"
+                    elif captured_at > t2_deadline:
+                        err = "t2_timeout"
                     else:
                         rep = check_shot(shot_path)
                         if rep.valid:
-                            meta.update(
-                                screenshot_width=rep.width,
-                                screenshot_height=rep.height,
-                                screenshot_colors=rep.distinct_colors,
-                            )
-                            t2_seconds = max(0.0, captured_at - started_monotonic)
-                            break
-                        err = rep.error_code or "invalid_screenshot"
+                            if clock() > t2_deadline:
+                                err = "t2_timeout"
+                            else:
+                                meta.update(
+                                    screenshot_width=rep.width,
+                                    screenshot_height=rep.height,
+                                    screenshot_colors=rep.distinct_colors,
+                                )
+                                t2_seconds = max(0.0, captured_at - started_monotonic)
+                                break
+                        else:
+                            err = rep.error_code or "invalid_screenshot"
                 except _TIMEOUTS:
-                    err = "screenshot_timeout"
+                    err = "t2_timeout" if clock() >= t2_deadline else "screenshot_timeout"
                 except _CLI_ERRS:
                     err = "screenshot_command_failed"
                 finally:
                     shot_path.unlink(missing_ok=True)
-        counts[1] += 1
+        counters.t2_failures += 1
         last_err = err or "t2_timeout"
         failures[last_err] += 1
         if not sleep_until(t2_deadline, retry_interval):
@@ -788,20 +879,29 @@ def probe(
     # T3: switch target -> WinForms TextBox -> GetForegroundWindow -> driver type -> readback.
     t3_deadline = clock() + max(0.0, t3_timeout)
     switch_argv = [bin_str, "--embedded", "do", "--no-record", "switch", safe_name]
+    switch_failures = 0
     while True:
-        counts[2] += 1
         try:
-            sw_err = _verify_switch(safe_name, home_dir, run_cli(switch_argv))
-        except (*_TIMEOUTS, *_CLI_ERRS):
+            sw_res = run_cli(switch_argv, deadline=t3_deadline)
+            sw_err = _verify_switch(safe_name, home_dir, sw_res)
+        except _TIMEOUTS:
+            sw_err = "t3_timeout" if clock() >= t3_deadline else "switch_failed"
+        except _CLI_ERRS:
             sw_err = "switch_failed"
         if sw_err is None:
-            counts[2] -= 1
+            if clock() >= t3_deadline:
+                counters.t3_attempts += 1
+                counters.t3_failures += 1
+                failures["t3_timeout"] += 1
+                return finish(False, "t3_timeout")
             break
-        counts[3] += 1
+        switch_failures += 1
+        counters.t3_attempts += 1
+        counters.t3_failures += 1
         failures[sw_err] += 1
         if (
-            sw_err == "switch_target_mismatch"
-            or counts[2] >= max_t3_attempts
+            sw_err in ("switch_target_mismatch", "t3_timeout")
+            or switch_failures >= max(1, max_t3_attempts)
             or not sleep_until(t3_deadline, retry_interval)
         ):
             return finish(False, sw_err)
@@ -810,8 +910,12 @@ def probe(
     last_err = "t3_timeout"
     for attempt in range(max(1, max_t3_attempts)):
         if clock() >= t3_deadline:
+            counters.t3_attempts += 1
+            counters.t3_failures += 1
+            last_err = "t3_timeout"
+            failures[last_err] += 1
             break
-        counts[2] += 1
+        counters.t3_attempts += 1
         digits = gen_digits()
         if len(digits) != DIGIT_COUNT or not digits.isascii() or not digits.isdigit():
             raise ValueError("digit_generator must return 12 ASCII decimal digits")
@@ -836,7 +940,7 @@ def probe(
                 errors="replace",
             )
         except OSError:
-            counts[3] += 1
+            counters.t3_failures += 1
             last_err = "form_launch_failed"
             failures[last_err] += 1
             if not sleep_until(t3_deadline, retry_interval):
@@ -844,32 +948,59 @@ def probe(
             continue
 
         fg_ok = matched = closed = False
+        abort_target_mismatch = False
         try:
             ready_deadline = min(t3_deadline, clock() + max(0.5, ready_timeout))
-            fg_ok, err = wait_ready(proc, ready_argv, ready_deadline)
-            if fg_ok and err is None:
-                try:
-                    type_argv = [bin_str, "--embedded", "do", "--no-record", "type", digits]
-                    if run_cli(type_argv).returncode != 0:
+            ready_id, err = wait_ready(proc, ready_argv, ready_deadline, t3_deadline)
+            fg_ok = ready_id is not None and err is None
+            if ready_id is not None and err is None:
+                # Re-verify isolated target, form liveness, and remaining T3 budget right before typing!
+                target_err = _verify_do_target_file(safe_name, home_dir)
+                if target_err is not None:
+                    err = target_err
+                    abort_target_mismatch = True
+                elif proc.poll() is not None:
+                    err = _classify_early_form_exit(proc)
+                elif clock() >= t3_deadline:
+                    err = "t3_timeout"
+                else:
+                    try:
+                        type_argv = [bin_str, "--embedded", "do", "--no-record", "type", digits]
+                        if run_cli(type_argv, deadline=t3_deadline).returncode != 0:
+                            err = "type_command_failed"
+                    except _TIMEOUTS:
+                        err = "t3_timeout" if clock() >= t3_deadline else "type_timeout"
+                    except _CLI_ERRS:
                         err = "type_command_failed"
-                except _TIMEOUTS:
-                    err = "type_timeout"
-                except _CLI_ERRS:
-                    err = "type_command_failed"
-            if fg_ok and err is None:
-                wait_s = max(1.0, min(form_timeout + 5.0, max(1.0, t3_deadline - clock())))
-                matched, closed, err = _read_t3_result(proc, digits, expected_session, wait_s)
-                if matched and closed and err is None:
-                    return finish(
-                        True, None, max(0.0, clock() - started_monotonic), True, True, True
+            if ready_id is not None and err is None:
+                rem = t3_deadline - clock()
+                if rem <= 0:
+                    err = "t3_timeout"
+                else:
+                    wait_s = min(form_timeout + 5.0, rem)
+                    matched, closed, err = _read_t3_result(
+                        proc, digits, expected_session, ready_id[0], ready_id[1], wait_s
                     )
+                    if matched and closed and err is None:
+                        done_at = clock()
+                        if done_at > t3_deadline:
+                            err = "t3_timeout"
+                        else:
+                            return finish(
+                                True, None, max(0.0, done_at - started_monotonic), True, True, True
+                            )
         finally:
             _cleanup_proc(proc)
 
-        counts[3] += 1
+        counters.t3_failures += 1
         last_err = err or "t3_timeout"
         failures[last_err] += 1
-        if attempt + 1 >= max_t3_attempts or not sleep_until(t3_deadline, retry_interval):
+        if (
+            abort_target_mismatch
+            or last_err == "t3_timeout"
+            or attempt + 1 >= max_t3_attempts
+            or not sleep_until(t3_deadline, retry_interval)
+        ):
             break
     return finish(False, last_err, None, fg_ok, matched, closed)
 
@@ -908,11 +1039,17 @@ def main(
     if not binary:
         print("desktop_probe requires --binary or CUA_BIN", file=sys.stderr)
         return 2
+    if args.started_monotonic is None:
+        print(
+            "desktop_probe rejected (missing_started_monotonic): --started-monotonic is required",
+            file=sys.stderr,
+        )
+        return 2
     try:
         res = probe(
             binary,
             args.sandbox,
-            args.started_monotonic if args.started_monotonic is not None else clock(),
+            args.started_monotonic,
             cua_home=args.cua_home,
             env=env_map,
             expected_session=args.expected_session,
