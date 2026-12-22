@@ -104,13 +104,67 @@ fn is_en_image(img: &Value) -> bool {
     name.contains("en-us") || name.contains("_en_") || en.contains("english")
 }
 
+fn is_contract_tag_key(k: &str) -> bool {
+    matches!(
+        k,
+        TAG_CUA_BOOTSTRAP | TAG_CR_STATUS | TAG_COLD_BOOT_VERIFIED | TAG_CUA_DISK
+    )
+}
+
 fn parse_image_tags(img: &Value, image_id: &str) -> Result<BTreeMap<String, String>> {
     let mut out = BTreeMap::new();
-    for item in img["Tags"]["Tag"].as_array().into_iter().flatten() {
-        let k = item["TagKey"].as_str().or_else(|| item["Key"].as_str());
-        let v = item["TagValue"].as_str().or_else(|| item["Value"].as_str());
-        if let (Some(k), Some(v)) = (k, v)
-            && let Some(prev) = out.insert(k.to_string(), v.to_string())
+    let Some(tags_val) = img.get("Tags").filter(|v| !v.is_null()) else {
+        return Ok(out);
+    };
+    let Some(tags_obj) = tags_val.as_object() else {
+        return Err(Error::InvalidArgument(format!(
+            "aliyun-ecs: Cloud Image ID {image_id:?} returned malformed DescribeImages.Tags"
+        )));
+    };
+    let Some(tag_list_val) = tags_obj.get("Tag").filter(|v| !v.is_null()) else {
+        return Ok(out);
+    };
+    let Some(tag_list) = tag_list_val.as_array() else {
+        return Err(Error::InvalidArgument(format!(
+            "aliyun-ecs: Cloud Image ID {image_id:?} returned non-array DescribeImages.Tags.Tag"
+        )));
+    };
+    for item in tag_list {
+        let Some(obj) = item.as_object() else {
+            return Err(Error::InvalidArgument(format!(
+                "aliyun-ecs: Cloud Image ID {image_id:?} returned non-object tag entry"
+            )));
+        };
+        let key_val = obj.get("TagKey").or_else(|| obj.get("Key"));
+        let Some(k) = key_val
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            return Err(Error::InvalidArgument(format!(
+                "aliyun-ecs: Cloud Image ID {image_id:?} returned tag entry with missing or non-string TagKey"
+            )));
+        };
+        let raw_val = obj.get("TagValue").or_else(|| obj.get("Value"));
+        let v = if k.starts_with("cr-") {
+            let Some(s) = raw_val.and_then(Value::as_str) else {
+                return Err(Error::InvalidArgument(format!(
+                    "aliyun-ecs: Cloud Image ID {image_id:?} has missing or non-string TagValue for {k:?}"
+                )));
+            };
+            if is_contract_tag_key(k) && s.trim().is_empty() {
+                return Err(Error::InvalidArgument(format!(
+                    "aliyun-ecs: Cloud Image ID {image_id:?} has empty TagValue for {k:?}"
+                )));
+            }
+            s
+        } else {
+            match raw_val.and_then(Value::as_str) {
+                Some(s) => s,
+                None => continue,
+            }
+        };
+        if let Some(prev) = out.insert(k.to_string(), v.to_string())
             && k.starts_with("cr-")
             && prev != v
         {
@@ -135,7 +189,16 @@ fn validate_system_only_disk_layout(img: &Value, image_id: &str) -> Result<()> {
     }
     let mut system_disks = 0usize;
     for mapping in mappings {
-        let disk_type = mapping["Type"].as_str().map(str::trim).unwrap_or("");
+        let Some(obj) = mapping.as_object() else {
+            return Err(Error::InvalidArgument(format!(
+                "aliyun-ecs: Cloud Image ID {image_id:?} with {TAG_CUA_DISK}={DISK_SYSTEM_ONLY} has malformed DiskDeviceMappings entry"
+            )));
+        };
+        let disk_type = obj
+            .get("Type")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or("");
         if disk_type.is_empty() {
             return Err(Error::InvalidArgument(format!(
                 "aliyun-ecs: Cloud Image ID {image_id:?} with {TAG_CUA_DISK}={DISK_SYSTEM_ONLY} has a DescribeImages.DiskDeviceMappings entry with missing/unknown Type"
@@ -185,7 +248,11 @@ fn classify_image_bootstrap(
         )));
     }
 
-    let is_public = img["IsPublic"].as_bool() == Some(true);
+    let Some(is_public) = img.get("IsPublic").and_then(Value::as_bool) else {
+        return Err(Error::InvalidArgument(format!(
+            "aliyun-ecs: Cloud Image ID {image_id:?} with {TAG_CUA_BOOTSTRAP}={BOOTSTRAP_ECS_V1} is missing boolean IsPublic privacy evidence"
+        )));
+    };
     if owner_alias != Some("self") || is_public {
         return Err(Error::InvalidArgument(format!(
             "aliyun-ecs: Cloud Image ID {image_id:?} with {TAG_CUA_BOOTSTRAP}={BOOTSTRAP_ECS_V1} must be a private self-owned image (got ImageOwnerAlias={owner_alias:?}, IsPublic={is_public})"
@@ -307,8 +374,7 @@ pub(crate) async fn validate_image_id(
     let images = v["Images"]["Image"].as_array();
     let Some(img) = images.and_then(|arr| {
         arr.iter()
-            .find(|i| i["ImageId"].as_str() == Some(image_id))
-            .or_else(|| arr.first())
+            .find(|i| i["ImageId"].as_str().map(str::trim) == Some(image_id))
     }) else {
         return Err(Error::Cloud(format!(
             "aliyun-ecs: Cloud Image ID {image_id:?} was not found in region {region}"
@@ -623,6 +689,110 @@ mod tests {
         assert!(
             err_off.to_string().contains("explicitly requested"),
             "{err_off}"
+        );
+    }
+
+    #[test]
+    fn classify_image_bootstrap_fails_closed_on_malformed_capability_tags_and_missing_privacy() {
+        // 1. cr-cua-bootstrap with null, bool, number, missing, or empty TagValue must NOT degrade to Standard!
+        for bad_tag in [
+            serde_json::json!({ "TagKey": "cr-cua-bootstrap", "TagValue": null }),
+            serde_json::json!({ "TagKey": "cr-cua-bootstrap", "TagValue": 1 }),
+            serde_json::json!({ "TagKey": "cr-cua-bootstrap", "TagValue": true }),
+            serde_json::json!({ "TagKey": "cr-cua-bootstrap" }),
+            serde_json::json!({ "TagKey": "cr-cua-bootstrap", "TagValue": "" }),
+            serde_json::json!({ "TagKey": "cr-cua-bootstrap", "TagValue": "   " }),
+        ] {
+            let img = serde_json::json!({
+                "ImageId": "m-bad-bootstrap-tag",
+                "ImageOwnerAlias": "self",
+                "IsPublic": false,
+                "Tags": { "Tag": [bad_tag] }
+            });
+            let err = classify_image_bootstrap(
+                &img,
+                "m-bad-bootstrap-tag",
+                "windows",
+                Some("self"),
+                true,
+            )
+            .expect_err("malformed cr-cua-bootstrap tag must fail closed");
+            assert!(
+                matches!(err, Error::InvalidArgument(_)),
+                "expected InvalidArgument, got {err:?}"
+            );
+        }
+
+        // 2. cr-cua-disk with null, number, missing, or empty TagValue must NOT default to standard disk!
+        for bad_disk_tag in [
+            serde_json::json!({ "TagKey": "cr-cua-disk", "TagValue": null }),
+            serde_json::json!({ "TagKey": "cr-cua-disk", "TagValue": 42 }),
+            serde_json::json!({ "TagKey": "cr-cua-disk" }),
+            serde_json::json!({ "TagKey": "cr-cua-disk", "TagValue": "" }),
+        ] {
+            let img = serde_json::json!({
+                "ImageId": "m-bad-disk-tag",
+                "ImageOwnerAlias": "self",
+                "IsPublic": false,
+                "Tags": { "Tag": [
+                    { "TagKey": "cr-cua-bootstrap", "TagValue": "ecs-v1" },
+                    { "TagKey": "cr-status", "TagValue": "accepted" },
+                    { "TagKey": "cr-cold-boot-verified", "TagValue": "true" },
+                    bad_disk_tag
+                ]}
+            });
+            let err =
+                classify_image_bootstrap(&img, "m-bad-disk-tag", "windows", Some("self"), true)
+                    .expect_err("malformed cr-cua-disk tag must fail closed");
+            assert!(
+                matches!(err, Error::InvalidArgument(_)),
+                "expected InvalidArgument, got {err:?}"
+            );
+        }
+
+        // 3. Missing or non-boolean IsPublic privacy evidence on ecs-v1 image must fail closed!
+        for missing_priv in [
+            serde_json::json!({
+                "ImageId": "m-missing-ispublic",
+                "ImageOwnerAlias": "self",
+                "Tags": { "Tag": [
+                    { "TagKey": "cr-cua-bootstrap", "TagValue": "ecs-v1" },
+                    { "TagKey": "cr-status", "TagValue": "accepted" },
+                    { "TagKey": "cr-cold-boot-verified", "TagValue": "true" }
+                ]}
+            }),
+            serde_json::json!({
+                "ImageId": "m-string-ispublic",
+                "ImageOwnerAlias": "self",
+                "IsPublic": "false",
+                "Tags": { "Tag": [
+                    { "TagKey": "cr-cua-bootstrap", "TagValue": "ecs-v1" },
+                    { "TagKey": "cr-status", "TagValue": "accepted" },
+                    { "TagKey": "cr-cold-boot-verified", "TagValue": "true" }
+                ]}
+            }),
+        ] {
+            let err = classify_image_bootstrap(
+                &missing_priv,
+                "m-missing-ispublic",
+                "windows",
+                Some("self"),
+                true,
+            )
+            .expect_err("missing/non-bool IsPublic must fail closed");
+            assert!(matches!(err, Error::InvalidArgument(_)), "{err:?}");
+        }
+
+        // 4. Malformed Tags.Tag array item (non-object or non-string TagKey) must fail closed!
+        let bad_entry = serde_json::json!({
+            "ImageId": "m-bad-tag-entry",
+            "ImageOwnerAlias": "self",
+            "IsPublic": false,
+            "Tags": { "Tag": [ { "TagKey": null, "TagValue": "ecs-v1" } ] }
+        });
+        assert!(
+            classify_image_bootstrap(&bad_entry, "m-bad-tag-entry", "windows", Some("self"), true)
+                .is_err()
         );
     }
 }

@@ -620,7 +620,7 @@ impl CloudApi for AliyunEcs {
         if !region.is_empty() && effective_conn.region != region {
             effective_conn.region = region.clone();
         }
-        if spec.windows_bootstrap.is_accelerated() {
+        let accelerated_expires = if spec.windows_bootstrap.is_accelerated() {
             Self::validate_accelerated_launch(&effective_conn, spec, spec.windows_bootstrap)?;
             let Some(deploy_pw) = spec.desktop_password.as_deref().filter(|p| !p.is_empty()) else {
                 return Err(Error::InvalidArgument(format!(
@@ -659,15 +659,7 @@ impl CloudApi for AliyunEcs {
                 base64::engine::general_purpose::STANDARD.encode(deploy_pw.as_bytes());
             let cfg_contains_pw = spec.user_data.contains(deploy_pw)
                 || spec.user_data.contains(&deploy_pw_b64)
-                || cfg.machine_id.contains(deploy_pw)
-                || cfg.relay_url.contains(deploy_pw)
-                || cfg.machine_token.contains(deploy_pw)
-                || cfg.jwks_json.contains(deploy_pw)
-                || cfg.policy_json.contains(deploy_pw)
-                || cfg
-                    .env
-                    .iter()
-                    .any(|(k, v)| k.contains(deploy_pw) || v.contains(deploy_pw));
+                || cfg.contains_secret(deploy_pw);
             if cfg_contains_pw {
                 return Err(Error::InvalidArgument(
                     "aliyun-ecs: accelerated bootstrap UserData must never contain the Deploy Account password"
@@ -686,7 +678,10 @@ impl CloudApi for AliyunEcs {
                         .into(),
                 ));
             }
-        }
+            Some(cfg.expires)
+        } else {
+            None
+        };
 
         let net_cfg = NetworkConfig::from_connection(&effective_conn)?;
         let net_started = tokio::time::Instant::now();
@@ -716,8 +711,18 @@ impl CloudApi for AliyunEcs {
         }
 
         let host_name = sanitize_hostname_for_family(&spec.name, &spec.family);
-        let auto_release = (spec.ttl_secs > 0)
-            .then(|| model::rfc3339((model::now() + spec.ttl_secs.max(1860)).div_ceil(60) * 60));
+        let auto_release = match accelerated_expires {
+            Some(expires) => {
+                // Derive AutoReleaseTime from immutable Config.expires so network/prep
+                // latency never extends billing, preserving only ECS's 31-min minimum
+                // lead time and whole-minute rounding.
+                let min_release = model::now().saturating_add(1860);
+                Some(model::rfc3339(expires.max(min_release).div_ceil(60) * 60))
+            }
+            None => (spec.ttl_secs > 0).then(|| {
+                model::rfc3339((model::now() + spec.ttl_secs.max(1860)).div_ceil(60) * 60)
+            }),
+        };
         let user_data_b64 = (!spec.user_data.is_empty())
             .then(|| base64::engine::general_purpose::STANDARD.encode(spec.user_data.as_bytes()));
         // Alibaba Cloud Windows images support only IMDSv1 (`ImdsSupport: "v1"`),

@@ -1628,14 +1628,22 @@ async fn direct_provision_rejects_expired_tampered_and_mismatched_v1_envelopes_w
     let valid_for_missing_pw = make_valid_cfg("cloud-no-pw", now + 3600)
         .user_data()
         .unwrap();
-    // 7. v1 envelope carrying deploy password in env -> must fail closed without leaking password.
+    // 7. v1 envelope carrying raw deploy password in env -> must fail closed without leaking password.
     let mut leaked_pw_cfg = make_valid_cfg("cloud-pw-in-env", now + 3600);
     leaked_pw_cfg
         .env
         .insert("DEPLOY_PW".into(), deploy_pw.into());
     let leaked_pw_ud = leaked_pw_cfg.user_data().unwrap();
+    // 8. v1 envelope carrying Base64-encoded deploy password in env (double-encoded in outer UserData)
+    //    -> must also fail closed without leaking raw or Base64 password!
+    let deploy_pw_b64 = base64::engine::general_purpose::STANDARD.encode(deploy_pw.as_bytes());
+    let mut leaked_b64_cfg = make_valid_cfg("cloud-pw-b64-env", now + 3600);
+    leaked_b64_cfg
+        .env
+        .insert("DEPLOY_PW_B64".into(), deploy_pw_b64.clone());
+    let leaked_b64_ud = leaked_b64_cfg.user_data().unwrap();
 
-    let cases: [(&str, &str, u64, Option<&str>, String); 7] = [
+    let cases: [(&str, &str, u64, Option<&str>, String); 8] = [
         (
             "expired",
             "cloud-expired1",
@@ -1685,6 +1693,13 @@ async fn direct_provision_rejects_expired_tampered_and_mismatched_v1_envelopes_w
             Some(deploy_pw),
             leaked_pw_ud,
         ),
+        (
+            "deploy_password_b64_in_envelope",
+            "cloud-pw-b64-env",
+            now + 3600,
+            Some(deploy_pw),
+            leaked_b64_ud,
+        ),
     ];
 
     for (label, mid, tag_exp, pw, ud) in cases {
@@ -1712,6 +1727,7 @@ async fn direct_provision_rejects_expired_tampered_and_mismatched_v1_envelopes_w
             !msg.contains(secret_tok)
                 && !msg.contains(secret_env)
                 && !msg.contains(deploy_pw)
+                && !msg.contains(&deploy_pw_b64)
                 && !msg.contains(cua_bootstrap::ENVELOPE_BEGIN),
             "{label}: error leaked secrets or raw UserData: {msg}"
         );
@@ -1893,4 +1909,392 @@ async fn accelerated_static_deadline_timeout_and_termination_decommission_rollba
             .is_none(),
         "SCP-constrained rollback must still remove Static Relay env_token"
     );
+}
+
+#[tokio::test]
+async fn describe_images_mismatched_id_and_malformed_tags_fail_closed_before_run_instances() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    async fn serve_describe_images(body: serde_json::Value) -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let payload = body.to_string();
+        tokio::spawn(async move {
+            for _ in 0..4 {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut buf = [0u8; 4096];
+                let _ = stream.read(&mut buf).await;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    payload.len(),
+                    payload
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+                let _ = stream.shutdown().await;
+            }
+        });
+        format!("http://{addr}")
+    }
+
+    struct MemTokenStore(String);
+    impl TokenStore for MemTokenStore {
+        fn load(&self) -> Option<String> {
+            Some(self.0.clone())
+        }
+        fn save(&self, _: &str) -> std::io::Result<()> {
+            Ok(())
+        }
+        fn clear(&self) -> bool {
+            false
+        }
+    }
+
+    // 1. Request image A ("m-requested-a"), server returns ONLY image B ("m-other-b") with valid ecs-v1 tags.
+    let mismatch_url = serve_describe_images(serde_json::json!({
+        "Images": {
+            "Image": [{
+                "ImageId": "m-other-b",
+                "ImageName": "m-other-b",
+                "OSType": "windows",
+                "Status": "Available",
+                "ImageOwnerAlias": "self",
+                "IsPublic": false,
+                "Size": 60,
+                "Tags": { "Tag": [
+                    { "TagKey": "cr-cua-bootstrap", "TagValue": "ecs-v1" },
+                    { "TagKey": "cr-status", "TagValue": "accepted" },
+                    { "TagKey": "cr-cold-boot-verified", "TagValue": "true" }
+                ]}
+            }]
+        },
+        "TotalCount": 1
+    }))
+    .await;
+    let api_mismatch = AliyunEcs::with_endpoints(
+        &mismatch_url,
+        &mismatch_url,
+        &mismatch_url,
+        Arc::new(MemTokenStore("LTAI_TEST_AK:secret123".into())),
+        None,
+    );
+    let mut c_priv = conn(&api_mismatch);
+    c_priv.no_public_ip = true;
+    let spec_a = ProvisionSpec {
+        name: "win-mismatch".into(),
+        family: "windows".into(),
+        runtime: "native".into(),
+        machine_type: "ecs.g7.large".into(),
+        machine_type_explicit: true,
+        disk_gb: 60,
+        ttl_secs: 3600,
+        cloud_image_id: Some("m-requested-a".into()),
+        ..Default::default()
+    };
+    let err = api_mismatch
+        .prepare_provision(&c_priv, &spec_a)
+        .await
+        .expect_err("mismatched ImageId from DescribeImages must fail closed");
+    assert!(
+        matches!(err, Error::Cloud(_)) && err.to_string().contains("m-requested-a"),
+        "expected Cloud error naming m-requested-a, got {err:?}"
+    );
+
+    // 2. Request image with null cr-cua-bootstrap TagValue -> must fail closed, NOT degrade to standard!
+    let null_tag_url = serve_describe_images(serde_json::json!({
+        "Images": {
+            "Image": [{
+                "ImageId": "m-null-cap",
+                "ImageName": "m-null-cap",
+                "OSType": "windows",
+                "Status": "Available",
+                "ImageOwnerAlias": "self",
+                "IsPublic": false,
+                "Size": 60,
+                "Tags": { "Tag": [
+                    { "TagKey": "cr-cua-bootstrap", "TagValue": null }
+                ]}
+            }]
+        },
+        "TotalCount": 1
+    }))
+    .await;
+    let api_null = AliyunEcs::with_endpoints(
+        &null_tag_url,
+        &null_tag_url,
+        &null_tag_url,
+        Arc::new(MemTokenStore("LTAI_TEST_AK:secret123".into())),
+        None,
+    );
+    let mut spec_null = spec_a.clone();
+    spec_null.cloud_image_id = Some("m-null-cap".into());
+    let err_null = api_null
+        .prepare_provision(&c_priv, &spec_null)
+        .await
+        .expect_err("null cr-cua-bootstrap TagValue must fail closed");
+    assert!(
+        matches!(err_null, Error::InvalidArgument(_)),
+        "expected InvalidArgument, got {err_null:?}"
+    );
+}
+
+#[tokio::test]
+async fn accelerated_auto_release_time_tracks_immutable_config_expires_across_prep_delay() {
+    let (api, s, store) = start_fake(Duration::from_millis(5)).await;
+    store.save("LTAI_TEST_AK:secret123").unwrap();
+    {
+        let mut f = s.lock().unwrap();
+        f.seed_vpc(FakeVpc {
+            vpc_id: "vpc-rel-1".into(),
+            region_id: "cn-hangzhou".into(),
+            status: "Available".into(),
+            cidr_block: "10.30.0.0/16".into(),
+            vpc_name: "rel-vpc".into(),
+            ..Default::default()
+        });
+        f.seed_vswitch(FakeVSwitch {
+            vswitch_id: "vsw-rel-1".into(),
+            vpc_id: "vpc-rel-1".into(),
+            region_id: "cn-hangzhou".into(),
+            zone_id: "cn-hangzhou-h".into(),
+            status: "Available".into(),
+            cidr_block: "10.30.0.0/24".into(),
+            vswitch_name: "rel-vsw".into(),
+            ..Default::default()
+        });
+        f.add_image(private_win_image(
+            "m-accel-release",
+            accepted_ecs_v1_tags(None),
+        ));
+    }
+
+    let mut c_priv = conn(&api);
+    c_priv.no_public_ip = true;
+    c_priv.vpc_id = Some("vpc-rel-1".into());
+    c_priv.vswitch_id = Some("vsw-rel-1".into());
+
+    // Simulate a 3600s TTL where 180 seconds of creation/network preparation already elapsed:
+    // cfg.expires is now + 3420 (NOT now + 3600!). AutoReleaseTime must derive from cfg.expires!
+    let now = model::now();
+    let cfg_expires = now + 3420;
+    let mid = "cloud-release-exp1";
+    let cfg = cua_bootstrap::Config {
+        version: 1,
+        machine_id: mid.into(),
+        relay_url: "https://relay.example.com".into(),
+        machine_token: "tok-release-test-123".into(),
+        jwks_json: String::new(),
+        policy_json: r#"{"sharing":true,"trust_relay_allowlist":true}"#.into(),
+        env: BTreeMap::from([("CUA_ENV_TOKEN".into(), "env-tok-release".into())]),
+        expires: cfg_expires,
+        provider: "aliyun-ecs".into(),
+    };
+    let ud = cfg.user_data().unwrap();
+    let spec = ProvisionSpec {
+        name: "cua-aliyun-ecs-release-1".into(),
+        family: "windows".into(),
+        runtime: "native".into(),
+        ttl_secs: 3600,
+        cloud_image_id: Some("m-accel-release".into()),
+        desktop_password: Some("FreshDeployPass!9988".into()),
+        user_data: ud,
+        tags: model::tags("owner-1", "sb-rel", mid, cfg_expires),
+        ..Default::default()
+    };
+    let res = api.provision(&c_priv, &spec).await.unwrap();
+    assert!(
+        res.iter().any(|r| r.resource_type == "instance"),
+        "expected provisioned instance resource, got {res:?}"
+    );
+
+    let run_params = {
+        let f = s.lock().unwrap();
+        f.calls
+            .iter()
+            .rfind(|c| c.action == "RunInstances" && !c.params.contains_key("DryRun"))
+            .unwrap()
+            .params
+            .clone()
+    };
+    let expected_release = model::rfc3339(cfg_expires.div_ceil(60) * 60);
+    assert_eq!(
+        run_params.get("AutoReleaseTime").map(String::as_str),
+        Some(expected_release.as_str()),
+        "AutoReleaseTime must derive from absolute Config.expires ({expected_release}), not now + full TTL"
+    );
+
+    // Short TTL below cloud 31-minute minimum still respects ECS minimum AutoReleaseTime lead time.
+    s.lock().unwrap().calls.clear();
+    let short_now = model::now();
+    let short_expires = short_now + 600;
+    let short_mid = "cloud-release-short";
+    let short_cfg = cua_bootstrap::Config {
+        version: 1,
+        machine_id: short_mid.into(),
+        relay_url: "https://relay.example.com".into(),
+        machine_token: "tok-release-short-123".into(),
+        jwks_json: String::new(),
+        policy_json: r#"{"sharing":true,"trust_relay_allowlist":true}"#.into(),
+        env: BTreeMap::from([("CUA_ENV_TOKEN".into(), "env-tok-short".into())]),
+        expires: short_expires,
+        provider: "aliyun-ecs".into(),
+    };
+    let short_spec = ProvisionSpec {
+        name: "cua-aliyun-ecs-release-short".into(),
+        family: "windows".into(),
+        runtime: "native".into(),
+        ttl_secs: 600,
+        cloud_image_id: Some("m-accel-release".into()),
+        desktop_password: Some("FreshDeployPass!9989".into()),
+        user_data: short_cfg.user_data().unwrap(),
+        tags: model::tags("owner-1", "sb-rel-short", short_mid, short_expires),
+        ..Default::default()
+    };
+    api.provision(&c_priv, &short_spec).await.unwrap();
+    let after_short = model::now();
+    let short_release = {
+        let f = s.lock().unwrap();
+        f.calls
+            .iter()
+            .rfind(|c| c.action == "RunInstances" && !c.params.contains_key("DryRun"))
+            .unwrap()
+            .params
+            .get("AutoReleaseTime")
+            .cloned()
+            .unwrap()
+    };
+    let min_expected = model::rfc3339((short_now + 1860).div_ceil(60) * 60);
+    let max_expected = model::rfc3339((after_short + 1860).div_ceil(60) * 60);
+    assert!(
+        short_release >= min_expected && short_release <= max_expected,
+        "short TTL AutoReleaseTime {short_release} must stay within ECS minimum window [{min_expected}, {max_expected}]"
+    );
+}
+
+#[tokio::test]
+async fn provider_create_rejects_conflicting_token_env_aliases_and_normalizes_single_alias() {
+    let home = tempfile::tempdir().unwrap();
+    let relay = Arc::new(FakeRelay::start().await);
+    relay.add_static_token("static-alias-test-token");
+    relay.set_account_auth(false);
+    let mock_spacesd = MockServer::start(MockAuth::default()).await;
+
+    let (api, s, _store) = start_fake(Duration::from_millis(5)).await;
+    {
+        let mut f = s.lock().unwrap();
+        f.seed_vpc(FakeVpc {
+            vpc_id: "vpc-alias-1".into(),
+            region_id: "cn-hangzhou".into(),
+            status: "Available".into(),
+            cidr_block: "10.30.0.0/16".into(),
+            vpc_name: "alias-vpc".into(),
+            ..Default::default()
+        });
+        f.seed_vswitch(FakeVSwitch {
+            vswitch_id: "vsw-alias-1".into(),
+            vpc_id: "vpc-alias-1".into(),
+            region_id: "cn-hangzhou".into(),
+            zone_id: "cn-hangzhou-h".into(),
+            status: "Available".into(),
+            cidr_block: "10.30.0.0/24".into(),
+            vswitch_name: "alias-vsw".into(),
+            ..Default::default()
+        });
+        f.add_image(private_win_image(
+            "m-accel-alias",
+            accepted_ecs_v1_tags(None),
+        ));
+    }
+
+    let sandboxes = cua_byoc::install_with(
+        Sandboxes::builder().state_dir(home.path().join("sandboxes")),
+        home.path(),
+        vec![api.clone()],
+        RelayAccess::new(
+            relay.url.clone(),
+            Arc::new(cua_host::relay::StaticToken("unused".into())),
+        ),
+    )
+    .build();
+    let clouds = sandboxes.clouds().unwrap();
+    clouds
+        .connect_with(&ConnectRequest {
+            target: Target {
+                provider: "aliyun-ecs".into(),
+                region: Some("cn-hangzhou".into()),
+                token: Some("LTAI_TEST_AK:secret123".into()),
+                relay_url: Some(relay.url.clone()),
+                relay_mode: Some(RelayMode::Static),
+                relay_token: Some("static-alias-test-token".into()),
+                vpc_id: Some("vpc-alias-1".into()),
+                vswitch_id: Some("vsw-alias-1".into()),
+                no_public_ip: true,
+                windows_image_id: Some("m-accel-alias".into()),
+                ..Default::default()
+            },
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    s.lock().unwrap().calls.clear();
+
+    // 1. Conflicting CUA_ENV_TOKEN and CUA_SPACESD_TOKEN fails closed before RunInstances!
+    let mut bad_opts = CreateOptions::new(ProviderKind::Contrib, "windows");
+    bad_opts.contrib = Some("aliyun-ecs".into());
+    bad_opts.name = Some("win-alias-conflict".into());
+    bad_opts.os = "windows".into();
+    bad_opts.ttl = Some(Duration::from_secs(3600));
+    bad_opts.env.insert("CUA_ENV_TOKEN".into(), "tok-a".into());
+    bad_opts
+        .env
+        .insert("CUA_SPACESD_TOKEN".into(), "tok-b".into());
+    let err = sandboxes.create(bad_opts).await.unwrap_err();
+    assert!(matches!(err, Error::InvalidArgument(_)), "{err:?}");
+    assert_eq!(s.lock().unwrap().count_calls("RunInstances"), 0);
+
+    // 2. Single CUA_SPACESD_TOKEN alias is normalized to CUA_ENV_TOKEN (no alias left behind).
+    let relay_hook = Arc::clone(&relay);
+    let mock_url = mock_spacesd.url();
+    s.lock().unwrap().on_run_instance = Some(Arc::new(move |_id, params| {
+        let ud = decode_b64(params.get("UserData").unwrap());
+        let run_tags = run_instance_tags(params);
+        let mid = run_tags.get(model::tag::MACHINE).unwrap();
+        let env_tok = cua_bootstrap::Config::parse_user_data(&ud)
+            .ok()
+            .flatten()
+            .and_then(|cfg| cfg.env.get("CUA_ENV_TOKEN").cloned());
+        relay_hook.tunnel(mid, &mock_url);
+        relay_hook.set_static_online(mid, true, env_tok.as_deref());
+    }));
+
+    let mut ok_opts = CreateOptions::new(ProviderKind::Contrib, "windows");
+    ok_opts.contrib = Some("aliyun-ecs".into());
+    ok_opts.name = Some("win-alias-single".into());
+    ok_opts.os = "windows".into();
+    ok_opts.ttl = Some(Duration::from_secs(3600));
+    ok_opts
+        .env
+        .insert("CUA_SPACESD_TOKEN".into(), "single-alias-tok-777".into());
+    sandboxes.create(ok_opts).await.unwrap();
+
+    let run_ud = {
+        let f = s.lock().unwrap();
+        let call = f
+            .calls
+            .iter()
+            .rfind(|c| c.action == "RunInstances" && !c.params.contains_key("DryRun"))
+            .unwrap();
+        decode_b64(call.params.get("UserData").unwrap())
+    };
+    let parsed = cua_bootstrap::Config::parse_user_data(&run_ud)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        parsed.env.get("CUA_ENV_TOKEN").map(String::as_str),
+        Some("single-alias-tok-777")
+    );
+    assert!(!parsed.env.contains_key("CUA_SPACESD_TOKEN"));
+    assert!(!parsed.env.contains_key("CUA_GUESTD_TOKEN"));
 }

@@ -371,24 +371,10 @@ impl CloudSandboxes {
 }
 
 fn extract_bootstrap_envelope_secrets(user_data: &str) -> Vec<String> {
-    let lines: Vec<&str> = user_data
-        .lines()
-        .map(|l| l.trim_end_matches('\r'))
-        .collect();
-    let Some(begin_idx) = lines
-        .iter()
-        .position(|&l| l == cua_bootstrap::ENVELOPE_BEGIN)
-    else {
-        return Vec::new();
-    };
-    let end_idx = lines
-        .iter()
-        .position(|&l| l == cua_bootstrap::ENVELOPE_END)
-        .unwrap_or(lines.len());
-    if end_idx <= begin_idx + 1 {
+    let body = cua_bootstrap::extract_envelope_body_lossy(user_data);
+    if body.is_empty() {
         return Vec::new();
     }
-    let body = &lines[begin_idx + 1..end_idx];
     let mut out = Vec::new();
     if let Some(digest_line) = body.first()
         && digest_line.starts_with("sha256:")
@@ -415,6 +401,27 @@ fn extract_bootstrap_envelope_secrets(user_data: &str) -> Vec<String> {
         }
     }
     out
+}
+
+fn resolve_caller_env_token(env: &BTreeMap<String, String>) -> Result<Option<String>> {
+    let mut resolved: Option<&str> = None;
+    for (k, v) in env {
+        if !cua_bootstrap::is_env_token_alias(k) {
+            continue;
+        }
+        let trimmed = v.trim();
+        match resolved {
+            None => resolved = Some(trimmed),
+            Some(prev) if prev == trimmed => {}
+            Some(_) => {
+                return Err(Error::InvalidArgument(
+                    "conflicting token environment aliases (CUA_ENV_TOKEN / CUA_SPACESD_TOKEN / CUA_GUESTD_TOKEN)"
+                        .into(),
+                ));
+            }
+        }
+    }
+    Ok(resolved.filter(|s| !s.is_empty()).map(str::to_string))
 }
 
 fn collect_boot_log_secrets(
@@ -803,6 +810,7 @@ impl cua_sandbox_core::Provider for CloudSandboxes {
             eff_usd,
             spent,
         )?;
+        let caller_env_token = resolve_caller_env_token(&spec.env)?;
         let join_started = tokio::time::Instant::now();
         let (join, static_env_token) = conn_relay
             .prepare_join(
@@ -811,12 +819,17 @@ impl cua_sandbox_core::Provider for CloudSandboxes {
                 &machine,
                 &spec.name,
                 self.meta(&conn, &spec.name, &owner),
-                spec.env.get("CUA_ENV_TOKEN").map(String::as_str),
+                caller_env_token.as_deref(),
             )
             .await?;
         let prepare_join_ms = join_started.elapsed().as_millis() as u64;
-        let mut guest_env = spec.env.clone();
-        if let Some(tok) = &static_env_token {
+        let mut guest_env: BTreeMap<String, String> = spec
+            .env
+            .iter()
+            .filter(|(k, _)| !cua_bootstrap::is_env_token_alias(k))
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        if let Some(tok) = static_env_token.as_ref().or(caller_env_token.as_ref()) {
             guest_env.insert("CUA_ENV_TOKEN".into(), tok.clone());
         }
         let mut rec = Resource {
