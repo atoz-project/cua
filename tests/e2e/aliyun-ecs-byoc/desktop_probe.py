@@ -41,6 +41,11 @@ MAX_ENCODED_COMMAND_CHARS = 7950
 DEFAULT_EXPECTED_SESSION = 1
 DEFAULT_EXPECTED_USER = "sandbox"
 DIGIT_COUNT = 12
+# Low-priority WM_TIMER close delay (250 ms x 2) lets Win32 QS_KEY hardware input
+# (final WM_KEYUP and the driver's VK 0xE8 drain sentinel) flush before ShowDialog exits.
+_CLOSE_DEFER_INTERVAL_MS = 250
+_CLOSE_DEFER_TICKS = 2
+_TEMPLATE_TOKEN_RE = re.compile(r"@@([A-Z0-9_]+)@@")
 DESKTOP_STATE_MARKER = "CUA_DESKTOP_STATE="
 T3_READY_MARKER = "CUA_T3_READY="
 T3_RESULT_MARKER = "CUA_T3_RESULT="
@@ -382,7 +387,7 @@ def build_textbox_form_script(
             "$env:USERNAME -imatch '^(SYSTEM|LOCAL SERVICE|NETWORK SERVICE|"
             "defaultuser[0-9]+|WDAGUtilityAccount)$' -or $env:USERNAME.EndsWith('$')"
         )
-    return (
+    template = (
         "$ErrorActionPreference='Stop';$ProgressPreference='SilentlyContinue'\n"
         "Add-Type -AssemblyName System.Windows.Forms,System.Drawing\n"
         "Add-Type @'\nusing System;using System.Runtime.InteropServices;\npublic static class F{\n"
@@ -390,21 +395,22 @@ def build_textbox_form_script(
         '[DllImport("user32")]public static extern IntPtr GetForegroundWindow();\n'
         '[DllImport("user32")]public static extern bool SetForegroundWindow(IntPtr h);\n}\n\'@\n'
         "$s=(gps -Id $PID).SessionId;$ac=[int64]([uint32][F]::WTSGetActiveConsoleSessionId())\n"
-        f"if($s -ne {expected_session} -or $ac -ne {expected_session} -or ({user_check})){{"
-        f"Write-Output ('{T3_RESULT_MARKER}'+([ordered]@{{readback='';session=$s;hwnd=0;pid=$PID;"
+        "if($s -ne @@EXPECTED_SESSION@@ -or $ac -ne @@EXPECTED_SESSION@@ -or (@@USER_CHECK@@)){"
+        "Write-Output ('@@T3_RESULT_MARKER@@'+([ordered]@{readback='';session=$s;hwnd=0;pid=$PID;"
         "foreground_confirmed=$false;closed=$true}|ConvertTo-Json -Compress));exit 0}\n"
-        f"$ready=Join-Path $env:TEMP 'cua-t3-{trial_id}.ready';$tmp=$ready+'.tmp'\n"
+        "$ready=Join-Path $env:TEMP 'cua-t3-@@TRIAL_ID@@.ready';$tmp=$ready+'.tmp'\n"
         "$f=New-Object Windows.Forms.Form;$f.Text='Cua desktop input probe';"
         "$f.TopMost=$true;$f.StartPosition='CenterScreen';$f.Width=420;$f.Height=112\n"
         "$t=New-Object Windows.Forms.TextBox;$t.Dock='Fill';"
-        f"$t.MaxLength={DIGIT_COUNT};$t.ImeMode=[Windows.Forms.ImeMode]::Disable;"
+        "$t.MaxLength=@@DIGIT_COUNT@@;$t.ImeMode=[Windows.Forms.ImeMode]::Disable;"
         "$t.Font=New-Object System.Drawing.Font('Consolas',22);$f.Controls.Add($t)\n"
         "$script:fgOk=$false;$script:got='';$script:hwnd=0;$script:ctN=0\n"
-        f"$tm=New-Object Windows.Forms.Timer;$tm.Interval={clamped_ms};"
-        "$tm.add_Tick({$script:got=$t.Text;$f.Close()})\n"
-        "$ct=New-Object Windows.Forms.Timer;$ct.Interval=250;"
-        "$ct.add_Tick({$script:ctN+=1;if($script:ctN -ge 2){"
-        "$ct.Stop();$script:got=$t.Text;$f.Close()}})\n"
+        "$tm=New-Object Windows.Forms.Timer;$tm.Interval=@@TIMEOUT_MS@@;"
+        "$tm.add_Tick({$ct.Stop();$script:got='';$f.Close()})\n"
+        "$ct=New-Object Windows.Forms.Timer;$ct.Interval=@@CLOSE_INTERVAL_MS@@;"
+        "$ct.add_Tick({$script:ctN+=1;if($script:ctN -ge @@CLOSE_TICKS@@){"
+        "$ct.Stop();$script:ctN=0;if($script:fgOk -and $t.Text.Length -ge @@DIGIT_COUNT@@){"
+        "$script:got=$t.Text;$f.Close()}}})\n"
         "$rt=New-Object Windows.Forms.Timer;$rt.Interval=100\n"
         "$chk={if(-not $script:fgOk){$script:hwnd=$f.Handle.ToInt64();"
         "if([F]::GetForegroundWindow() -eq $f.Handle -and $t.Focused){$script:fgOk=$true;"
@@ -412,17 +418,30 @@ def build_textbox_form_script(
         "Move-Item -LiteralPath $tmp -Destination $ready -Force;$rt.Stop()}"
         "else{$f.Activate();[void][F]::SetForegroundWindow($f.Handle);[void]$t.Focus()}}}\n"
         "$rt.add_Tick($chk)\n"
-        f"$t.add_TextChanged({{if($script:fgOk -and $t.Text.Length -ge {DIGIT_COUNT}){{"
-        "$script:got=$t.Text;$script:ctN=0;if(-not $ct.Enabled){$ct.Start()}}})\n"
+        "$t.add_TextChanged({$ct.Stop();$script:ctN=0;$script:got='';"
+        "if($script:fgOk -and $t.Text.Length -ge @@DIGIT_COUNT@@){$ct.Start()}})\n"
         "$f.add_Shown({$f.Activate();[void][F]::SetForegroundWindow($f.Handle);"
         "[void]$t.Focus();& $chk;$tm.Start();if(-not $script:fgOk){$rt.Start()}})\n"
-        "try{[void]$f.ShowDialog();if(-not $script:got){$script:got=$t.Text}}"
+        "try{[void]$f.ShowDialog();"
+        "if(-not $t -or $t.IsDisposed -or $script:got.Length -lt @@DIGIT_COUNT@@ -or $t.Text -cne $script:got){"
+        "$script:got=''}}"
         "finally{$ct.Stop();$ct.Dispose();$rt.Stop();$rt.Dispose();$tm.Stop();$tm.Dispose();"
         "$f.Dispose();Remove-Item -LiteralPath $ready,$tmp -Force -EA 0}\n"
         "$o=[ordered]@{readback=[string]$script:got;session=$s;hwnd=$script:hwnd;pid=$PID;"
         "foreground_confirmed=$script:fgOk;closed=$f.IsDisposed}\n"
-        f"Write-Output ('{T3_RESULT_MARKER}'+($o|ConvertTo-Json -Compress))"
+        "Write-Output ('@@T3_RESULT_MARKER@@'+($o|ConvertTo-Json -Compress))"
     )
+    subs = {
+        "EXPECTED_SESSION": str(expected_session),
+        "USER_CHECK": user_check,
+        "T3_RESULT_MARKER": T3_RESULT_MARKER,
+        "TRIAL_ID": trial_id,
+        "DIGIT_COUNT": str(DIGIT_COUNT),
+        "TIMEOUT_MS": str(clamped_ms),
+        "CLOSE_INTERVAL_MS": str(_CLOSE_DEFER_INTERVAL_MS),
+        "CLOSE_TICKS": str(_CLOSE_DEFER_TICKS),
+    }
+    return _TEMPLATE_TOKEN_RE.sub(lambda m: subs[m.group(1)], template)
 
 
 def _require_pillow() -> Any:
