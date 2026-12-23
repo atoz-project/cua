@@ -10,22 +10,28 @@ name: "CI: cua your-cloud providers"
 on:
   pull_request:
     paths:
+      - "libs/cua/crates/cua-bootstrap/**"
       - "libs/cua/crates/cua-byoc/**"
       - "libs/cua/crates/cua-sandbox-core/**"
       - "libs/cua/crates/cua-daemon/**"
       - "libs/cua/crates/cua-daemon-core/**"
       - "libs/cua/crates/cua-spaces/src/cloud.rs"
       - "libs/cua/crates/cua-contrib/modal-helper/**"
+      - "tests/e2e/aliyun-ecs-byoc/desktop_probe.py"
+      - "tests/e2e/aliyun-ecs-byoc/test_desktop_probe.py"
       - ".github/workflows/ci-cua-byoc.yml"
   push:
     branches: [main]
     paths:
+      - "libs/cua/crates/cua-bootstrap/**"
       - "libs/cua/crates/cua-byoc/**"
       - "libs/cua/crates/cua-sandbox-core/**"
       - "libs/cua/crates/cua-daemon/**"
       - "libs/cua/crates/cua-daemon-core/**"
       - "libs/cua/crates/cua-spaces/src/cloud.rs"
       - "libs/cua/crates/cua-contrib/modal-helper/**"
+      - "tests/e2e/aliyun-ecs-byoc/desktop_probe.py"
+      - "tests/e2e/aliyun-ecs-byoc/test_desktop_probe.py"
       - ".github/workflows/ci-cua-byoc.yml"
   workflow_dispatch:
 
@@ -62,13 +68,22 @@ jobs:
       - uses: dtolnay/rust-toolchain@1.97.1
         with:
           components: clippy, rustfmt
+          targets: x86_64-pc-windows-msvc
       - uses: ./.github/actions/rust-cache
         with:
           workspaces: libs/cua
           key: cua-byoc
       - name: Format
-        run: cargo fmt -p cua-byoc -- --check
+        run: cargo fmt -p cua-bootstrap -p cua-byoc -- --check
       - name: Clippy
-        run: cargo clippy --locked -p cua-byoc --all-targets --features all,testing -- -D warnings
+        run: |
+          cargo clippy --locked -p cua-bootstrap --all-targets -- -D warnings
+          cargo clippy --locked -p cua-bootstrap --target x86_64-pc-windows-msvc --all-targets -- -D warnings
+          cargo clippy --locked -p cua-byoc --all-targets --features all,testing -- -D warnings
+      - name: Test (Windows guest bootstrap contract and coordinator, hermetic)
+        run: cargo test --locked -p cua-bootstrap
       - name: Test (each cloud's mock, the flow, the sweeper, Spaces on top)
         run: cargo test --locked -p cua-byoc --features all,testing -- --test-threads=4
+      - name: Test (opt-in live Windows desktop probe unit tests, hermetic)
+        working-directory: .
+        run: python3 -m unittest tests/e2e/aliyun-ecs-byoc/test_desktop_probe.py

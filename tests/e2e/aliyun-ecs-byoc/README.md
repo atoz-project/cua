@@ -34,6 +34,12 @@ Opaque-box, requirement-driven 4-tier E2E test suite plus opt-in live ECS smoke 
 # Runner unit tests
 python3 -m unittest tests/e2e/aliyun-ecs-byoc/test_runner.py
 
+# Opt-in live Windows desktop probe unit tests (hermetic, no live sandbox)
+python3 -m unittest tests/e2e/aliyun-ecs-byoc/test_desktop_probe.py
+
+# Include real Pillow PNG validation tests using the isolated probe-only dependency
+uv run --with pillow python -m unittest tests/e2e/aliyun-ecs-byoc/test_desktop_probe.py
+
 # Baseline lane (Feature 1 / #2 checks + runner tests)
 python3 tests/e2e/aliyun-ecs-byoc/run.py --lanes baseline --strict
 
@@ -74,3 +80,75 @@ on stdin when connecting the cloud. Set a finite TTL as a cleanup backstop.
 Compare guest and client durations separately to avoid clock skew. Report the
 sample count and the number of WTS attempts. First-probe hits do not exercise
 the retry interval. One pair of launches cannot establish a typical speedup.
+
+## Opt-in live Windows desktop probe (`desktop_probe.py`)
+
+`desktop_probe.py` measures **T2** (first valid interactive desktop screenshot)
+and **T3** (first verified UI input readback through the Cua Driver) against an
+existing, caller-owned isolated Windows Direct VM Sandbox using the `cua` CLI
+(`--embedded`, `--no-record`). It does not create cloud resources or manage
+credentials.
+
+### What it verifies
+
+- **Target and home isolation**: requires an explicit isolated `CUA_HOME` (never
+  default `~/.cua` or a home with `host_consented`), scrubs daemon/host env
+  vars, rejects `host`/`url`/flag-like target names, and verifies `cua do switch`
+  before sending any input.
+- **T2 (console desktop validity + non-blank PNG)**: checks via `sb exec` that
+  the interactive session matches the active console session (Session 1 by
+  default), runs as the expected user with `explorer` and `cua-spacesd` on the
+  `Default` input desktop, and has no blocking setup, OOBE, privacy-consent,
+  lock, or UAC UI (`WWAHost`, `CloudExperienceHost`, `LogonUI`, `LockApp`,
+  `UserOOBEBroker`, `OOBEHost`, `FirstLogonAnim`, `consent`) holding the
+  foreground or an uncloaked visible window. Never clicks setup or consent
+  controls; fails closed if blocked. Captures a screenshot to an ephemeral temp
+  file, verifies PNG integrity and color diversity, and deletes the file
+  immediately.
+- **T3 (foreground-confirmed input readback)**: spawns a temporary WinForms
+  `TextBox` in Session 1 via concurrent `sb exec`, confirms the native
+  `GetForegroundWindow` handle matches the form before injecting 12 unique
+  decimal digits exclusively via `cua --embedded do --no-record type` (no Enter,
+  never pre-seeded in guest scripts or clipboard), verifies exact UI readback
+  and form closure, and returns `t2_seconds` / `t3_seconds` relative to the
+  caller's original `time.monotonic()` start including retries, plus sanitized
+  failure counts only.
+
+### Dependencies
+
+Uses Python 3.12+ standard library plus **Pillow (`PIL`) as an isolated
+probe-only dependency** for PNG integrity and color-diversity validation. If
+Pillow is missing, `desktop_probe.py` fails immediately before running any
+`cua` CLI command with a `missing_pillow` error explaining how to run it via
+`uv run --with pillow ...` or install `pillow` into the probe environment.
+
+### Usage
+
+Python API (callable directly from a caller's T1/T2/T3 timer):
+
+```python
+import time
+from desktop_probe import probe
+
+t0 = time.monotonic()
+# ... caller creates isolated Windows Direct VM Sandbox ...
+result = probe(
+    "/path/to/cua",
+    "win-trial-01",
+    t0,
+    cua_home="/path/to/isolated-cua-home",
+)
+print(result.to_dict())
+```
+
+Opt-in CLI (requires `--live` or `CUA_E2E_DESKTOP_PROBE_LIVE=1`):
+
+```bash
+CUA_E2E_DESKTOP_PROBE_LIVE=1 uv run --with pillow python \
+  tests/e2e/aliyun-ecs-byoc/desktop_probe.py \
+  --live \
+  --binary /path/to/cua \
+  --sandbox win-trial-01 \
+  --cua-home /path/to/isolated-cua-home \
+  --started-monotonic 12345.67
+```

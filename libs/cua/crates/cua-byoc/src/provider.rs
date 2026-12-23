@@ -370,6 +370,94 @@ impl CloudSandboxes {
     }
 }
 
+fn extract_bootstrap_envelope_secrets(user_data: &str) -> Vec<String> {
+    let body = cua_bootstrap::extract_envelope_body_lossy(user_data);
+    if body.is_empty() {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    if let Some(digest_line) = body.first()
+        && digest_line.starts_with("sha256:")
+    {
+        out.push((*digest_line).to_string());
+    }
+    let b64_payload: String = body.iter().skip(1).copied().collect();
+    if !b64_payload.is_empty() {
+        out.push(b64_payload.clone());
+        if b64_payload.is_ascii() {
+            let bytes = b64_payload.as_bytes();
+            // Overlapping 16-char windows (step 8) ensure any >= 23-char wrapped or
+            // truncated serial-console line containing the base64 envelope is dropped.
+            const WIN: usize = 16;
+            const STEP: usize = 8;
+            let mut i = 0;
+            while i + WIN <= bytes.len() {
+                out.push(b64_payload[i..i + WIN].to_string());
+                i += STEP;
+            }
+            if bytes.len() >= 10 {
+                out.push(b64_payload[bytes.len() - 10..].to_string());
+            }
+        }
+    }
+    out
+}
+
+fn resolve_caller_env_token(env: &BTreeMap<String, String>) -> Result<Option<String>> {
+    let mut resolved: Option<&str> = None;
+    for (k, v) in env {
+        if !cua_bootstrap::is_env_token_alias(k) {
+            continue;
+        }
+        let trimmed = v.trim();
+        match resolved {
+            None => resolved = Some(trimmed),
+            Some(prev) if prev == trimmed => {}
+            Some(_) => {
+                return Err(Error::InvalidArgument(
+                    "conflicting token environment aliases (CUA_ENV_TOKEN / CUA_SPACESD_TOKEN / CUA_GUESTD_TOKEN)"
+                        .into(),
+                ));
+            }
+        }
+    }
+    Ok(resolved.filter(|s| !s.is_empty()).map(str::to_string))
+}
+
+fn collect_boot_log_secrets(
+    conn: &Connection,
+    join: &crate::relay::Join,
+    desktop_password: Option<&str>,
+    guest_env: &BTreeMap<String, String>,
+    user_data: &str,
+) -> Vec<String> {
+    use base64::Engine as _;
+
+    let mut out = Vec::new();
+    let mut push_secret_and_b64 = |val: &str| {
+        if val.is_empty() {
+            return;
+        }
+        out.push(val.to_string());
+        out.push(base64::engine::general_purpose::STANDARD.encode(val.as_bytes()));
+    };
+    push_secret_and_b64(&join.machine_token);
+    if !join.jwks_json.is_empty() {
+        push_secret_and_b64(&join.jwks_json);
+    }
+    if let Some(pw) = desktop_password {
+        push_secret_and_b64(pw);
+    }
+    for v in guest_env.values() {
+        push_secret_and_b64(v);
+    }
+    if let Some(url) = conn.spacesd_download_url.as_deref() {
+        out.extend(extract_url_secrets(url));
+    }
+    out.extend(extract_bootstrap_envelope_secrets(user_data));
+    out
+}
+
 fn extract_url_secrets(raw_url: &str) -> Vec<String> {
     let mut out = Vec::new();
     let no_frag = raw_url.split('#').next().unwrap_or(raw_url);
@@ -592,7 +680,13 @@ impl cua_sandbox_core::Provider for CloudSandboxes {
             Some(t) => t.as_secs(),
             None => u64::from(conn.ttl_hours) * 3600,
         };
-        let expires = if ttl_secs == 0 { 0 } else { created + ttl_secs };
+        let expires = if ttl_secs == 0 {
+            0
+        } else {
+            created.checked_add(ttl_secs).ok_or_else(|| {
+                Error::InvalidArgument("sandbox TTL overflows unix timestamp".into())
+            })?
+        };
         let suffix = format!("{:016x}", rand::random::<u64>());
         let machine = format!("cloud-{suffix}");
         let resource_name = format!("cua-{}-{}", self.api.name(), &suffix[..12]);
@@ -627,11 +721,6 @@ impl cua_sandbox_core::Provider for CloudSandboxes {
                 self.api.title()
             )));
         };
-        let desktop_password = if family == "windows" {
-            Some(crate::bootstrap_win::generate_desktop_password())
-        } else {
-            None
-        };
         let mut provision = ProvisionSpec {
             name: resource_name.clone(),
             family: family.into(),
@@ -648,7 +737,7 @@ impl cua_sandbox_core::Provider for CloudSandboxes {
             runtime: effective_runtime.clone(),
             network,
             spacesd_download_url: conn.spacesd_download_url.clone(),
-            desktop_password: desktop_password.clone(),
+            desktop_password: None,
             cloud_image_id,
             ..Default::default()
         };
@@ -681,6 +770,19 @@ impl cua_sandbox_core::Provider for CloudSandboxes {
         let prep = self.api.prepare_provision(&conn, &provision).await?;
         let prepare_provision_ms = prep_started.elapsed().as_millis() as u64;
         prep.apply_to(&mut provision);
+        let desktop_password = if family == "windows" {
+            Some(crate::bootstrap_win::generate_desktop_password())
+        } else {
+            None
+        };
+        provision.desktop_password = desktop_password.clone();
+        if provision.windows_bootstrap.is_accelerated() && (ttl_secs == 0 || expires <= created) {
+            return Err(Error::InvalidArgument(format!(
+                "{}: accelerated bootstrap ({}) requires a finite future TTL",
+                self.api.name(),
+                provision.windows_bootstrap.as_str()
+            )));
+        }
         if !provision.machine_type.is_empty() {
             machine_type = provision.machine_type.clone();
         } else {
@@ -708,6 +810,7 @@ impl cua_sandbox_core::Provider for CloudSandboxes {
             eff_usd,
             spent,
         )?;
+        let caller_env_token = resolve_caller_env_token(&spec.env)?;
         let join_started = tokio::time::Instant::now();
         let (join, static_env_token) = conn_relay
             .prepare_join(
@@ -716,12 +819,17 @@ impl cua_sandbox_core::Provider for CloudSandboxes {
                 &machine,
                 &spec.name,
                 self.meta(&conn, &spec.name, &owner),
-                spec.env.get("CUA_ENV_TOKEN").map(String::as_str),
+                caller_env_token.as_deref(),
             )
             .await?;
         let prepare_join_ms = join_started.elapsed().as_millis() as u64;
-        let mut guest_env = spec.env.clone();
-        if let Some(tok) = &static_env_token {
+        let mut guest_env: BTreeMap<String, String> = spec
+            .env
+            .iter()
+            .filter(|(k, _)| !cua_bootstrap::is_env_token_alias(k))
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        if let Some(tok) = static_env_token.as_ref().or(caller_env_token.as_ref()) {
             guest_env.insert("CUA_ENV_TOKEN".into(), tok.clone());
         }
         let mut rec = Resource {
@@ -760,16 +868,31 @@ impl cua_sandbox_core::Provider for CloudSandboxes {
             rec.extra
                 .insert(detail::RUNTIME.into(), effective_runtime.clone());
         }
-        self.store.record(rec.clone()).map_err(Self::io)?;
-        self.store.audit(audit::of_resource(
-            "resource_recorded",
-            &rec,
-            "user",
-            "ok",
-            "recorded before the cloud call",
-        ));
         provision.tags = rec.tags.clone();
         match self.api.tier() {
+            Tier::Vm if family == "windows" && provision.windows_bootstrap.is_accelerated() => {
+                let cfg = cua_bootstrap::Config {
+                    version: cua_bootstrap::CONFIG_VERSION,
+                    machine_id: join.machine_id.clone(),
+                    relay_url: join.relay_url.clone(),
+                    machine_token: join.machine_token.clone(),
+                    jwks_json: join.jwks_json.clone(),
+                    policy_json: join.policy_json(),
+                    env: guest_env.clone(),
+                    expires,
+                    provider: self.api.name().to_string(),
+                };
+                match cfg.validate_at(created).and_then(|()| cfg.user_data()) {
+                    Ok(user_data) => provision.user_data = user_data,
+                    Err(e) => {
+                        self.forget_connection_machine(&conn, &machine).await;
+                        return Err(Error::InvalidArgument(format!(
+                            "{}: invalid accelerated Windows bootstrap config: {e}",
+                            self.api.name()
+                        )));
+                    }
+                }
+            }
             Tier::Vm if family == "windows" => {
                 let boot = WindowsVmBoot {
                     join: &join,
@@ -810,6 +933,14 @@ impl cua_sandbox_core::Provider for CloudSandboxes {
                 provision.command = spec.command.clone();
             }
         }
+        self.store.record(rec.clone()).map_err(Self::io)?;
+        self.store.audit(audit::of_resource(
+            "resource_recorded",
+            &rec,
+            "user",
+            "ok",
+            "recorded before the cloud call",
+        ));
         let runtime_label = rec
             .extra
             .get(detail::RUNTIME)
@@ -821,6 +952,7 @@ impl cua_sandbox_core::Provider for CloudSandboxes {
             provider = self.api.name(),
             family,
             runtime = runtime_label,
+            bootstrap_mode = provision.windows_bootstrap.as_str(),
             relay_mode,
             machine = %machine,
             prepare_provision_ms,
@@ -925,20 +1057,14 @@ impl cua_sandbox_core::Provider for CloudSandboxes {
             // The evidence first: the rollback deletes the machine and its
             // log with it.
             let rollback_started = tokio::time::Instant::now();
-            let owned_secrets = conn
-                .spacesd_download_url
-                .as_deref()
-                .map(extract_url_secrets)
-                .unwrap_or_default();
-            let mut secrets: Vec<&str> = vec![&join.machine_token];
-            if !join.jwks_json.is_empty() {
-                secrets.push(&join.jwks_json);
-            }
-            if let Some(pw) = desktop_password.as_deref() {
-                secrets.push(pw);
-            }
-            secrets.extend(guest_env.values().map(String::as_str));
-            secrets.extend(owned_secrets.iter().map(String::as_str));
+            let owned_secrets = collect_boot_log_secrets(
+                &conn,
+                &join,
+                desktop_password.as_deref(),
+                &guest_env,
+                &provision.user_data,
+            );
+            let secrets: Vec<&str> = owned_secrets.iter().map(String::as_str).collect();
             let evidence = self.keep_boot_log(&conn, &all[0], &secrets).await;
             self.rollback(&conn, &owner, &all[..1], &machine).await;
             log_complete(
