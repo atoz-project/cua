@@ -2298,3 +2298,1061 @@ async fn provider_create_rejects_conflicting_token_env_aliases_and_normalizes_si
     assert!(!parsed.env.contains_key("CUA_SPACESD_TOKEN"));
     assert!(!parsed.env.contains_key("CUA_GUESTD_TOKEN"));
 }
+
+const GUEST_COMPUTER_NAME: &str = "WIN-SANDBOX";
+const GUEST_SANDBOX_SID: &str = "S-1-5-21-1000-2000-3000-1001";
+const GUEST_ADMIN_SID: &str = "S-1-5-21-1000-2000-3000-500";
+const IMDS_TEST_TOKEN: &str = "imds-v2-session-tok-test";
+
+struct LoopbackImdsServer {
+    addr: std::net::SocketAddr,
+    seen: Arc<Mutex<Vec<String>>>,
+    stop: Arc<std::sync::atomic::AtomicBool>,
+    handle: Option<std::thread::JoinHandle<()>>,
+}
+
+impl LoopbackImdsServer {
+    fn start(user_data: Option<String>) -> Self {
+        use std::io::{Read as _, Write as _};
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind loopback IMDS");
+        let addr = listener.local_addr().unwrap();
+        let seen = Arc::new(Mutex::new(Vec::<String>::new()));
+        let seen_bg = Arc::clone(&seen);
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_bg = Arc::clone(&stop);
+
+        let handle = std::thread::spawn(move || {
+            while let Ok((mut stream, _)) = listener.accept() {
+                if stop_bg.load(Ordering::Acquire) {
+                    break;
+                }
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                let mut buf = [0u8; 4096];
+                let n = stream.read(&mut buf).unwrap_or(0);
+                if n == 0 {
+                    continue;
+                }
+                let req = String::from_utf8_lossy(&buf[..n]).into_owned();
+                let first_line = req.lines().next().unwrap_or("").to_string();
+                seen_bg.lock().unwrap().push(first_line.clone());
+
+                let resp = if first_line.starts_with("PUT /latest/api/token HTTP/1.1")
+                    && req.contains("X-aliyun-ecs-metadata-token-ttl-seconds: 60\r\n")
+                {
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        IMDS_TEST_TOKEN.len(),
+                        IMDS_TEST_TOKEN
+                    )
+                } else if first_line.starts_with("GET /latest/user-data HTTP/1.1") {
+                    let want_hdr = format!("X-aliyun-ecs-metadata-token: {IMDS_TEST_TOKEN}\r\n");
+                    if !req.contains(&want_hdr) {
+                        "HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                            .to_string()
+                    } else if let Some(ref body) = user_data {
+                        format!(
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            body.len(),
+                            body
+                        )
+                    } else {
+                        "HTTP/1.1 404 Not Found\r\nContent-Length: 9\r\nConnection: close\r\n\r\nNot Found"
+                            .to_string()
+                    }
+                } else {
+                    "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                        .to_string()
+                };
+                let _ = stream.write_all(resp.as_bytes());
+                let _ = stream.flush();
+            }
+        });
+
+        Self {
+            addr,
+            seen,
+            stop,
+            handle: Some(handle),
+        }
+    }
+
+    fn requests(&self) -> Vec<String> {
+        self.seen.lock().unwrap().clone()
+    }
+}
+
+impl Drop for LoopbackImdsServer {
+    fn drop(&mut self) {
+        self.stop.store(true, std::sync::atomic::Ordering::Release);
+        let _ = std::net::TcpStream::connect_timeout(&self.addr, Duration::from_millis(200));
+        if let Some(h) = self.handle.take() {
+            let _ = h.join();
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum GuestDesktopMode {
+    Ready,
+    WrongAccountAdministrator,
+    BlockingSetupUiSession0,
+    BlockingForegroundSession1,
+}
+
+fn fast_early_budgets() -> cua_bootstrap::engine::BootstrapBudgets {
+    cua_bootstrap::engine::BootstrapBudgets {
+        metadata_retry_budget: Duration::from_millis(150),
+        metadata_poll_interval: Duration::from_millis(10),
+        lock_wait_budget: Duration::from_millis(500),
+        lock_poll_interval: Duration::from_millis(10),
+        session_wait_budget: Duration::from_millis(80),
+        session_poll_interval: Duration::from_millis(10),
+        spacesd_spawn_wait_budget: Duration::from_millis(150),
+        spacesd_spawn_poll_interval: Duration::from_millis(10),
+    }
+}
+
+fn fast_launch_budgets() -> cua_bootstrap::engine::LaunchBudgets {
+    cua_bootstrap::engine::LaunchBudgets {
+        lock_wait_budget: Duration::from_millis(300),
+        desktop_wait_budget: Duration::from_millis(80),
+        desktop_poll_interval: Duration::from_millis(10),
+    }
+}
+
+fn arg_value<'a>(args: &'a [String], flag: &str) -> Option<&'a str> {
+    args.windows(2)
+        .find_map(|pair| (pair[0] == flag).then_some(pair[1].as_str()))
+}
+
+struct EarlyGuestHarness {
+    paths: cua_bootstrap::ops::BootstrapPaths,
+    desktop: GuestDesktopMode,
+    relay: Option<Arc<FakeRelay>>,
+    mock_url: Option<String>,
+    expected_static_tok: Option<String>,
+    relay_token_override: Option<String>,
+    live_spacesd: Mutex<Vec<cua_bootstrap::ops::LiveSpacesdProcess>>,
+    spawn_count: std::sync::atomic::AtomicU32,
+    register_task_calls: std::sync::atomic::AtomicU32,
+    ttl_delays: Mutex<Vec<u64>>,
+    launcher_errors: Mutex<Vec<String>>,
+    staged_env_token: Mutex<Option<String>>,
+    next_pid: std::sync::atomic::AtomicU32,
+}
+
+impl EarlyGuestHarness {
+    fn new(
+        root: &std::path::Path,
+        desktop: GuestDesktopMode,
+        relay: Option<Arc<FakeRelay>>,
+        mock_url: Option<String>,
+        expected_static_tok: Option<String>,
+        relay_token_override: Option<String>,
+    ) -> Self {
+        let paths = cua_bootstrap::ops::BootstrapPaths::under_root(root);
+        std::fs::create_dir_all(paths.spacesd_exe.parent().unwrap()).unwrap();
+        std::fs::write(&paths.spacesd_exe, b"fake-spacesd-exe").unwrap();
+        Self {
+            paths,
+            desktop,
+            relay,
+            mock_url,
+            expected_static_tok,
+            relay_token_override,
+            live_spacesd: Mutex::new(Vec::new()),
+            spawn_count: std::sync::atomic::AtomicU32::new(0),
+            register_task_calls: std::sync::atomic::AtomicU32::new(0),
+            ttl_delays: Mutex::new(Vec::new()),
+            launcher_errors: Mutex::new(Vec::new()),
+            staged_env_token: Mutex::new(None),
+            next_pid: std::sync::atomic::AtomicU32::new(9100),
+        }
+    }
+}
+
+impl cua_bootstrap::session::SessionProbe for EarlyGuestHarness {
+    fn probe_interactive(&self) -> cua_bootstrap::session::SessionProbeOutcome {
+        use cua_bootstrap::session::{
+            ExplorerCandidate, LocalSessionContract, SessionProcessInfo, SetupState, WinlogonHint,
+            WtsSessionInfo, WtsSessionState, select_interactive_session,
+        };
+
+        let setup = SetupState {
+            oobe_in_progress: false,
+            system_setup_in_progress: false,
+        };
+        let winlogon = WinlogonHint::default();
+        let contract = LocalSessionContract {
+            computer_name: GUEST_COMPUTER_NAME.into(),
+            sandbox_sid: GUEST_SANDBOX_SID.into(),
+            active_console_session_id: Some(1),
+        };
+        let (sessions, explorers, procs) = match self.desktop {
+            GuestDesktopMode::Ready | GuestDesktopMode::BlockingForegroundSession1 => (
+                vec![WtsSessionInfo {
+                    session_id: 1,
+                    state: WtsSessionState::Active,
+                    username: "sandbox".into(),
+                    domain: GUEST_COMPUTER_NAME.into(),
+                }],
+                vec![ExplorerCandidate {
+                    pid: 2100,
+                    session_id: 1,
+                    owner_username: "sandbox".into(),
+                    owner_domain: GUEST_COMPUTER_NAME.into(),
+                    owner_sid: GUEST_SANDBOX_SID.into(),
+                    is_local_admin: true,
+                }],
+                vec![SessionProcessInfo {
+                    pid: 2150,
+                    session_id: 1,
+                    exe_name: "RuntimeBroker.exe".into(),
+                    image_path: Some(r"C:\Windows\System32\RuntimeBroker.exe".into()),
+                    package_full_name: None,
+                    command_line: None,
+                }],
+            ),
+            GuestDesktopMode::WrongAccountAdministrator => (
+                vec![WtsSessionInfo {
+                    session_id: 1,
+                    state: WtsSessionState::Active,
+                    username: "Administrator".into(),
+                    domain: GUEST_COMPUTER_NAME.into(),
+                }],
+                vec![ExplorerCandidate {
+                    pid: 2100,
+                    session_id: 1,
+                    owner_username: "Administrator".into(),
+                    owner_domain: GUEST_COMPUTER_NAME.into(),
+                    owner_sid: GUEST_ADMIN_SID.into(),
+                    is_local_admin: true,
+                }],
+                vec![],
+            ),
+            GuestDesktopMode::BlockingSetupUiSession0 => (
+                vec![WtsSessionInfo {
+                    session_id: 1,
+                    state: WtsSessionState::Active,
+                    username: "sandbox".into(),
+                    domain: GUEST_COMPUTER_NAME.into(),
+                }],
+                vec![ExplorerCandidate {
+                    pid: 2100,
+                    session_id: 1,
+                    owner_username: "sandbox".into(),
+                    owner_domain: GUEST_COMPUTER_NAME.into(),
+                    owner_sid: GUEST_SANDBOX_SID.into(),
+                    is_local_admin: true,
+                }],
+                vec![SessionProcessInfo {
+                    pid: 2300,
+                    session_id: 1,
+                    exe_name: "WWAHost.exe".into(),
+                    image_path: Some(r"C:\Windows\System32\WWAHost.exe".into()),
+                    package_full_name: Some(
+                        "Microsoft.Windows.CloudExperienceHost_10.0.26100.1_neutral__cw5n1h2txyewy"
+                            .into(),
+                    ),
+                    command_line: None,
+                }],
+            ),
+        };
+        select_interactive_session(
+            &setup,
+            &winlogon,
+            Some(&contract),
+            &sessions,
+            &explorers,
+            &procs,
+            None,
+        )
+    }
+
+    fn disconnected_sessions(&self) -> Vec<cua_bootstrap::session::WtsSessionInfo> {
+        Vec::new()
+    }
+
+    fn probe_foreground_desktop(&self) -> Option<cua_bootstrap::session::ForegroundDesktopInfo> {
+        use cua_bootstrap::session::{ForegroundDesktopInfo, SessionProcessInfo};
+
+        match self.desktop {
+            GuestDesktopMode::BlockingForegroundSession1 => Some(ForegroundDesktopInfo {
+                input_desktop_name: Some("Winlogon".into()),
+                foreground_process: Some(SessionProcessInfo {
+                    pid: 2301,
+                    session_id: 1,
+                    exe_name: "WWAHost.exe".into(),
+                    image_path: Some(r"C:\Windows\System32\WWAHost.exe".into()),
+                    package_full_name: Some(
+                        "Microsoft.Windows.CloudExperienceHost_10.0.26100.1_neutral__cw5n1h2txyewy"
+                            .into(),
+                    ),
+                    command_line: None,
+                }),
+            }),
+            _ => Some(ForegroundDesktopInfo {
+                input_desktop_name: Some("Default".into()),
+                foreground_process: None,
+            }),
+        }
+    }
+
+    fn local_computer_name(&self) -> Option<String> {
+        Some(GUEST_COMPUTER_NAME.into())
+    }
+}
+
+impl cua_bootstrap::engine::SystemOps for EarlyGuestHarness {
+    fn current_pid(&self) -> u32 {
+        4100
+    }
+
+    fn current_user_sid(&self) -> std::result::Result<String, String> {
+        Ok(GUEST_SANDBOX_SID.into())
+    }
+
+    fn is_pid_alive(&self, _pid: u32) -> bool {
+        true
+    }
+
+    fn list_live_spacesd_processes(&self) -> Vec<cua_bootstrap::ops::LiveSpacesdProcess> {
+        self.live_spacesd.lock().unwrap().clone()
+    }
+
+    fn ensure_secure_dir_system_only(
+        &self,
+        path: &std::path::Path,
+    ) -> std::result::Result<(), String> {
+        cua_bootstrap::state::reject_if_reparse_or_symlink(path)
+            .map_err(|_| "reparse_point_refused".to_string())?;
+        std::fs::create_dir_all(path).map_err(|e| e.kind().to_string())
+    }
+
+    fn ensure_secure_spacesd_dirs(
+        &self,
+        spacesd_dir: &std::path::Path,
+        data_dir: &std::path::Path,
+        log_dir: &std::path::Path,
+        _user_sid: &str,
+    ) -> std::result::Result<(), String> {
+        for p in [spacesd_dir, data_dir, log_dir] {
+            cua_bootstrap::state::reject_if_reparse_or_symlink(p)
+                .map_err(|_| "reparse_point_refused".to_string())?;
+            std::fs::create_dir_all(p).map_err(|e| e.kind().to_string())?;
+        }
+        Ok(())
+    }
+
+    fn lock_system_only_file(&self, path: &std::path::Path) -> std::result::Result<(), String> {
+        cua_bootstrap::state::reject_if_reparse_or_symlink(path)
+            .map_err(|_| "reparse_point_refused".to_string())
+    }
+
+    fn apply_desktop_policy(&self) -> std::result::Result<(), String> {
+        Ok(())
+    }
+
+    fn register_tasks(
+        &self,
+        _paths: &cua_bootstrap::ops::BootstrapPaths,
+        _session: &cua_bootstrap::session::VerifiedSession,
+        _now_unix: u64,
+    ) -> std::result::Result<(), String> {
+        self.register_task_calls
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Ok(())
+    }
+
+    fn start_spacesd_task(&self) -> std::result::Result<(), String> {
+        let clock = cua_bootstrap::engine::SystemClock::new();
+        let launch_budgets = fast_launch_budgets();
+        if let Err(err) = cua_bootstrap::engine::run_launch_spacesd_with_budgets(
+            &self.paths,
+            1,
+            self,
+            self,
+            &clock,
+            &launch_budgets,
+        ) {
+            self.launcher_errors.lock().unwrap().push(err);
+        }
+        Ok(())
+    }
+
+    fn spawn_spacesd_detached(
+        &self,
+        inv: &cua_bootstrap::ops::SpacesdInvocation,
+        session_id: u32,
+        owner_sid: &str,
+    ) -> std::result::Result<cua_bootstrap::ops::ProcessIdentity, String> {
+        assert_eq!(inv.program, self.paths.spacesd_exe);
+        assert_eq!(inv.args.first().map(String::as_str), Some("join"));
+        let machine_id = arg_value(&inv.args, "--machine-id")
+            .expect("join invocation must pass --machine-id")
+            .to_string();
+        let data_dir = arg_value(&inv.args, "--data-dir")
+            .expect("join invocation must pass --data-dir")
+            .to_string();
+        let relay_tok_file = arg_value(&inv.args, "--relay-token-file")
+            .expect("join invocation must pass --relay-token-file");
+        let host_policy_file =
+            arg_value(&inv.args, "--host-policy").expect("join invocation must pass --host-policy");
+        let env_tok_file = arg_value(&inv.args, "--token-file")
+            .expect("Static Relay join invocation must pass --token-file");
+
+        let relay_tok = std::fs::read_to_string(relay_tok_file).unwrap();
+        let env_tok = std::fs::read_to_string(env_tok_file).unwrap();
+        let policy_raw = std::fs::read_to_string(host_policy_file).unwrap();
+        assert!(
+            serde_json::from_str::<serde_json::Value>(&policy_raw)
+                .unwrap()
+                .is_object(),
+            "staged host-policy.json must be a JSON object"
+        );
+        if let Some(ref expected) = self.expected_static_tok {
+            assert_eq!(relay_tok.trim(), expected.as_str());
+        }
+        assert!(
+            !env_tok.trim().is_empty(),
+            "staged env-token must be non-empty"
+        );
+        assert!(
+            !inv.args
+                .iter()
+                .any(|a| a.contains(relay_tok.trim()) || a.contains(env_tok.trim())),
+            "cua-spacesd join CLI args must never carry raw secrets"
+        );
+        *self.staged_env_token.lock().unwrap() = Some(env_tok.trim().to_string());
+
+        let pid = self
+            .next_pid
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let identity = cua_bootstrap::ops::ProcessIdentity {
+            pid,
+            creation_time_100ns: 133_800_000_000_000_000 + u64::from(pid),
+            exe_path: inv.program.to_string_lossy().into_owned(),
+            session_id,
+            owner_sid: owner_sid.to_string(),
+        };
+        self.live_spacesd
+            .lock()
+            .unwrap()
+            .push(cua_bootstrap::ops::LiveSpacesdProcess {
+                identity: identity.clone(),
+                parent_pid: Some(self.current_pid()),
+                bare_exe_cmdline: false,
+                join_machine_id: Some(machine_id.clone()),
+                join_data_dir: Some(data_dir),
+            });
+        self.spawn_count
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+
+        if let (Some(relay), Some(mock_url)) = (&self.relay, &self.mock_url) {
+            let effective_tok = self
+                .relay_token_override
+                .as_deref()
+                .unwrap_or(env_tok.trim());
+            relay.tunnel(&machine_id, mock_url);
+            relay.set_static_online(&machine_id, true, Some(effective_tok));
+        }
+
+        Ok(identity)
+    }
+
+    fn schedule_ttl_shutdown(&self, delay_secs: u64) -> std::result::Result<(), String> {
+        self.ttl_delays.lock().unwrap().push(delay_secs);
+        Ok(())
+    }
+
+    fn run_tscon(&self, _session_id: u32) -> std::result::Result<(), String> {
+        Ok(())
+    }
+
+    fn shutdown_now(&self) -> std::result::Result<(), String> {
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn early_entrypoint_and_byoc_complete_authenticated_handoff_without_vminit() {
+    use cua_bootstrap::engine::{BootstrapOutcome, Entrypoint, SystemClock, run_early};
+    use cua_bootstrap::imds::{Adapter, AliyunImdsClient};
+    use cua_bootstrap::state::{BootstrapPhase, read_launcher_record, read_state};
+    use std::sync::atomic::Ordering;
+
+    let home = tempfile::tempdir().unwrap();
+    let guest_root = tempfile::tempdir().unwrap();
+    let relay = Arc::new(FakeRelay::start().await);
+    let static_tok = "static-early-decoupled-secret-1010";
+    relay.add_static_token(static_tok);
+    relay.set_account_auth(false);
+    let mock_spacesd = MockServer::start(MockAuth::default()).await;
+
+    let (api, s, _store) = start_fake(Duration::from_millis(5)).await;
+    let guest = Arc::new(EarlyGuestHarness::new(
+        guest_root.path(),
+        GuestDesktopMode::Ready,
+        Some(Arc::clone(&relay)),
+        Some(mock_spacesd.url()),
+        Some(static_tok.into()),
+        None,
+    ));
+    let early_result: Arc<
+        Mutex<Option<std::result::Result<BootstrapOutcome, cua_bootstrap::engine::BootstrapError>>>,
+    > = Arc::new(Mutex::new(None));
+    let imds_requests: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let captured_deploy_pw: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+    let early_thread: Arc<Mutex<Option<std::thread::JoinHandle<()>>>> = Arc::new(Mutex::new(None));
+
+    {
+        let mut f = s.lock().unwrap();
+        f.seed_vpc(FakeVpc {
+            vpc_id: "vpc-early-1".into(),
+            region_id: "cn-hangzhou".into(),
+            status: "Available".into(),
+            cidr_block: "10.40.0.0/16".into(),
+            vpc_name: "early-vpc".into(),
+            ..Default::default()
+        });
+        f.seed_vswitch(FakeVSwitch {
+            vswitch_id: "vsw-early-1".into(),
+            vpc_id: "vpc-early-1".into(),
+            region_id: "cn-hangzhou".into(),
+            zone_id: "cn-hangzhou-h".into(),
+            status: "Available".into(),
+            cidr_block: "10.40.1.0/24".into(),
+            available_ip_address_count: Some(64),
+            ..Default::default()
+        });
+        f.add_image(private_win_image(
+            "m-accel-early-e2e",
+            accepted_ecs_v1_tags(Some("standard")),
+        ));
+
+        let guest_bg = Arc::clone(&guest);
+        let early_res_bg = Arc::clone(&early_result);
+        let imds_reqs_bg = Arc::clone(&imds_requests);
+        let cap_pw_bg = Arc::clone(&captured_deploy_pw);
+        let thread_slot = Arc::clone(&early_thread);
+        f.on_run_instance = Some(Arc::new(move |_id, params| {
+            assert_eq!(
+                params.get("HttpEndpoint").map(String::as_str),
+                Some("enabled")
+            );
+            assert_eq!(
+                params.get("HttpTokens").map(String::as_str),
+                Some("optional")
+            );
+            *cap_pw_bg.lock().unwrap() = params.get("Password").cloned();
+            let ud = decode_b64(params.get("UserData").unwrap());
+
+            // Run ONLY the early IMDSv2 entrypoint; Vminit UserData never executes.
+            let guest_inner = Arc::clone(&guest_bg);
+            let res_inner = Arc::clone(&early_res_bg);
+            let reqs_inner = Arc::clone(&imds_reqs_bg);
+            let handle = std::thread::spawn(move || {
+                let imds_server = LoopbackImdsServer::start(Some(ud));
+                let mut imds = AliyunImdsClient::new(imds_server.addr, Duration::from_secs(2));
+                let clock = SystemClock::new();
+                let budgets = fast_early_budgets();
+                let out = run_early(
+                    Adapter::AliyunEcs,
+                    &guest_inner.paths,
+                    &mut imds,
+                    guest_inner.as_ref(),
+                    guest_inner.as_ref(),
+                    &clock,
+                    &budgets,
+                );
+                *reqs_inner.lock().unwrap() = imds_server.requests();
+                *res_inner.lock().unwrap() = Some(out);
+            });
+            *thread_slot.lock().unwrap() = Some(handle);
+        }));
+    }
+
+    let sandboxes = cua_byoc::install_with(
+        Sandboxes::builder().state_dir(home.path().join("sandboxes")),
+        home.path(),
+        vec![api],
+        RelayAccess::new(
+            relay.url.clone(),
+            Arc::new(cua_host::relay::StaticToken("unused".into())),
+        ),
+    )
+    .build();
+    sandboxes
+        .clouds()
+        .unwrap()
+        .connect_with(&ConnectRequest {
+            target: Target {
+                provider: "aliyun-ecs".into(),
+                region: Some("cn-hangzhou".into()),
+                token: Some("LTAI_TEST_AK:secret123".into()),
+                relay_url: Some(relay.url.clone()),
+                relay_mode: Some(RelayMode::Static),
+                relay_token: Some(static_tok.into()),
+                vpc_id: Some("vpc-early-1".into()),
+                vswitch_id: Some("vsw-early-1".into()),
+                no_public_ip: true,
+                windows_image_id: Some("m-accel-early-e2e".into()),
+                ..Default::default()
+            },
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+    let mut opts = CreateOptions::new(ProviderKind::Contrib, "windows");
+    opts.contrib = Some("aliyun-ecs".into());
+    opts.name = Some("win-early-no-vminit".into());
+    opts.os = "windows".into();
+    opts.ttl = Some(Duration::from_secs(3600));
+
+    let sb = tokio::time::timeout(Duration::from_secs(15), sandboxes.create(opts))
+        .await
+        .expect("early path must complete BYOC create without waiting for Vminit")
+        .unwrap();
+    assert_eq!(sb.status().await.unwrap(), Status::Running);
+    sb.spacesd().await.unwrap().health().await.unwrap();
+
+    if let Some(handle) = early_thread.lock().unwrap().take() {
+        handle.join().unwrap();
+    }
+
+    let outcome = early_result
+        .lock()
+        .unwrap()
+        .take()
+        .expect("early guest thread must record an outcome")
+        .expect("early entrypoint must succeed independently");
+    let spacesd_pid = match outcome {
+        BootstrapOutcome::HandedOff {
+            session_id: 1,
+            spacesd_pid,
+        } => spacesd_pid,
+        other => panic!("expected HandedOff in Session 1, got {other:?}"),
+    };
+
+    let reqs = imds_requests.lock().unwrap().clone();
+    assert_eq!(reqs.len(), 2, "expected IMDSv2 PUT token + GET user-data");
+    assert!(reqs[0].starts_with("PUT /latest/api/token HTTP/1.1"));
+    assert!(reqs[1].starts_with("GET /latest/user-data HTTP/1.1"));
+
+    assert_eq!(guest.spawn_count.load(Ordering::Relaxed), 1);
+    assert_eq!(guest.live_spacesd.lock().unwrap().len(), 1);
+    assert_eq!(guest.register_task_calls.load(Ordering::Relaxed), 1);
+    assert_eq!(guest.ttl_delays.lock().unwrap().len(), 1);
+    assert!(guest.launcher_errors.lock().unwrap().is_empty());
+
+    let state = read_state(&guest.paths.state_file())
+        .unwrap()
+        .expect("state.json must be written");
+    assert_eq!(state.phase, BootstrapPhase::HandedOff);
+    assert_eq!(state.owner_entrypoint, Entrypoint::Early);
+    assert_eq!(state.session_id, Some(1));
+    assert_eq!(state.session_user.as_deref(), Some("sandbox"));
+    assert_eq!(state.session_sid.as_deref(), Some(GUEST_SANDBOX_SID));
+    assert_eq!(state.spacesd_pid, Some(spacesd_pid));
+    assert!(state.ttl_scheduled);
+    assert_eq!(
+        state.machine_id,
+        sb.provider_details()[DETAIL_RELAY_MACHINE]
+    );
+
+    let launcher_rec = read_launcher_record(&guest.paths.launcher_record_file())
+        .unwrap()
+        .expect("spacesd-proc.json must be written by launch-spacesd");
+    assert_eq!(launcher_rec.machine_id, state.machine_id);
+    assert_eq!(Some(launcher_rec.identity), state.spacesd_identity);
+
+    let staged_env_tok = guest.staged_env_token.lock().unwrap().clone().unwrap();
+    let deploy_pw = captured_deploy_pw.lock().unwrap().clone().unwrap();
+    for path in [
+        guest.paths.log_file.as_path(),
+        guest.paths.state_file().as_path(),
+        guest.paths.launch_spec_file().as_path(),
+        guest.paths.launcher_record_file().as_path(),
+    ] {
+        let text = std::fs::read_to_string(path).unwrap();
+        for secret in [static_tok, staged_env_tok.as_str(), deploy_pw.as_str()] {
+            assert!(
+                !text.contains(secret),
+                "secret {secret:?} leaked into {}",
+                path.display()
+            );
+        }
+    }
+
+    sandboxes.delete("win-early-no-vminit").await.unwrap();
+    assert!(s.lock().unwrap().instances.is_empty());
+}
+
+#[tokio::test]
+async fn early_entrypoint_preserves_readiness_auth_no_config_and_stock_entrypoint_protections() {
+    use cua_bootstrap::engine::{BootstrapError, BootstrapOutcome, SystemClock, run_early};
+    use cua_bootstrap::imds::{Adapter, AliyunImdsClient};
+    use cua_bootstrap::state::{BootstrapPhase, read_state};
+    use std::sync::atomic::Ordering;
+
+    let home = tempfile::tempdir().unwrap();
+    let relay = Arc::new(FakeRelay::start().await);
+    let static_tok = "static-early-guard-secret-2020";
+    relay.add_static_token(static_tok);
+    relay.set_account_auth(false);
+    let mock_spacesd = MockServer::start(MockAuth::default()).await;
+
+    // 1. Desktop NOT ready (wrong account Administrator, Session 0 blocking WWAHost setup UI,
+    //    and Session 1 foreground blocker) must never spawn cua-spacesd, never hand off,
+    //    and never let BYOC wait_online succeed.
+    let now = model::now();
+    let unready_mid = "cloud-early-unready1";
+    let unready_env_tok = "env-tok-unready-guard-3333";
+    let unready_cfg = cua_bootstrap::Config {
+        version: cua_bootstrap::CONFIG_VERSION,
+        machine_id: unready_mid.into(),
+        relay_url: relay.url.clone(),
+        machine_token: static_tok.into(),
+        jwks_json: String::new(),
+        policy_json: r#"{"sharing":true,"trust_relay_allowlist":true}"#.into(),
+        env: BTreeMap::from([("CUA_ENV_TOKEN".into(), unready_env_tok.into())]),
+        expires: now + 3600,
+        provider: cua_bootstrap::PROVIDER_ALIYUN_ECS.into(),
+    };
+    let unready_ud = unready_cfg.user_data().unwrap();
+
+    for (label, mode, want_err, want_phase) in [
+        (
+            "wrong_account_admin",
+            GuestDesktopMode::WrongAccountAdministrator,
+            "session_account_not_local_sandbox",
+            BootstrapPhase::Claimed,
+        ),
+        (
+            "blocking_wwahost_session0",
+            GuestDesktopMode::BlockingSetupUiSession0,
+            "blocking_setup_ui:wwahost_setup_host",
+            BootstrapPhase::Claimed,
+        ),
+        (
+            "blocking_foreground_session1",
+            GuestDesktopMode::BlockingForegroundSession1,
+            "spacesd_process_did_not_start",
+            BootstrapPhase::Staged,
+        ),
+    ] {
+        let root = tempfile::tempdir().unwrap();
+        let guest = EarlyGuestHarness::new(
+            root.path(),
+            mode,
+            Some(Arc::clone(&relay)),
+            Some(mock_spacesd.url()),
+            Some(static_tok.into()),
+            None,
+        );
+        let imds_server = LoopbackImdsServer::start(Some(unready_ud.clone()));
+        let mut imds = AliyunImdsClient::new(imds_server.addr, Duration::from_secs(2));
+        let clock = SystemClock::new();
+        let err = run_early(
+            Adapter::AliyunEcs,
+            &guest.paths,
+            &mut imds,
+            &guest,
+            &guest,
+            &clock,
+            &fast_early_budgets(),
+        )
+        .expect_err(&format!("{label} must refuse handoff"));
+        let imds_reqs = imds_server.requests();
+        assert_eq!(
+            imds_reqs.len(),
+            2,
+            "{label}: early entrypoint must fetch valid v1 config over IMDSv2 before session gate"
+        );
+        assert!(
+            matches!(err, BootstrapError::Transient(ref m) if m.contains(want_err)),
+            "{label}: expected Transient({want_err:?}), got {err:?}"
+        );
+        assert_eq!(
+            guest.spawn_count.load(Ordering::Relaxed),
+            0,
+            "{label}: must spawn zero cua-spacesd processes"
+        );
+        assert!(guest.live_spacesd.lock().unwrap().is_empty());
+        let st = read_state(&guest.paths.state_file())
+            .unwrap()
+            .expect("state.json exists");
+        assert_eq!(st.phase, want_phase, "{label}: must never reach HandedOff");
+        assert!(st.spacesd_pid.is_none());
+        if matches!(mode, GuestDesktopMode::BlockingForegroundSession1) {
+            let errs = guest.launcher_errors.lock().unwrap();
+            assert!(
+                errs.iter()
+                    .any(|e| e.contains("blocking_setup_ui:non_default_input_desktop")),
+                "expected Session 1 foreground blocker refusal, got {errs:?}"
+            );
+        }
+    }
+
+    let conn_static = Connection {
+        provider: "aliyun-ecs".into(),
+        region: "cn-hangzhou".into(),
+        extras: cua_byoc::ConnectionExtras {
+            relay_url: Some(relay.url.clone()),
+            relay_mode: Some(RelayMode::Static),
+            no_public_ip: true,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let conn_relay = cua_byoc::ConnectionRelay::for_connection(
+        &conn_static,
+        &RelayAccess::new(
+            relay.url.clone(),
+            Arc::new(cua_host::relay::StaticToken("unused".into())),
+        ),
+    )
+    .unwrap();
+    let wait_err = conn_relay
+        .wait_online(
+            Some(home.path()),
+            "aliyun-ecs",
+            unready_mid,
+            Some(unready_env_tok),
+            Duration::from_millis(1200),
+            || async { Ok(()) },
+        )
+        .await
+        .expect_err("BYOC wait_online must not succeed while desktop is unready");
+    assert!(
+        matches!(wait_err, Error::Timeout(_)),
+        "expected Error::Timeout for unready desktop, got {wait_err:?}"
+    );
+
+    // 2. Auth failure: even when the early entrypoint completes desktop handoff for a unique
+    //    sandbox cua-spacesd, a rejected Static Relay token must fail fast and roll back.
+    let (api, s, _store) = start_fake(Duration::from_millis(5)).await;
+    let auth_guest_root = tempfile::tempdir().unwrap();
+    let auth_guest = Arc::new(EarlyGuestHarness::new(
+        auth_guest_root.path(),
+        GuestDesktopMode::Ready,
+        Some(Arc::clone(&relay)),
+        Some(mock_spacesd.url()),
+        Some(static_tok.into()),
+        Some("rejected-mismatched-env-token".into()),
+    ));
+    let auth_early_res: Arc<Mutex<Option<std::result::Result<BootstrapOutcome, BootstrapError>>>> =
+        Arc::new(Mutex::new(None));
+    let auth_thread: Arc<Mutex<Option<std::thread::JoinHandle<()>>>> = Arc::new(Mutex::new(None));
+
+    {
+        let mut f = s.lock().unwrap();
+        f.add_image(private_win_image(
+            "m-accel-auth-guard",
+            accepted_ecs_v1_tags(Some("standard")),
+        ));
+        f.add_image(private_win_image(
+            "m-ordinary-default-guard",
+            tags(&[("cr-status", "accepted"), ("cr-cold-boot-verified", "true")]),
+        ));
+
+        let guest_bg = Arc::clone(&auth_guest);
+        let res_bg = Arc::clone(&auth_early_res);
+        let thread_slot = Arc::clone(&auth_thread);
+        f.on_run_instance = Some(Arc::new(move |_id, params| {
+            let ud = decode_b64(params.get("UserData").unwrap());
+            let guest_inner = Arc::clone(&guest_bg);
+            let res_inner = Arc::clone(&res_bg);
+            let handle = std::thread::spawn(move || {
+                let imds_server = LoopbackImdsServer::start(Some(ud));
+                let mut imds = AliyunImdsClient::new(imds_server.addr, Duration::from_secs(2));
+                let clock = SystemClock::new();
+                let out = run_early(
+                    Adapter::AliyunEcs,
+                    &guest_inner.paths,
+                    &mut imds,
+                    guest_inner.as_ref(),
+                    guest_inner.as_ref(),
+                    &clock,
+                    &fast_early_budgets(),
+                );
+                *res_inner.lock().unwrap() = Some(out);
+            });
+            *thread_slot.lock().unwrap() = Some(handle);
+        }));
+    }
+
+    let sandboxes = cua_byoc::install_with(
+        Sandboxes::builder().state_dir(home.path().join("sandboxes")),
+        home.path(),
+        vec![api],
+        RelayAccess::new(
+            relay.url.clone(),
+            Arc::new(cua_host::relay::StaticToken("unused".into())),
+        ),
+    )
+    .build();
+    sandboxes
+        .clouds()
+        .unwrap()
+        .connect_with(&ConnectRequest {
+            target: Target {
+                provider: "aliyun-ecs".into(),
+                region: Some("cn-hangzhou".into()),
+                token: Some("LTAI_TEST_AK:secret123".into()),
+                relay_url: Some(relay.url.clone()),
+                relay_mode: Some(RelayMode::Static),
+                relay_token: Some(static_tok.into()),
+                no_public_ip: true,
+                windows_image_id: Some("m-accel-auth-guard".into()),
+                ..Default::default()
+            },
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+    let mut auth_opts = CreateOptions::new(ProviderKind::Contrib, "windows");
+    auth_opts.contrib = Some("aliyun-ecs".into());
+    auth_opts.name = Some("win-early-auth-fail".into());
+    auth_opts.os = "windows".into();
+    auth_opts.ttl = Some(Duration::from_secs(3600));
+    let auth_err = tokio::time::timeout(Duration::from_secs(10), sandboxes.create(auth_opts))
+        .await
+        .expect("auth failure must fail fast without waiting for ONLINE_WAIT")
+        .unwrap_err();
+    if let Some(handle) = auth_thread.lock().unwrap().take() {
+        handle.join().unwrap();
+    }
+    assert!(
+        matches!(
+            auth_early_res.lock().unwrap().take(),
+            Some(Ok(BootstrapOutcome::HandedOff { session_id: 1, .. }))
+        ),
+        "guest early handoff occurred before relay rejected auth"
+    );
+    assert_eq!(auth_guest.spawn_count.load(Ordering::Relaxed), 1);
+    let auth_msg = auth_err.to_string();
+    let auth_staged_tok = auth_guest.staged_env_token.lock().unwrap().clone().unwrap();
+    assert!(
+        auth_msg.contains("rejected environment token"),
+        "expected fast Unauthenticated rejection, got: {auth_msg}"
+    );
+    assert!(!auth_msg.contains(static_tok) && !auth_msg.contains(&auth_staged_tok));
+    assert!(
+        s.lock().unwrap().instances.is_empty(),
+        "auth failure must roll back ECS instance"
+    );
+    assert!(
+        cua_auth::Store::File(home.path().join("credentials.json"))
+            .load_secret("byoc-env-tokens-aliyun-ecs")
+            .unwrap()
+            .is_none(),
+        "auth failure rollback must remove Static Relay env_token"
+    );
+
+    // 3. Unconfigured clone (IMDSv2 404): quiet NoConfig exit with zero side effects.
+    let noconf_root = tempfile::tempdir().unwrap();
+    let noconf_guest = EarlyGuestHarness::new(
+        noconf_root.path(),
+        GuestDesktopMode::Ready,
+        None,
+        None,
+        None,
+        None,
+    );
+    let noconf_imds_server = LoopbackImdsServer::start(None);
+    let mut noconf_imds = AliyunImdsClient::new(noconf_imds_server.addr, Duration::from_secs(2));
+    let noconf_out = run_early(
+        Adapter::AliyunEcs,
+        &noconf_guest.paths,
+        &mut noconf_imds,
+        &noconf_guest,
+        &noconf_guest,
+        &SystemClock::new(),
+        &fast_early_budgets(),
+    )
+    .expect("404 IMDS user-data must return quiet NoConfig");
+    assert_eq!(noconf_out, BootstrapOutcome::NoConfig);
+    assert!(!noconf_guest.paths.state_file().exists());
+    assert!(!noconf_guest.paths.expires_file.exists());
+    assert_eq!(noconf_guest.register_task_calls.load(Ordering::Relaxed), 0);
+    assert_eq!(noconf_guest.spawn_count.load(Ordering::Relaxed), 0);
+
+    // 4. Default entrypoint unchanged: ordinary Windows image emits stock PowerShell UserData
+    //    (not a v1 envelope), and the early entrypoint treats it as quiet NoConfig.
+    let stock_ud_slot: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+    {
+        let relay_hook = Arc::clone(&relay);
+        let mock_url = mock_spacesd.url();
+        let ud_slot = Arc::clone(&stock_ud_slot);
+        s.lock().unwrap().on_run_instance = Some(Arc::new(move |_id, params| {
+            let ud = decode_b64(params.get("UserData").unwrap());
+            *ud_slot.lock().unwrap() = Some(ud.clone());
+            let run_tags = run_instance_tags(params);
+            let mid = run_tags.get(model::tag::MACHINE).unwrap();
+            let env_tok = cua_byoc::testing::fake_aliyun::decode_ps_puts(&ud)
+                .get("env-token")
+                .cloned();
+            relay_hook.tunnel(mid, &mock_url);
+            relay_hook.set_static_online(mid, true, env_tok.as_deref());
+        }));
+    }
+
+    let mut stock_opts = CreateOptions::new(ProviderKind::Contrib, "windows");
+    stock_opts.contrib = Some("aliyun-ecs".into());
+    stock_opts.name = Some("win-stock-default-path".into());
+    stock_opts.os = "windows".into();
+    stock_opts.cloud_image_id = Some("m-ordinary-default-guard".into());
+    stock_opts.ttl = Some(Duration::ZERO);
+    sandboxes.create(stock_opts).await.unwrap();
+
+    let stock_ud = stock_ud_slot
+        .lock()
+        .unwrap()
+        .take()
+        .expect("stock RunInstances must emit UserData");
+    assert!(
+        cua_bootstrap::Config::parse_user_data(&stock_ud)
+            .unwrap()
+            .is_none(),
+        "ordinary Windows image must remain on default Vminit entrypoint"
+    );
+    assert!(stock_ud.contains("wts.cs") && stock_ud.contains("AutoAdminLogon"));
+
+    let stock_guest_root = tempfile::tempdir().unwrap();
+    let stock_guest = EarlyGuestHarness::new(
+        stock_guest_root.path(),
+        GuestDesktopMode::Ready,
+        None,
+        None,
+        None,
+        None,
+    );
+    let stock_imds_server = LoopbackImdsServer::start(Some(stock_ud));
+    let mut stock_imds = AliyunImdsClient::new(stock_imds_server.addr, Duration::from_secs(2));
+    let stock_early_out = run_early(
+        Adapter::AliyunEcs,
+        &stock_guest.paths,
+        &mut stock_imds,
+        &stock_guest,
+        &stock_guest,
+        &SystemClock::new(),
+        &fast_early_budgets(),
+    )
+    .expect("early entrypoint must stay quiet on stock PowerShell UserData");
+    assert_eq!(stock_early_out, BootstrapOutcome::NoConfig);
+    assert_eq!(
+        stock_imds_server.requests().len(),
+        2,
+        "early entrypoint must fetch stock UserData over IMDSv2 and stay quiet"
+    );
+    assert!(!stock_guest.paths.state_file().exists());
+    assert_eq!(stock_guest.register_task_calls.load(Ordering::Relaxed), 0);
+    assert_eq!(stock_guest.spawn_count.load(Ordering::Relaxed), 0);
+
+    sandboxes.delete("win-stock-default-path").await.unwrap();
+}
