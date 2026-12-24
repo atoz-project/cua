@@ -404,7 +404,7 @@ impl Clouds {
                 .filter(|r| {
                     r.provider == p.name()
                         && matches!(r.resource_type.as_str(), "instance" | "sandbox")
-                        && !matches!(r.state.as_str(), "gone" | "terminated" | "stopped")
+                        && !matches!(r.cloud_state(), "gone" | "terminated" | "stopped")
                 })
                 .count() as u32,
             approval: String::new(),

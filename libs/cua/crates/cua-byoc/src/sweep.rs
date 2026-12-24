@@ -51,6 +51,16 @@ fn is_aliyun_instance(r: &Resource) -> bool {
     r.provider == "aliyun-ecs" && r.resource_type == "instance"
 }
 
+fn require_aliyun_bound_account(provider_name: &str, conn: &Connection) -> Result<()> {
+    if provider_name == "aliyun-ecs" && conn.account.trim().is_empty() {
+        return Err(cua_sandbox_core::Error::Cloud(
+            "aliyun-ecs: connection has no bound account ID; reconnect with `cua cloud connect aliyun-ecs`"
+                .into(),
+        ));
+    }
+    Ok(())
+}
+
 fn exact_record<'a>(records: &'a [Resource], r: &Resource) -> Option<&'a Resource> {
     if r.id.is_empty() {
         return None;
@@ -63,19 +73,36 @@ fn exact_record<'a>(records: &'a [Resource], r: &Resource) -> Option<&'a Resourc
     })
 }
 
-fn aliyun_pending_strict_match(pending: &Resource, cloud: &Resource) -> bool {
-    pending.id.is_empty()
-        && !cloud.id.is_empty()
-        && is_aliyun_instance(pending)
-        && is_aliyun_instance(cloud)
-        && pending.account_id().is_some()
-        && pending.account_id() == cloud.account_id()
-        && !pending.region.trim().is_empty()
-        && pending.region.trim() == cloud.region.trim()
-        && !pending.name.is_empty()
-        && pending.name == cloud.name
-        && pending.machine_id().is_some()
-        && pending.machine_id() == cloud.machine_id()
+fn aliyun_concrete_origin_conflict(
+    rec: &Resource,
+    cloud: &Resource,
+    conn: &Connection,
+) -> Option<String> {
+    if !is_aliyun_instance(rec) {
+        return None;
+    }
+    let conn_acc = conn.account.trim();
+    if conn_acc.is_empty() {
+        return Some("connection has no bound account ID: not deleted, record kept".into());
+    }
+    if let Some(rec_acc) = rec.account_id()
+        && (rec_acc != conn_acc || cloud.account_id().is_some_and(|ca| ca != rec_acc))
+    {
+        return Some(
+            "recorded in a different account than this connection: not deleted, record kept".into(),
+        );
+    }
+    let rec_region = rec.region.trim();
+    if rec_region.is_empty() {
+        return Some("recorded without an origin region: not deleted, record kept".into());
+    }
+    if !cloud.region.trim().is_empty() && rec_region != cloud.region.trim() {
+        return Some(format!(
+            "recorded in {rec_region}, but listed in {}: not deleted, record kept",
+            cloud.region.trim()
+        ));
+    }
+    None
 }
 
 fn aliyun_pending_collides(pending: &Resource, cloud: &Resource) -> bool {
@@ -87,73 +114,94 @@ fn aliyun_pending_collides(pending: &Resource, cloud: &Resource) -> bool {
             || (pending.machine_id().is_some() && pending.machine_id() == cloud.machine_id()))
 }
 
-enum AliyunRecordResolution<'a> {
-    Exact(&'a Resource),
-    UniquePending(&'a Resource),
-    Ambiguous(String),
-    Unrecorded,
+/// Unified disposition for an empty-ID pending record, shared by rollback,
+/// sweep, and disconnect so all entry points make consistent decisions from
+/// the same evidence.
+pub(crate) enum PendingDisposition {
+    InGrace,
+    ConfirmedAbsent,
+    Owned(Box<Resource>),
+    Keep {
+        state: Option<String>,
+        reason: String,
+        unverified: Option<String>,
+    },
 }
 
-fn resolve_aliyun_record<'a>(
-    r: &Resource,
-    listed: &[Resource],
-    records: &'a [Resource],
-) -> AliyunRecordResolution<'a> {
-    if let Some(exact) = exact_record(records, r) {
-        return AliyunRecordResolution::Exact(exact);
-    }
-    let pending_records: Vec<&Resource> = records
-        .iter()
-        .filter(|p| p.id.is_empty() && is_aliyun_instance(p))
-        .collect();
-    if pending_records.is_empty() {
-        return AliyunRecordResolution::Unrecorded;
-    }
-    let strict: Vec<&Resource> = pending_records
-        .iter()
-        .copied()
-        .filter(|p| aliyun_pending_strict_match(p, r))
-        .collect();
-    if strict.len() > 1 {
-        return AliyunRecordResolution::Ambiguous(
-            "multiple pending records match this instance: not deleted".into(),
-        );
-    }
-    if let Some(p) = strict.first().copied() {
-        let unrecorded_matches = listed
-            .iter()
-            .filter(|inst| {
-                exact_record(records, inst).is_none() && aliyun_pending_strict_match(p, inst)
-            })
-            .count();
-        if unrecorded_matches == 1 {
-            return AliyunRecordResolution::UniquePending(p);
+pub(crate) async fn evaluate_pending(
+    provider: &dyn CloudApi,
+    conn: &Connection,
+    rec: &Resource,
+    owner: &str,
+    now_ts: u64,
+    in_rollback: bool,
+) -> PendingDisposition {
+    match provider.verify_pending(conn, rec, owner).await {
+        Ok(PendingVerification::UseListing) => {
+            if in_rollback {
+                if let Ok(listed) = provider.list_owned(conn, owner).await
+                    && !listed.iter().any(|x| x.name == rec.name)
+                {
+                    PendingDisposition::ConfirmedAbsent
+                } else {
+                    PendingDisposition::InGrace
+                }
+            } else if now_ts.saturating_sub(rec.created) < GRACE_SECS {
+                PendingDisposition::InGrace
+            } else {
+                PendingDisposition::ConfirmedAbsent
+            }
         }
-        return AliyunRecordResolution::Ambiguous(format!(
-            "multiple instances match pending record {}: not deleted",
-            p.name
-        ));
+        Ok(PendingVerification::Absent) => {
+            if is_aliyun_instance(rec) && !rec.is_unallocated_create() && in_rollback {
+                let msg =
+                    "create allocation is uncertain; empty rollback listing cannot confirm absence"
+                        .to_string();
+                PendingDisposition::Keep {
+                    state: None,
+                    reason: format!("{msg}: left alone"),
+                    unverified: Some(msg),
+                }
+            } else if !rec.is_failed_create() && now_ts.saturating_sub(rec.created) < GRACE_SECS {
+                PendingDisposition::InGrace
+            } else {
+                PendingDisposition::ConfirmedAbsent
+            }
+        }
+        Ok(PendingVerification::Owned(found)) => PendingDisposition::Owned(found),
+        Ok(PendingVerification::OwnershipChanged { state }) => PendingDisposition::Keep {
+            state: Some(state.clone()),
+            reason: "still exists in the cloud, not Cua-owned: not deleted, record kept".into(),
+            unverified: Some(format!(
+                "recorded in {}, still exists as {state} with changed ownership tags",
+                rec.region
+            )),
+        },
+        Ok(PendingVerification::Ambiguous(why)) => PendingDisposition::Keep {
+            state: None,
+            reason: format!("{why}: not checked, left alone"),
+            unverified: Some(why),
+        },
+        Err(e) => {
+            let place = if rec.region.is_empty() {
+                conn.region.as_str()
+            } else {
+                rec.region.as_str()
+            };
+            PendingDisposition::Keep {
+                state: None,
+                reason: format!("could not verify in {place}: {e}; its record is left alone"),
+                unverified: Some(format!("recorded in {place}, could not be checked: {e}")),
+            }
+        }
     }
-    if let Some(p) = pending_records
-        .iter()
-        .copied()
-        .find(|p| aliyun_pending_collides(p, r))
-    {
-        return AliyunRecordResolution::Ambiguous(format!(
-            "ambiguous match with pending record {} (different account, region, or machine ID): not deleted",
-            p.name
-        ));
-    }
-    AliyunRecordResolution::Unrecorded
 }
 
-/// The sweeper's decision for `r`, as the cloud shows it with `tags`,
-/// given this home's `records`. Pure, so the rules are tested directly.
-pub fn verdict(
+fn verdict_with_record(
     r: &Resource,
     tags: &BTreeMap<String, String>,
     owner: &str,
-    records: &[Resource],
+    recorded: Option<&Resource>,
     all: bool,
     instances_left: bool,
     now: u64,
@@ -169,9 +217,6 @@ pub fn verdict(
     if !model::is_ours(tags, owner) {
         return keep("not Cua's (tags): never touched");
     }
-    // An exact concrete-ID record always takes precedence over any pending
-    // (empty-ID) record so a renamed instance cannot be shadowed as failed.
-    let recorded = exact_record(records, r).or_else(|| records.iter().find(|x| x.same_identity(r)));
     let expires = recorded
         .map(|x| x.expires)
         .filter(|e| *e > 0)
@@ -192,7 +237,7 @@ pub fn verdict(
         return del("expired");
     }
     match recorded {
-        Some(x) if x.state == "failed" => del("a failed create left it"),
+        Some(x) if x.is_failed_create() => del("a failed create left it"),
         // A pool host (`host:<name>`) has no sandbox of its own: its record
         // stays as the cloud returned it (Hetzner: pending) however long it
         // serves. Its TTL ends it (above), and the pool removes it when idle
@@ -214,6 +259,23 @@ pub fn verdict(
             }
         }
     }
+}
+
+/// The sweeper's decision for `r`, as the cloud shows it with `tags`,
+/// given this home's `records`. Pure, so the rules are tested directly.
+pub fn verdict(
+    r: &Resource,
+    tags: &BTreeMap<String, String>,
+    owner: &str,
+    records: &[Resource],
+    all: bool,
+    instances_left: bool,
+    now: u64,
+) -> Verdict {
+    // An exact concrete-ID record always takes precedence over any pending
+    // (empty-ID) record so a renamed instance cannot be shadowed as failed.
+    let recorded = exact_record(records, r).or_else(|| records.iter().find(|x| x.same_identity(r)));
+    verdict_with_record(r, tags, owner, recorded, all, instances_left, now)
 }
 
 /// The audit actor, and the pass, of the daemon's automatic sweep.
@@ -241,7 +303,7 @@ fn account_matches(rec: &Resource, conn: &Connection) -> bool {
     }
 }
 
-fn scoped_connection(conn: &Connection, rec: &Resource) -> Connection {
+pub(crate) fn scoped_connection(conn: &Connection, rec: &Resource) -> Connection {
     let mut there = conn.clone();
     if !rec.region.is_empty() && rec.region != conn.region {
         there.region = rec.region.clone();
@@ -286,6 +348,7 @@ pub async fn sweep_provider(
     store: &Store,
     opts: SweepOpts<'_>,
 ) -> Result<Vec<CloudSweepItem>> {
+    require_aliyun_bound_account(provider.name(), conn)?;
     let SweepOpts {
         dry_run,
         all,
@@ -302,32 +365,26 @@ pub async fn sweep_provider(
     // Every region this home recorded something in, and the connection's:
     // a host or group made in another region is listed (and deleted) there,
     // never taken for gone because the connection's region does not have it.
-    let mut regions: Vec<(String, String)> = vec![(conn.region.clone(), conn.zone.clone())];
+    let mut regions: Vec<String> = vec![conn.region.clone()];
     for r in &records {
-        if !r.region.is_empty()
-            && !regions
-                .iter()
-                .any(|(reg, z)| reg == &r.region && (r.zone.is_empty() || z == &r.zone))
-        {
-            regions.push((r.region.clone(), r.zone.clone()));
+        if !r.region.is_empty() && !regions.contains(&r.region) {
+            regions.push(r.region.clone());
         }
     }
     let conns: Vec<Connection> = regions
         .iter()
-        .map(|(region, zone)| {
+        .map(|region| {
             let mut c = conn.clone();
             if *region != conn.region {
                 c.region = region.clone();
-                c.zone = zone.clone();
-            } else if !zone.is_empty() && *zone != conn.zone {
-                c.zone = zone.clone();
+                c.zone = String::new();
             }
             c
         })
         .collect();
-    let mut listed: Vec<Resource> = Vec::new();
+    let mut listed: Vec<(Resource, usize)> = Vec::new();
     let mut swept: Vec<&Connection> = Vec::new();
-    for c in &conns {
+    for (c_idx, c) in conns.iter().enumerate() {
         match provider.list_owned(c, &owner).await {
             Ok(rows) => {
                 swept.push(c);
@@ -335,8 +392,11 @@ pub async fn sweep_provider(
                     if r.region.is_empty() {
                         r.region = c.region.clone();
                     }
-                    if !listed.iter().any(|x| x.same_identity(&r)) {
-                        listed.push(r);
+                    if r.zone.is_empty() && !c.zone.is_empty() {
+                        r.zone = c.zone.clone();
+                    }
+                    if !listed.iter().any(|(x, _)| x.same_identity(&r)) {
+                        listed.push((r, c_idx));
                     }
                 }
             }
@@ -346,7 +406,15 @@ pub async fn sweep_provider(
             Err(e) => tracing::warn!(region = c.region, "not swept: {e}"),
         }
     }
-    let conn_for = |region: &str| -> &Connection {
+    let conn_for = |region: &str, zone: &str| -> &Connection {
+        if !zone.is_empty()
+            && let Some(c) = swept
+                .iter()
+                .copied()
+                .find(|c| c.region == region && c.zone == zone)
+        {
+            return c;
+        }
         swept
             .iter()
             .copied()
@@ -354,63 +422,111 @@ pub async fn sweep_provider(
             .unwrap_or(conn)
     };
     let t = now();
+
+    // Pre-verify empty-ID Aliyun instance records against the unfiltered cloud
+    // scope once so pending claims, ambiguity (hidden twins), and renames use
+    // one consistent source of truth across listed and missing passes.
+    let mut pending_dispositions: BTreeMap<usize, PendingDisposition> = BTreeMap::new();
+    let mut pending_claims_by_id: BTreeMap<String, Vec<usize>> = BTreeMap::new();
+    for (idx, rec) in records.iter().enumerate() {
+        if rec.id.is_empty() && is_aliyun_instance(rec) {
+            let disp = evaluate_pending(provider, conn, rec, &owner, t, false).await;
+            if let PendingDisposition::Owned(ref found) = disp {
+                pending_claims_by_id
+                    .entry(found.id.clone())
+                    .or_default()
+                    .push(idx);
+            }
+            pending_dispositions.insert(idx, disp);
+        }
+    }
+    let mut unique_pending_claim: BTreeMap<String, usize> = BTreeMap::new();
+    for (id, claimers) in pending_claims_by_id {
+        let exact_exists = records.iter().any(|x| {
+            x.provider == provider.name()
+                && x.resource_type == "instance"
+                && !x.id.is_empty()
+                && x.id == id
+        });
+        if claimers.len() == 1 && !exact_exists {
+            unique_pending_claim.insert(id, claimers[0]);
+        } else {
+            for idx in claimers {
+                pending_dispositions.insert(
+                    idx,
+                    PendingDisposition::Keep {
+                        state: None,
+                        reason: format!(
+                            "multiple records refer to instance {id}: not checked, left alone"
+                        ),
+                        unverified: Some(format!("multiple records refer to instance {id}")),
+                    },
+                );
+            }
+        }
+    }
+
     let decide = |r: &Resource, instances_left: bool| -> (Verdict, Option<&Resource>) {
         if is_aliyun_instance(r) {
-            match resolve_aliyun_record(r, &listed, &records) {
-                AliyunRecordResolution::Exact(rec) => (
-                    verdict(
-                        r,
-                        &r.tags,
-                        &owner,
-                        std::slice::from_ref(rec),
-                        all,
-                        instances_left,
-                        t,
-                    ),
+            if let Some(exact) = exact_record(&records, r) {
+                if let Some(why) = aliyun_concrete_origin_conflict(exact, r, conn) {
+                    return (
+                        Verdict {
+                            delete: false,
+                            reason: why,
+                        },
+                        Some(exact),
+                    );
+                }
+                return (
+                    verdict_with_record(r, &r.tags, &owner, Some(exact), all, instances_left, t),
+                    Some(exact),
+                );
+            }
+            if let Some(&pending_idx) = unique_pending_claim.get(&r.id) {
+                let rec = &records[pending_idx];
+                return (
+                    verdict_with_record(r, &r.tags, &owner, Some(rec), all, instances_left, t),
                     Some(rec),
-                ),
-                AliyunRecordResolution::UniquePending(rec) => (
-                    verdict(
-                        r,
-                        &r.tags,
-                        &owner,
-                        std::slice::from_ref(rec),
-                        all,
-                        instances_left,
-                        t,
-                    ),
-                    Some(rec),
-                ),
-                AliyunRecordResolution::Ambiguous(why) if !all => (
+                );
+            }
+            if let Some(p) = records
+                .iter()
+                .find(|p| p.id.is_empty() && is_aliyun_instance(p) && aliyun_pending_collides(p, r))
+            {
+                return (
                     Verdict {
                         delete: false,
-                        reason: why,
+                        reason: format!(
+                            "ambiguous match with pending record {}: not deleted",
+                            p.name
+                        ),
                     },
                     None,
-                ),
-                AliyunRecordResolution::Ambiguous(_) | AliyunRecordResolution::Unrecorded => (
-                    verdict(r, &r.tags, &owner, &[], all, instances_left, t),
-                    None,
-                ),
+                );
             }
-        } else {
-            let matched =
-                exact_record(&records, r).or_else(|| records.iter().find(|x| x.same_identity(r)));
-            (
-                verdict(r, &r.tags, &owner, &records, all, instances_left, t),
-                matched,
-            )
+            return (
+                verdict_with_record(r, &r.tags, &owner, None, all, instances_left, t),
+                None,
+            );
         }
+        let matched =
+            exact_record(&records, r).or_else(|| records.iter().find(|x| x.same_identity(r)));
+        (
+            verdict_with_record(r, &r.tags, &owner, matched, all, instances_left, t),
+            matched,
+        )
     };
-    let instances_left = listed.iter().any(|r| {
+    let instances_left = listed.iter().any(|(r, _)| {
         matches!(r.resource_type.as_str(), "instance" | "sandbox") && !decide(r, true).0.delete
     });
     let mut out = Vec::new();
     let mut matched_record_indices: Vec<usize> = Vec::new();
     // Instances and sandboxes first, shared resources after them.
-    let mut ordered: Vec<&Resource> = listed.iter().collect();
-    ordered.sort_by_key(|r| r.delete_rank());
-    for r in ordered {
+    let mut ordered: Vec<&(Resource, usize)> = listed.iter().collect();
+    ordered.sort_by_key(|(r, _)| r.delete_rank());
+    for (r, c_idx) in ordered {
+        let listing_conn = &conns[*c_idx];
         let (mut v, matched_rec) = decide(r, instances_left);
         if let Some(m) = matched_rec
             && let Some(idx) = records.iter().position(|rec| std::ptr::eq(rec, m))
@@ -434,13 +550,26 @@ pub async fn sweep_provider(
             reason: v.reason.clone(),
         };
         if v.delete && !dry_run {
+            let mut delete_target = r.clone();
+            if is_aliyun_instance(r)
+                && let Some(rec) = matched_rec
+            {
+                if let Some(acc) = rec.account_id() {
+                    delete_target
+                        .extra
+                        .insert(model::RESOURCE_ACCOUNT.into(), acc.to_string());
+                }
+                if !rec.region.trim().is_empty() {
+                    delete_target.region = rec.region.clone();
+                }
+            }
             match provider
-                .delete_in_sweep(conn_for(&r.region), r, &owner)
+                .delete_in_sweep(listing_conn, &delete_target, &owner)
                 .await
             {
                 Ok(SweepDelete::Deleted) => {
                     item.action = "deleted".into();
-                    let _ = store.mark_confirmed_deleted(r);
+                    let _ = store.mark_confirmed_deleted(&delete_target, &conn.account);
                     store.audit(audit::of_resource(
                         "resource_deleted",
                         r,
@@ -458,7 +587,12 @@ pub async fn sweep_provider(
                     if let Some(rec) = matched_rec {
                         let _ = store.forget(rec);
                     } else {
-                        for rec in records.iter().filter(|x| !x.id.is_empty() && x.id == r.id) {
+                        for rec in records.iter().filter(|x| {
+                            x.provider == r.provider
+                                && x.resource_type == r.resource_type
+                                && !x.id.is_empty()
+                                && x.id == r.id
+                        }) {
                             let _ = store.forget(rec);
                         }
                     }
@@ -474,7 +608,7 @@ pub async fn sweep_provider(
                 }
                 Ok(SweepDelete::Held { reason }) => {
                     let fresh = provider
-                        .list_owned(conn_for(&r.region), &owner)
+                        .list_owned(listing_conn, &owner)
                         .await?
                         .into_iter()
                         .find(|current| current.same_identity(r))
@@ -516,7 +650,7 @@ pub async fn sweep_provider(
     // Records whose resource is not in the verified ownership listing.
     enum MissingOutcome {
         ConfirmedAbsent,
-        UnownedShared,
+        Unowned,
         Keep {
             state: Option<String>,
             reason: String,
@@ -529,47 +663,24 @@ pub async fn sweep_provider(
         if matched_record_indices.contains(&idx) {
             continue;
         }
-        if !is_aliyun_instance(rec) && listed.iter().any(|r| rec.same_identity(r)) {
+        if !is_aliyun_instance(rec) && listed.iter().any(|(r, _)| rec.same_identity(r)) {
             continue;
         }
         let outcome = if rec.id.is_empty() {
-            match provider.verify_pending(conn, rec, &owner).await {
-                Ok(PendingVerification::UseListing) => {
-                    if t.saturating_sub(rec.created) < GRACE_SECS {
-                        continue;
-                    }
-                    MissingOutcome::ConfirmedAbsent
-                }
-                Ok(PendingVerification::Absent) => {
-                    if rec.state != "failed" && t.saturating_sub(rec.created) < GRACE_SECS {
-                        continue;
-                    }
-                    MissingOutcome::ConfirmedAbsent
-                }
-                Ok(PendingVerification::Owned(found)) => MissingOutcome::Keep {
+            let disp = match pending_dispositions.remove(&idx) {
+                Some(d) => d,
+                None => evaluate_pending(provider, conn, rec, &owner, t, false).await,
+            };
+            match disp {
+                PendingDisposition::InGrace => continue,
+                PendingDisposition::ConfirmedAbsent => MissingOutcome::ConfirmedAbsent,
+                PendingDisposition::Owned(found) => MissingOutcome::Keep {
                     state: Some(found.state),
                     reason: "still exists in the cloud: its record is left alone".into(),
                 },
-                Ok(PendingVerification::OwnershipChanged { state }) => MissingOutcome::Keep {
-                    state: Some(state),
-                    reason: "still exists in the cloud, not Cua-owned: not deleted, record kept"
-                        .into(),
-                },
-                Ok(PendingVerification::Ambiguous(why)) => MissingOutcome::Keep {
-                    state: None,
-                    reason: format!("{why}: not checked, left alone"),
-                },
-                Err(e) => MissingOutcome::Keep {
-                    state: None,
-                    reason: format!(
-                        "could not verify in {}: {e}; its record is left alone",
-                        if rec.region.is_empty() {
-                            conn.region.as_str()
-                        } else {
-                            rec.region.as_str()
-                        }
-                    ),
-                },
+                PendingDisposition::Keep { state, reason, .. } => {
+                    MissingOutcome::Keep { state, reason }
+                }
             }
         } else if let Some(reason) = unverified_scope_reason(rec, conn) {
             MissingOutcome::Keep {
@@ -577,17 +688,21 @@ pub async fn sweep_provider(
                 reason,
             }
         } else if swept.iter().any(|c| in_scope(rec, c)) {
-            let target_conn = scoped_connection(conn_for(&rec.region), rec);
+            let target_conn = scoped_connection(conn_for(&rec.region, &rec.zone), rec);
             match provider.describe(&target_conn, rec).await {
                 Ok(None) => MissingOutcome::ConfirmedAbsent,
-                Ok(Some((_, tags))) if !model::is_ours(&tags, &owner) && is_shared(rec) => {
-                    MissingOutcome::UnownedShared
+                Ok(Some((state, tags))) if !model::is_ours(&tags, &owner) => {
+                    if is_aliyun_instance(rec) {
+                        MissingOutcome::Keep {
+                            state: Some(state),
+                            reason:
+                                "still exists in the cloud, not Cua-owned: not deleted, record kept"
+                                    .to_string(),
+                        }
+                    } else {
+                        MissingOutcome::Unowned
+                    }
                 }
-                Ok(Some((state, tags))) if !model::is_ours(&tags, &owner) => MissingOutcome::Keep {
-                    state: Some(state),
-                    reason: "still exists in the cloud, not Cua-owned: not deleted, record kept"
-                        .to_string(),
-                },
                 Ok(Some((state, _))) => MissingOutcome::Keep {
                     state: Some(state),
                     reason: "still exists in the cloud: its record is left alone".to_string(),
@@ -620,11 +735,11 @@ pub async fn sweep_provider(
         };
         let mut w = rec.wire(t);
         match outcome {
-            MissingOutcome::ConfirmedAbsent | MissingOutcome::UnownedShared if forget_missing => {
+            MissingOutcome::ConfirmedAbsent | MissingOutcome::Unowned if forget_missing => {
                 let is_absent = matches!(outcome, MissingOutcome::ConfirmedAbsent);
                 if !dry_run {
                     if is_absent {
-                        let _ = store.mark_confirmed_deleted(rec);
+                        let _ = store.mark_confirmed_deleted(rec, &conn.account);
                     }
                     let _ = store.forget(rec);
                 }
@@ -643,7 +758,7 @@ pub async fn sweep_provider(
                     },
                 });
             }
-            MissingOutcome::ConfirmedAbsent | MissingOutcome::UnownedShared => {
+            MissingOutcome::ConfirmedAbsent | MissingOutcome::Unowned => {
                 if !rec.id.is_empty() {
                     let reason = "not seen in the cloud: its record is left alone".to_string();
                     tracing::debug!(resource = %rec.id, "{reason}");
@@ -743,6 +858,7 @@ pub(crate) async fn live_resources(
     conn: &Connection,
     shared: bool,
 ) -> Result<Vec<Live>> {
+    require_aliyun_bound_account(p.name(), conn)?;
     let owner = store.owner_id().map_err(cua_sandbox_core::Error::Io)?;
     let listed = p.list_owned(conn, &owner).await?;
     let wanted =
@@ -778,48 +894,15 @@ pub(crate) async fn live_resources(
             continue;
         }
         if rec.id.is_empty() {
-            match p.verify_pending(conn, &rec, &owner).await {
-                Ok(PendingVerification::UseListing) => {
-                    if t.saturating_sub(rec.created) < GRACE_SECS {
-                        out.push(Live {
-                            resource: rec,
-                            unverified: None,
-                        });
-                    }
-                }
-                Ok(PendingVerification::Absent) => {
-                    if rec.state != "failed" && t.saturating_sub(rec.created) < GRACE_SECS {
-                        out.push(Live {
-                            resource: rec,
-                            unverified: None,
-                        });
-                    }
-                }
-                Ok(PendingVerification::Owned(_)) => out.push(Live {
+            match evaluate_pending(p, conn, &rec, &owner, t, false).await {
+                PendingDisposition::ConfirmedAbsent => {}
+                PendingDisposition::InGrace | PendingDisposition::Owned(_) => out.push(Live {
                     resource: rec,
                     unverified: None,
                 }),
-                Ok(PendingVerification::OwnershipChanged { state }) => out.push(Live {
-                    resource: rec.clone(),
-                    unverified: Some(format!(
-                        "recorded in {}, still exists as {state} with changed ownership tags",
-                        rec.region
-                    )),
-                }),
-                Ok(PendingVerification::Ambiguous(why)) => out.push(Live {
+                PendingDisposition::Keep { unverified, .. } => out.push(Live {
                     resource: rec,
-                    unverified: Some(why),
-                }),
-                Err(e) => out.push(Live {
-                    resource: rec.clone(),
-                    unverified: Some(format!(
-                        "recorded in {}, could not be checked: {e}",
-                        if rec.region.is_empty() {
-                            conn.region.as_str()
-                        } else {
-                            rec.region.as_str()
-                        }
-                    )),
+                    unverified,
                 }),
             }
             continue;
@@ -830,7 +913,7 @@ pub(crate) async fn live_resources(
             let there = scoped_connection(conn, &rec);
             match p.describe(&there, &rec).await {
                 Ok(Some((_, tags))) if model::is_ours(&tags, &owner) => None,
-                Ok(Some((state, _))) if !is_shared(&rec) => Some(format!(
+                Ok(Some((state, _))) if is_aliyun_instance(&rec) => Some(format!(
                     "recorded in {}, still exists as {state} with changed ownership tags",
                     there.region
                 )),
@@ -1180,6 +1263,7 @@ mod tests {
         let conn = Connection {
             provider: "aliyun-ecs".into(),
             region: "cn-hangzhou".into(),
+            account: "123456789012".into(),
             ..Default::default()
         };
         let rows = sweep_provider(

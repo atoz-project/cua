@@ -143,6 +143,31 @@ async fn handle(
                 "projects",
                 "p",
                 "zones",
+                "us-central1-b",
+                "instances",
+            ],
+        ) => ok(json!({"items": []})),
+        (
+            "GET",
+            [
+                "compute",
+                "v1",
+                "projects",
+                "p",
+                "zones",
+                "us-central1-b",
+                "instances",
+                _,
+            ],
+        ) => not_found(),
+        (
+            "GET",
+            [
+                "compute",
+                "v1",
+                "projects",
+                "p",
+                "zones",
                 "us-central1-a",
                 "instances",
                 n,
@@ -616,54 +641,209 @@ async fn a_throttled_call_is_retried_a_few_times_then_gives_up() {
 }
 
 #[tokio::test]
-async fn gcp_sweep_preserves_recorded_zone_for_cross_region_records() {
+async fn gcp_sweep_and_disconnect_preserve_zone_and_baseline_ownership_semantics() {
     use cua_sandbox_core::byoc::CloudManager as _;
-    let (gcp, s) = start().await;
-    let dir = tempfile::tempdir().unwrap();
-    let store = Arc::new(cua_byoc::Store::new(dir.path()));
-    let clouds = cua_byoc::Clouds::new(
-        dir.path(),
-        vec![Arc::new(gcp) as Arc<dyn CloudApi>],
-        store.clone(),
-    );
-    clouds
-        .connect(
-            &Target {
+
+    // 1. Same-zone expired instance deletes; same-region different-zone expired instance
+    // stays kept (never falsely reported deleted via another zone's 404).
+    for (name, cross_zone) in [("gcp-same-zone", false), ("gcp-other-zone", true)] {
+        let (gcp, s) = start().await;
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(cua_byoc::Store::new(dir.path()));
+        let clouds = cua_byoc::Clouds::new(
+            dir.path(),
+            vec![Arc::new(gcp) as Arc<dyn CloudApi>],
+            store.clone(),
+        );
+        clouds
+            .connect(
+                &Target {
+                    provider: "gcp".into(),
+                    project: Some("p".into()),
+                    profile: Some("ada@example.com".into()),
+                    zone: Some("us-central1-a".into()),
+                    ..Default::default()
+                },
+                false,
+                None,
+            )
+            .await
+            .unwrap();
+        let mut c = store.connection("gcp").unwrap().unwrap();
+        let id = "cua-lifecycle";
+        let labels = model::tags(&store.owner_id().unwrap(), "sandbox-a", "machine-a", 1);
+        store
+            .record(Resource {
                 provider: "gcp".into(),
-                project: Some("p".into()),
-                profile: Some("ada@example.com".into()),
-                zone: Some("us-central1-a".into()),
+                id: id.into(),
+                resource_type: "instance".into(),
+                name: id.into(),
+                region: c.region.clone(),
+                zone: "us-central1-a".into(),
+                state: "running".into(),
+                created: 1,
+                expires: 1,
                 ..Default::default()
-            },
-            false,
-            None,
-        )
-        .await
-        .unwrap();
-    store
-        .record(Resource {
-            provider: "gcp".into(),
-            id: "cua-gcp-eu".into(),
-            resource_type: "instance".into(),
-            name: "cua-gcp-eu".into(),
-            region: "europe-west4".into(),
-            zone: "europe-west4-a".into(),
-            state: "running".into(),
-            created: 1,
-            ..Default::default()
-        })
-        .unwrap();
-    s.lock().unwrap().calls.clear();
-    let _ = clouds.sweep(Some("gcp"), true, false).await.unwrap();
-    let calls = s.lock().unwrap().calls.clone();
-    assert!(
-        calls.iter().all(|c| !c.contains("/zones//")),
-        "GCP sweep must never strip a recorded zone into /zones//: {calls:?}"
-    );
-    assert!(
-        calls.iter().any(|c| c.contains("/zones/europe-west4-a/")),
-        "expected cross-region GCP sweep to query the recorded zone europe-west4-a: {calls:?}"
-    );
+            })
+            .unwrap();
+        if cross_zone {
+            c.zone = "us-central1-b".into();
+            store.connect(c).unwrap();
+        }
+        {
+            let mut f = s.lock().unwrap();
+            f.calls.clear();
+            f.instances.insert(
+                id.into(),
+                json!({"name": id, "status": "RUNNING", "labels": labels}),
+            );
+        }
+        let report = clouds.sweep(Some("gcp"), false, false).await.unwrap();
+        let row = report
+            .resources
+            .iter()
+            .find(|i| i.resource.id == id)
+            .unwrap_or_else(|| panic!("{name}: expected row for {id}: {report:?}"));
+        let tracked = store.resources().unwrap().iter().any(|r| r.id == id);
+        let f = s.lock().unwrap();
+        if cross_zone {
+            assert_eq!(row.action, "keep", "{name}: {row:?}");
+            assert!(tracked, "{name}: cross-zone record must remain tracked");
+            assert!(
+                f.instances.contains_key(id),
+                "{name}: cross-zone instance must not be deleted"
+            );
+            assert!(
+                f.calls.iter().all(|c| !c.starts_with("DELETE ")),
+                "{name}: unexpected DELETE calls: {:?}",
+                f.calls
+            );
+        } else {
+            assert_eq!(row.action, "deleted", "{name}: {row:?}");
+            assert!(
+                !tracked,
+                "{name}: same-zone deleted record must be forgotten"
+            );
+            assert!(
+                !f.instances.contains_key(id),
+                "{name}: same-zone expired instance must be deleted"
+            );
+        }
+    }
+
+    // 2. Ownership-tag loss on GCP preserves #46 baseline behavior (forgot & allows disconnect).
+    {
+        let (gcp, s) = start().await;
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(cua_byoc::Store::new(dir.path()));
+        let clouds = cua_byoc::Clouds::new(
+            dir.path(),
+            vec![Arc::new(gcp) as Arc<dyn CloudApi>],
+            store.clone(),
+        );
+        clouds
+            .connect(
+                &Target {
+                    provider: "gcp".into(),
+                    project: Some("p".into()),
+                    profile: Some("ada@example.com".into()),
+                    zone: Some("us-central1-a".into()),
+                    ..Default::default()
+                },
+                false,
+                None,
+            )
+            .await
+            .unwrap();
+        let c = store.connection("gcp").unwrap().unwrap();
+        let id = "cua-lifecycle";
+        let mut labels = model::tags(&store.owner_id().unwrap(), "sandbox-a", "machine-a", 1);
+        labels.remove("cua-owner");
+        store
+            .record(Resource {
+                provider: "gcp".into(),
+                id: id.into(),
+                resource_type: "instance".into(),
+                name: id.into(),
+                region: c.region.clone(),
+                zone: "us-central1-a".into(),
+                state: "running".into(),
+                created: 1,
+                expires: 1,
+                ..Default::default()
+            })
+            .unwrap();
+        s.lock().unwrap().instances.insert(
+            id.into(),
+            json!({"name": id, "status": "RUNNING", "labels": labels}),
+        );
+        assert!(
+            clouds.disconnect("gcp", false).await.is_ok(),
+            "gcp-owner-lost must preserve #46 disconnect behavior"
+        );
+        store.connect(c).unwrap();
+        let report = clouds.sweep(Some("gcp"), false, false).await.unwrap();
+        let row = report
+            .resources
+            .iter()
+            .find(|i| i.resource.id == id)
+            .expect("gcp-owner-lost row");
+        assert_eq!(row.action, "forgotten", "{row:?}");
+        assert!(!store.resources().unwrap().iter().any(|r| r.id == id));
+        assert!(s.lock().unwrap().instances.contains_key(id));
+    }
+
+    // 3. Cross-region disconnect describe preserves recorded zone (never strips to /zones//).
+    {
+        let (gcp, s) = start().await;
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(cua_byoc::Store::new(dir.path()));
+        let clouds = cua_byoc::Clouds::new(
+            dir.path(),
+            vec![Arc::new(gcp) as Arc<dyn CloudApi>],
+            store.clone(),
+        );
+        clouds
+            .connect(
+                &Target {
+                    provider: "gcp".into(),
+                    project: Some("p".into()),
+                    profile: Some("ada@example.com".into()),
+                    zone: Some("us-central1-a".into()),
+                    ..Default::default()
+                },
+                false,
+                None,
+            )
+            .await
+            .unwrap();
+        store
+            .record(Resource {
+                provider: "gcp".into(),
+                id: "cua-gcp-eu".into(),
+                resource_type: "instance".into(),
+                name: "cua-gcp-eu".into(),
+                region: "europe-west4".into(),
+                zone: "europe-west4-a".into(),
+                state: "running".into(),
+                created: 1,
+                ..Default::default()
+            })
+            .unwrap();
+        s.lock().unwrap().calls.clear();
+        let _ = clouds.disconnect("gcp", false).await;
+        let calls = s.lock().unwrap().calls.clone();
+        assert!(
+            calls.iter().all(|c| !c.contains("/zones//")),
+            "GCP disconnect must never strip recorded zone into /zones//: {calls:?}"
+        );
+        assert!(
+            calls
+                .iter()
+                .any(|c| c.contains("/zones/europe-west4-a/instances/cua-gcp-eu")),
+            "expected cross-region GCP describe in recorded zone europe-west4-a: {calls:?}"
+        );
+    }
 }
 
 /// The elastic pool's provider conformance suite against the fake Compute

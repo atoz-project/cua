@@ -597,6 +597,35 @@ impl Resource {
             .filter(|s| !s.is_empty())
     }
 
+    /// Whether this record carries failed-create cleanup intent (distinct from
+    /// the last observed cloud state).
+    pub(crate) fn is_failed_create(&self) -> bool {
+        self.state == "failed" || self.extra.get(FAILED_CREATE).map(String::as_str) == Some("true")
+    }
+
+    /// Marks this record as requiring failed-create cleanup without erasing
+    /// any observed cloud state.
+    pub(crate) fn mark_failed_create(&mut self) {
+        self.extra.insert(FAILED_CREATE.into(), "true".into());
+    }
+
+    /// Whether a failed empty-ID create was explicitly refused without
+    /// allocating a cloud instance.
+    pub(crate) fn is_unallocated_create(&self) -> bool {
+        self.extra.get(CREATE_ALLOCATION).map(String::as_str) == Some(ALLOCATION_UNALLOCATED)
+    }
+
+    /// The last observed cloud state for user-visible reports (`status`,
+    /// `sweep`), keeping cleanup intent separate from cloud state.
+    pub(crate) fn cloud_state(&self) -> &str {
+        self.extra
+            .get(CLOUD_STATE)
+            .map(String::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&self.state)
+    }
+
     /// Whether `self` and `other` refer to the same cloud resource: same
     /// provider and type, and the same cloud id (or, while one is pending,
     /// the same name without conflicting region, account, or machine id).
@@ -615,7 +644,8 @@ impl Resource {
                 };
                 let machine_ok = match (self.machine_id(), other.machine_id()) {
                     (Some(a), Some(b)) => a == b,
-                    _ => true,
+                    (None, None) => true,
+                    (Some(_), None) | (None, Some(_)) => false,
                 };
                 !self.name.is_empty()
                     && self.name == other.name
@@ -661,7 +691,7 @@ impl Resource {
             } else {
                 self.zone.clone()
             },
-            state: self.state.clone(),
+            state: self.cloud_state().to_string(),
             created: rfc3339(self.created),
             expires: if self.expires == 0 {
                 String::new()
@@ -679,6 +709,22 @@ impl Resource {
 /// resource was created in (internal to `cua-byoc`, used to prevent
 /// cross-account deletion or false absence confirmation).
 pub(crate) const RESOURCE_ACCOUNT: &str = "account";
+
+/// The [`Resource::extra`] key marking failed-create cleanup intent separately
+/// from the last observed cloud state.
+pub(crate) const FAILED_CREATE: &str = "failed_create";
+
+/// The [`Resource::extra`] key holding the last observed cloud state when
+/// `Resource::state` carries legacy `"failed"` rollback intent.
+pub(crate) const CLOUD_STATE: &str = "cloud_state";
+
+/// The [`Resource::extra`] key distinguishing an explicitly unallocated failed
+/// create (`"unallocated"`) from an uncertain allocation.
+pub(crate) const CREATE_ALLOCATION: &str = "create_allocation";
+
+/// Value of [`CREATE_ALLOCATION`] when provisioning failed before or without
+/// allocating a cloud instance (for example validation or HTTP 4xx refusal).
+pub(crate) const ALLOCATION_UNALLOCATED: &str = "unallocated";
 
 /// The [`Resource::extra`] key that says who started it: an agent's name,
 /// or `user`. Records made before it was kept have none.

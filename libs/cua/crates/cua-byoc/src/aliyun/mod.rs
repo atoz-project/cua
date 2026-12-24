@@ -24,7 +24,7 @@ pub mod sizing;
 pub mod vpc;
 pub mod zones;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -86,6 +86,7 @@ pub struct AliyunEcs {
     aliyun_config: Option<PathBuf>,
     net_locks: NetLocks,
     poll: Duration,
+    unallocated_creates: Mutex<VecDeque<String>>,
 }
 
 impl Default for AliyunEcs {
@@ -119,6 +120,7 @@ impl AliyunEcs {
             aliyun_config: auth::default_aliyun_config_path(),
             net_locks: NetLocks::new(),
             poll: Duration::from_secs(2),
+            unallocated_creates: Mutex::new(VecDeque::new()),
         }
     }
 
@@ -143,7 +145,30 @@ impl AliyunEcs {
             aliyun_config,
             net_locks: NetLocks::new(),
             poll: Duration::from_secs(2),
+            unallocated_creates: Mutex::new(VecDeque::new()),
         }
+    }
+
+    fn mark_unallocated_create(&self, name: &str) {
+        if name.trim().is_empty() {
+            return;
+        }
+        let mut q = self.unallocated_creates.lock().unwrap();
+        q.retain(|x| x != name);
+        q.push_back(name.to_string());
+        while q.len() > 64 {
+            q.pop_front();
+        }
+    }
+
+    fn clear_unallocated_create(&self, name: &str) {
+        if name.trim().is_empty() {
+            return;
+        }
+        self.unallocated_creates
+            .lock()
+            .unwrap()
+            .retain(|x| x != name);
     }
 
     /// Overrides the polling interval for state waits and dependency retries (for fast tests).
@@ -555,300 +580,326 @@ impl CloudApi for AliyunEcs {
     }
 
     async fn provision(&self, conn: &Connection, spec: &ProvisionSpec) -> Result<Vec<Resource>> {
-        Self::validate_family_runtime(spec)?;
-        // Alibaba Cloud truncates an oversized `UserData` at `RunInstances` instead
-        // of rejecting it, which would boot a VM with a half-written first-boot
-        // script. Fail before any cloud call so the caller can shrink the payload.
-        if spec.user_data.len() > ALIYUN_MAX_USER_DATA_BYTES {
-            return Err(Error::InvalidArgument(format!(
-                "aliyun-ecs: UserData is {} bytes, over the {} byte limit",
-                spec.user_data.len(),
-                ALIYUN_MAX_USER_DATA_BYTES
-            )));
-        }
-        let owner = spec
-            .tags
-            .get(tag::OWNER)
-            .cloned()
-            .filter(|o| !o.is_empty())
-            .ok_or_else(|| Error::InvalidArgument("aliyun-ecs: missing cua-owner tag".into()))?;
-
-        let region = spec.region_or(conn).to_string();
-        let mut effective_conn = conn.clone();
-        if !region.is_empty() && effective_conn.region != region {
-            effective_conn.region = region.clone();
-        }
-
-        // Pin credentials and verify STS account identity once before network setup
-        // and RunInstances so credentials cannot drift mid-provision.
-        self.with_verified_account(conn, None, |verified_account| async move {
-            let mut resolved_spec;
-            let spec = if spec.prepared {
-                validate_disk_gb(spec.disk_gb)?;
-                spec
-            } else {
-                let prep = self.prepare_provision(conn, spec).await?;
-                resolved_spec = spec.clone();
-                prep.apply_to(&mut resolved_spec);
-                &resolved_spec
-            };
-
-            let instance_type = spec.machine_type.trim().to_string();
-            let (disk_gb, disk_category) = system_disk_for(spec);
-            let image_id = spec
-                .cloud_image_id
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .ok_or_else(|| Error::Cloud("aliyun-ecs: missing resolved Cloud Image ID".into()))?
-                .to_string();
-
-            let profile_hint = self.profile_hint(conn);
-            let ecs_ep = self.ecs_endpoint(&region);
-
-            let net_cfg = NetworkConfig::from_connection(&effective_conn)?;
-            let net = net::prepare_network_with_stock(
-                self,
-                &effective_conn,
-                &region,
-                &owner,
-                &instance_type,
-                &net_cfg,
-                &self.net_locks,
-                spec.candidate_zones.as_deref(),
-            )
-            .await?;
-
-            if net.candidates.is_empty() {
-                net::rollback_made(self, &effective_conn, &net.made).await;
-                return Err(Error::Cloud(format!(
-                    "aliyun-ecs: no availability zone in {region} supports {instance_type}"
+        let mut allocation_uncertain = false;
+        let outcome: Result<Vec<Resource>> = async {
+            Self::validate_family_runtime(spec)?;
+            // Alibaba Cloud truncates an oversized `UserData` at `RunInstances` instead
+            // of rejecting it, which would boot a VM with a half-written first-boot
+            // script. Fail before any cloud call so the caller can shrink the payload.
+            if spec.user_data.len() > ALIYUN_MAX_USER_DATA_BYTES {
+                return Err(Error::InvalidArgument(format!(
+                    "aliyun-ecs: UserData is {} bytes, over the {} byte limit",
+                    spec.user_data.len(),
+                    ALIYUN_MAX_USER_DATA_BYTES
                 )));
             }
+            let owner = spec
+                .tags
+                .get(tag::OWNER)
+                .cloned()
+                .filter(|o| !o.is_empty())
+                .ok_or_else(|| {
+                    Error::InvalidArgument("aliyun-ecs: missing cua-owner tag".into())
+                })?;
 
-            let host_name = sanitize_hostname_for_family(&spec.name, &spec.family);
-            let auto_release = (spec.ttl_secs > 0).then(|| {
-                model::rfc3339((model::now() + spec.ttl_secs.max(1860)).div_ceil(60) * 60)
-            });
-            let user_data_b64 = (!spec.user_data.is_empty()).then(|| {
-                base64::engine::general_purpose::STANDARD.encode(spec.user_data.as_bytes())
-            });
-            // Alibaba Cloud Windows images support only IMDSv1 (`ImdsSupport: "v1"`),
-            // so `HttpTokens=required` blocks `vminit` (`INSTANCE_metaservernotavailable`);
-            // Windows instances attach zero RAM instance role.
-            let http_tokens = if spec.family == "windows" {
-                "optional"
-            } else {
-                "required"
-            };
+            let region = spec.region_or(conn).to_string();
+            let mut effective_conn = conn.clone();
+            if !region.is_empty() && effective_conn.region != region {
+                effective_conn.region = region.clone();
+            }
 
-            let mut tried = Vec::new();
-            for (idx, cand) in net.candidates.iter().enumerate() {
-                let (vswitch_id, made_vsw) = match &cand.vswitch_id {
-                    Some(id) => (id.clone(), None),
-                    None => match net::ensure_vswitch_for_zone(
-                        self,
-                        &effective_conn,
-                        &region,
-                        &owner,
-                        &net.vpc_id,
-                        &cand.zone_id,
-                        &self.net_locks,
-                    )
-                    .await
+            // Pin credentials and verify STS account identity once before network setup
+            // and RunInstances so credentials cannot drift mid-provision.
+            let uncertain_ref = &mut allocation_uncertain;
+            self.with_verified_account(conn, None, |verified_account| async move {
+                let mut resolved_spec;
+                let spec = if spec.prepared {
+                    validate_disk_gb(spec.disk_gb)?;
+                    spec
+                } else {
+                    let prep = self.prepare_provision(conn, spec).await?;
+                    resolved_spec = spec.clone();
+                    prep.apply_to(&mut resolved_spec);
+                    &resolved_spec
+                };
+
+                let instance_type = spec.machine_type.trim().to_string();
+                let (disk_gb, disk_category) = system_disk_for(spec);
+                let image_id = spec
+                    .cloud_image_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| {
+                        Error::Cloud("aliyun-ecs: missing resolved Cloud Image ID".into())
+                    })?
+                    .to_string();
+
+                let profile_hint = self.profile_hint(conn);
+                let ecs_ep = self.ecs_endpoint(&region);
+
+                let net_cfg = NetworkConfig::from_connection(&effective_conn)?;
+                let net = net::prepare_network_with_stock(
+                    self,
+                    &effective_conn,
+                    &region,
+                    &owner,
+                    &instance_type,
+                    &net_cfg,
+                    &self.net_locks,
+                    spec.candidate_zones.as_deref(),
+                )
+                .await?;
+
+                if net.candidates.is_empty() {
+                    net::rollback_made(self, &effective_conn, &net.made).await;
+                    return Err(Error::Cloud(format!(
+                        "aliyun-ecs: no availability zone in {region} supports {instance_type}"
+                    )));
+                }
+
+                let host_name = sanitize_hostname_for_family(&spec.name, &spec.family);
+                let auto_release = (spec.ttl_secs > 0).then(|| {
+                    model::rfc3339((model::now() + spec.ttl_secs.max(1860)).div_ceil(60) * 60)
+                });
+                let user_data_b64 = (!spec.user_data.is_empty()).then(|| {
+                    base64::engine::general_purpose::STANDARD.encode(spec.user_data.as_bytes())
+                });
+                // Alibaba Cloud Windows images support only IMDSv1 (`ImdsSupport: "v1"`),
+                // so `HttpTokens=required` blocks `vminit` (`INSTANCE_metaservernotavailable`);
+                // Windows instances attach zero RAM instance role.
+                let http_tokens = if spec.family == "windows" {
+                    "optional"
+                } else {
+                    "required"
+                };
+
+                let mut tried = Vec::new();
+                for (idx, cand) in net.candidates.iter().enumerate() {
+                    let (vswitch_id, made_vsw) = match &cand.vswitch_id {
+                        Some(id) => (id.clone(), None),
+                        None => match net::ensure_vswitch_for_zone(
+                            self,
+                            &effective_conn,
+                            &region,
+                            &owner,
+                            &net.vpc_id,
+                            &cand.zone_id,
+                            &self.net_locks,
+                        )
+                        .await
+                        {
+                            Ok(v) => v,
+                            Err(e) => {
+                                net::rollback_made(self, &effective_conn, &net.made).await;
+                                return Err(e);
+                            }
+                        },
+                    };
+
+                    let client_token = if idx == 0 {
+                        spec.name.clone()
+                    } else {
+                        format!("{}-z{idx}", spec.name)
+                    };
+
+                    let mut params = vec![
+                        ("RegionId".into(), region.clone()),
+                        ("VSwitchId".into(), vswitch_id.clone()),
+                        ("SecurityGroupId".into(), net.security_group_id.clone()),
+                        ("ImageId".into(), image_id.clone()),
+                        ("InstanceType".into(), instance_type.clone()),
+                        ("Amount".into(), "1".into()),
+                        ("MinAmount".into(), "1".into()),
+                        ("InstanceName".into(), spec.name.clone()),
+                        ("HostName".into(), host_name.clone()),
+                        ("InstanceChargeType".into(), "PostPaid".into()),
+                        ("StoppedMode".into(), "StopCharging".into()),
+                        ("DeletionProtection".into(), "false".into()),
+                        ("HttpEndpoint".into(), "enabled".into()),
+                        ("HttpTokens".into(), http_tokens.into()),
+                        ("SystemDisk.Category".into(), disk_category.into()),
+                        ("SystemDisk.Size".into(), disk_gb.to_string()),
+                        ("ClientToken".into(), client_token),
+                    ];
+                    if !cand.zone_id.is_empty() {
+                        params.push(("ZoneId".into(), cand.zone_id.clone()));
+                    }
+                    if net.public_ip_mbps > 0 {
+                        params.push(("InternetChargeType".into(), "PayByTraffic".into()));
+                        params.push((
+                            "InternetMaxBandwidthOut".into(),
+                            net.public_ip_mbps.to_string(),
+                        ));
+                    } else {
+                        params.push(("InternetMaxBandwidthOut".into(), "0".into()));
+                    }
+                    if let Some(ref release) = auto_release {
+                        params.push(("AutoReleaseTime".into(), release.clone()));
+                    }
+                    if let Some(pw) = spec.desktop_password.as_deref().filter(|p| !p.is_empty()) {
+                        params.push(("Password".into(), pw.into()));
+                    }
+                    if let Some(ref ud) = user_data_b64 {
+                        params.push(("UserData".into(), ud.clone()));
+                    }
+                    params.extend(net::tag_params(&spec.tags));
+
+                    *uncertain_ref = true;
+                    match self
+                        .call_raw(
+                            &ecs_ep,
+                            "POST",
+                            "RunInstances",
+                            ECS_API_VERSION,
+                            &params,
+                            profile_hint,
+                        )
+                        .await
                     {
-                        Ok(v) => v,
+                        Ok((status, body)) if status.is_success() => {
+                            let ApiBody::Json(v) = body else {
+                                if let Some(ref vsw) = made_vsw {
+                                    let _ = net::delete_part_owned(
+                                        self,
+                                        &effective_conn,
+                                        vsw,
+                                        Some(&owner),
+                                    )
+                                    .await;
+                                }
+                                net::rollback_made(self, &effective_conn, &net.made).await;
+                                return Err(cloud_err(
+                                    "aliyun-ecs",
+                                    "RunInstances",
+                                    "unexpected non-JSON response",
+                                ));
+                            };
+                            let Some(inst_id) = v["InstanceIdSets"]["InstanceIdSet"]
+                                .as_array()
+                                .and_then(|a| a.first())
+                                .and_then(|x| x.as_str())
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                            else {
+                                if let Some(ref vsw) = made_vsw {
+                                    let _ = net::delete_part_owned(
+                                        self,
+                                        &effective_conn,
+                                        vsw,
+                                        Some(&owner),
+                                    )
+                                    .await;
+                                }
+                                net::rollback_made(self, &effective_conn, &net.made).await;
+                                return Err(cloud_err(
+                                    "aliyun-ecs",
+                                    "RunInstances",
+                                    "RunInstances returned no InstanceId",
+                                ));
+                            };
+
+                            let mut r = Resource {
+                                provider: "aliyun-ecs".into(),
+                                id: inst_id.to_string(),
+                                resource_type: "instance".into(),
+                                name: spec.name.clone(),
+                                region: region.clone(),
+                                zone: cand.zone_id.clone(),
+                                created: model::now(),
+                                expires: model::tag_expires(&spec.tags),
+                                tags: spec.tags.clone(),
+                                state: "pending".into(),
+                                ..Default::default()
+                            };
+                            // Metadata is optional because the new instance is not tracked for rollback yet.
+                            if let Ok(Some(described)) =
+                                self.describe_instance_raw(&effective_conn, &r).await
+                            {
+                                if let Some(auto_release_time) = described.cloud_auto_release {
+                                    r.extra.insert(
+                                        detail::AUTO_RELEASE_TIME.into(),
+                                        model::rfc3339(auto_release_time),
+                                    );
+                                }
+                                if let Some(cloud_image_id) = described.cloud_image_id {
+                                    r.extra
+                                        .insert(detail::CLOUD_IMAGE_ID.into(), cloud_image_id);
+                                }
+                            }
+                            r.extra
+                                .insert(model::RESOURCE_ACCOUNT.into(), verified_account.clone());
+                            r.extra.insert("machine_type".into(), instance_type);
+                            r.extra.insert("image".into(), image_id);
+                            r.extra.insert("vpc".into(), net.vpc_id);
+                            r.extra.insert("vswitch".into(), vswitch_id);
+                            r.extra
+                                .insert("security_group".into(), net.security_group_id);
+
+                            let mut out = vec![r];
+                            out.extend(net.made);
+                            if let Some(vsw) = made_vsw {
+                                out.push(vsw);
+                            }
+                            return Ok(out);
+                        }
+                        Ok((status, body)) => {
+                            if status.is_client_error() {
+                                *uncertain_ref = false;
+                            }
+                            let code = match &body {
+                                ApiBody::Json(v) => api_error_code_message(v).0.to_string(),
+                                ApiBody::Text(_) => String::new(),
+                            };
+                            let err = map_api_error("RunInstances", ECS_API_VERSION, status, &body);
+                            if let Some(ref vsw) = made_vsw {
+                                let _ = net::delete_part_owned(
+                                    self,
+                                    &effective_conn,
+                                    vsw,
+                                    Some(&owner),
+                                )
+                                .await;
+                            }
+                            if is_zone_capacity_error(&code) {
+                                tried.push(format!("{} ({vswitch_id}): {err}", cand.zone_id));
+                                continue;
+                            }
+                            net::rollback_made(self, &effective_conn, &net.made).await;
+                            return Err(err);
+                        }
                         Err(e) => {
+                            if let Some(ref vsw) = made_vsw {
+                                let _ = net::delete_part_owned(
+                                    self,
+                                    &effective_conn,
+                                    vsw,
+                                    Some(&owner),
+                                )
+                                .await;
+                            }
                             net::rollback_made(self, &effective_conn, &net.made).await;
                             return Err(e);
                         }
-                    },
-                };
-
-                let client_token = if idx == 0 {
-                    spec.name.clone()
-                } else {
-                    format!("{}-z{idx}", spec.name)
-                };
-
-                let mut params = vec![
-                    ("RegionId".into(), region.clone()),
-                    ("VSwitchId".into(), vswitch_id.clone()),
-                    ("SecurityGroupId".into(), net.security_group_id.clone()),
-                    ("ImageId".into(), image_id.clone()),
-                    ("InstanceType".into(), instance_type.clone()),
-                    ("Amount".into(), "1".into()),
-                    ("MinAmount".into(), "1".into()),
-                    ("InstanceName".into(), spec.name.clone()),
-                    ("HostName".into(), host_name.clone()),
-                    ("InstanceChargeType".into(), "PostPaid".into()),
-                    ("StoppedMode".into(), "StopCharging".into()),
-                    ("DeletionProtection".into(), "false".into()),
-                    ("HttpEndpoint".into(), "enabled".into()),
-                    ("HttpTokens".into(), http_tokens.into()),
-                    ("SystemDisk.Category".into(), disk_category.into()),
-                    ("SystemDisk.Size".into(), disk_gb.to_string()),
-                    ("ClientToken".into(), client_token),
-                ];
-                if !cand.zone_id.is_empty() {
-                    params.push(("ZoneId".into(), cand.zone_id.clone()));
-                }
-                if net.public_ip_mbps > 0 {
-                    params.push(("InternetChargeType".into(), "PayByTraffic".into()));
-                    params.push((
-                        "InternetMaxBandwidthOut".into(),
-                        net.public_ip_mbps.to_string(),
-                    ));
-                } else {
-                    params.push(("InternetMaxBandwidthOut".into(), "0".into()));
-                }
-                if let Some(ref release) = auto_release {
-                    params.push(("AutoReleaseTime".into(), release.clone()));
-                }
-                if let Some(pw) = spec.desktop_password.as_deref().filter(|p| !p.is_empty()) {
-                    params.push(("Password".into(), pw.into()));
-                }
-                if let Some(ref ud) = user_data_b64 {
-                    params.push(("UserData".into(), ud.clone()));
-                }
-                params.extend(net::tag_params(&spec.tags));
-
-                match self
-                    .call_raw(
-                        &ecs_ep,
-                        "POST",
-                        "RunInstances",
-                        ECS_API_VERSION,
-                        &params,
-                        profile_hint,
-                    )
-                    .await
-                {
-                    Ok((status, body)) if status.is_success() => {
-                        let ApiBody::Json(v) = body else {
-                            if let Some(ref vsw) = made_vsw {
-                                let _ = net::delete_part_owned(
-                                    self,
-                                    &effective_conn,
-                                    vsw,
-                                    Some(&owner),
-                                )
-                                .await;
-                            }
-                            net::rollback_made(self, &effective_conn, &net.made).await;
-                            return Err(cloud_err(
-                                "aliyun-ecs",
-                                "RunInstances",
-                                "unexpected non-JSON response",
-                            ));
-                        };
-                        let Some(inst_id) = v["InstanceIdSets"]["InstanceIdSet"]
-                            .as_array()
-                            .and_then(|a| a.first())
-                            .and_then(|x| x.as_str())
-                            .map(str::trim)
-                            .filter(|s| !s.is_empty())
-                        else {
-                            if let Some(ref vsw) = made_vsw {
-                                let _ = net::delete_part_owned(
-                                    self,
-                                    &effective_conn,
-                                    vsw,
-                                    Some(&owner),
-                                )
-                                .await;
-                            }
-                            net::rollback_made(self, &effective_conn, &net.made).await;
-                            return Err(cloud_err(
-                                "aliyun-ecs",
-                                "RunInstances",
-                                "RunInstances returned no InstanceId",
-                            ));
-                        };
-
-                        let mut r = Resource {
-                            provider: "aliyun-ecs".into(),
-                            id: inst_id.to_string(),
-                            resource_type: "instance".into(),
-                            name: spec.name.clone(),
-                            region: region.clone(),
-                            zone: cand.zone_id.clone(),
-                            created: model::now(),
-                            expires: model::tag_expires(&spec.tags),
-                            tags: spec.tags.clone(),
-                            state: "pending".into(),
-                            ..Default::default()
-                        };
-                        // Metadata is optional because the new instance is not tracked for rollback yet.
-                        if let Ok(Some(described)) =
-                            self.describe_instance_raw(&effective_conn, &r).await
-                        {
-                            if let Some(auto_release_time) = described.cloud_auto_release {
-                                r.extra.insert(
-                                    detail::AUTO_RELEASE_TIME.into(),
-                                    model::rfc3339(auto_release_time),
-                                );
-                            }
-                            if let Some(cloud_image_id) = described.cloud_image_id {
-                                r.extra
-                                    .insert(detail::CLOUD_IMAGE_ID.into(), cloud_image_id);
-                            }
-                        }
-                        if let Some(ref acc) = verified_account {
-                            r.extra.insert(model::RESOURCE_ACCOUNT.into(), acc.clone());
-                        }
-                        r.extra.insert("machine_type".into(), instance_type);
-                        r.extra.insert("image".into(), image_id);
-                        r.extra.insert("vpc".into(), net.vpc_id);
-                        r.extra.insert("vswitch".into(), vswitch_id);
-                        r.extra
-                            .insert("security_group".into(), net.security_group_id);
-
-                        let mut out = vec![r];
-                        out.extend(net.made);
-                        if let Some(vsw) = made_vsw {
-                            out.push(vsw);
-                        }
-                        return Ok(out);
-                    }
-                    Ok((status, body)) => {
-                        let code = match &body {
-                            ApiBody::Json(v) => api_error_code_message(v).0.to_string(),
-                            ApiBody::Text(_) => String::new(),
-                        };
-                        let err = map_api_error("RunInstances", ECS_API_VERSION, status, &body);
-                        if let Some(ref vsw) = made_vsw {
-                            let _ =
-                                net::delete_part_owned(self, &effective_conn, vsw, Some(&owner))
-                                    .await;
-                        }
-                        if is_zone_capacity_error(&code) {
-                            tried.push(format!("{} ({vswitch_id}): {err}", cand.zone_id));
-                            continue;
-                        }
-                        net::rollback_made(self, &effective_conn, &net.made).await;
-                        return Err(err);
-                    }
-                    Err(e) => {
-                        if let Some(ref vsw) = made_vsw {
-                            let _ =
-                                net::delete_part_owned(self, &effective_conn, vsw, Some(&owner))
-                                    .await;
-                        }
-                        net::rollback_made(self, &effective_conn, &net.made).await;
-                        return Err(e);
                     }
                 }
-            }
 
-            net::rollback_made(self, &effective_conn, &net.made).await;
-            Err(cloud_err(
-                "aliyun-ecs",
-                &format!("start a {instance_type} in {region}"),
-                format!("tried {} zones: {}", tried.len(), tried.join("; ")),
-            ))
-        })
-        .await
+                net::rollback_made(self, &effective_conn, &net.made).await;
+                Err(cloud_err(
+                    "aliyun-ecs",
+                    &format!("start a {instance_type} in {region}"),
+                    format!("tried {} zones: {}", tried.len(), tried.join("; ")),
+                ))
+            })
+            .await
+        }
+        .await;
+        if outcome.is_err() && !allocation_uncertain {
+            self.mark_unallocated_create(&spec.name);
+        } else {
+            self.clear_unallocated_create(&spec.name);
+        }
+        outcome
     }
 
     async fn describe(
@@ -891,6 +942,13 @@ impl CloudApi for AliyunEcs {
         owner: &str,
     ) -> Result<PendingVerification> {
         self.verify_pending_resource(conn, r, owner).await
+    }
+
+    fn take_unallocated_create(&self, name: &str) -> bool {
+        let mut q = self.unallocated_creates.lock().unwrap();
+        let before = q.len();
+        q.retain(|x| x != name);
+        q.len() != before
     }
 
     async fn boot_log(&self, conn: &Connection, r: &Resource) -> Result<Option<String>> {

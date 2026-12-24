@@ -19,7 +19,7 @@ use cua_sandbox_core::provider::{
 };
 use cua_sandbox_core::{Error, ServiceEndpoint, Status};
 
-use crate::api::{CloudApi, PendingVerification, Result};
+use crate::api::{CloudApi, Result};
 use crate::audit;
 use crate::bootlog;
 use crate::bootstrap::{
@@ -79,6 +79,7 @@ pub struct CloudSandboxes {
 pub(crate) fn merge_refreshed_record(rec: &Resource, fresh: Resource) -> Resource {
     let mut updated = rec.clone();
     let orig_account = rec.account_id().map(str::to_string);
+    let was_failed = rec.is_failed_create();
     if updated.id.is_empty() && !fresh.id.is_empty() {
         updated.id = fresh.id;
     }
@@ -94,11 +95,19 @@ pub(crate) fn merge_refreshed_record(rec: &Resource, fresh: Resource) -> Resourc
     if updated.machine.is_empty() && !fresh.machine.is_empty() {
         updated.machine = fresh.machine;
     }
-    updated.state = if rec.state == "failed" {
-        rec.state.clone()
+    let observed_state = fresh.state;
+    if was_failed {
+        updated.mark_failed_create();
+        updated.state = rec.state.clone();
+        if !observed_state.trim().is_empty() {
+            updated
+                .extra
+                .insert(model::CLOUD_STATE.into(), observed_state);
+        }
     } else {
-        fresh.state
-    };
+        updated.state = observed_state;
+        updated.extra.remove(model::CLOUD_STATE);
+    }
     updated.expires = fresh.expires;
     updated.tags = fresh.tags;
     updated.extra.remove(detail::AUTO_RELEASE_TIME);
@@ -301,7 +310,7 @@ impl CloudSandboxes {
     async fn rollback_delete_concrete(&self, scoped: &Connection, owner: &str, r: &Resource) {
         match self.api.delete(scoped, r, owner).await {
             Ok(()) => {
-                let _ = self.store.mark_confirmed_deleted(r);
+                let _ = self.store.mark_confirmed_deleted(r, &scoped.account);
                 let _ = self.store.forget(r);
                 self.store.audit(audit::of_resource(
                     "resource_deleted",
@@ -321,6 +330,12 @@ impl CloudSandboxes {
                 ));
                 tracing::warn!(resource = %r.id, "rollback left it for the sweeper: {e}");
                 let mut failed = r.clone();
+                failed.mark_failed_create();
+                if !failed.state.trim().is_empty() && failed.state != "failed" {
+                    failed
+                        .extra
+                        .insert(model::CLOUD_STATE.into(), failed.state.clone());
+                }
                 failed.state = "failed".into();
                 if !self.refresh_record(scoped, owner, &failed).await {
                     let _ = self.store.record(failed);
@@ -342,6 +357,7 @@ impl CloudSandboxes {
             "rollback left pending record for the sweeper: {detail}"
         );
         let mut failed = r.clone();
+        failed.mark_failed_create();
         failed.state = "failed".into();
         let _ = self.store.record(failed);
     }
@@ -350,43 +366,39 @@ impl CloudSandboxes {
     /// deleted or verified stays recorded, for the sweeper).
     async fn rollback(&self, conn: &Connection, owner: &str, made: &[Resource], machine: &str) {
         for r in made {
-            let mut scoped = conn.clone();
-            if !r.region.is_empty() && r.region != conn.region {
-                scoped.region = r.region.clone();
-                scoped.zone = r.zone.clone();
-            }
+            let scoped = crate::sweep::scoped_connection(conn, r);
             if r.id.is_empty() {
-                match self.api.verify_pending(&scoped, r, owner).await {
-                    Ok(PendingVerification::UseListing) => {
-                        if let Ok(listed) = self.api.list_owned(&scoped, owner).await
-                            && !listed.iter().any(|x| x.name == r.name)
-                        {
-                            let _ = self.store.forget(r);
-                        }
-                    }
-                    Ok(PendingVerification::Absent) => {
+                match crate::sweep::evaluate_pending(
+                    self.api.as_ref(),
+                    &scoped,
+                    r,
+                    owner,
+                    now(),
+                    true,
+                )
+                .await
+                {
+                    crate::sweep::PendingDisposition::ConfirmedAbsent => {
                         let _ = self.store.forget(r);
                     }
-                    Ok(PendingVerification::Owned(matched)) => {
-                        // Persist as `failed` before issuing async deletion so a crash
-                        // mid-delete leaves the bound record eligible for sweep cleanup.
+                    crate::sweep::PendingDisposition::InGrace => {}
+                    crate::sweep::PendingDisposition::Owned(matched) => {
+                        // Persist cleanup intent before issuing async deletion so a crash
+                        // mid-delete leaves the bound record eligible for sweep cleanup,
+                        // while preserving its observed cloud state separately.
                         let mut found = merge_refreshed_record(r, *matched);
+                        found.mark_failed_create();
+                        if !found.state.trim().is_empty() && found.state != "failed" {
+                            found
+                                .extra
+                                .insert(model::CLOUD_STATE.into(), found.state.clone());
+                        }
                         found.state = "failed".into();
                         let _ = self.store.record(found.clone());
                         self.rollback_delete_concrete(&scoped, owner, &found).await;
                     }
-                    Ok(PendingVerification::OwnershipChanged { state }) => {
-                        let detail = format!(
-                            "pending resource still exists as {state} with changed ownership tags"
-                        );
-                        self.retain_pending_rollback(r, &detail);
-                    }
-                    Ok(PendingVerification::Ambiguous(reason)) => {
+                    crate::sweep::PendingDisposition::Keep { reason, .. } => {
                         self.retain_pending_rollback(r, &reason);
-                    }
-                    Err(e) => {
-                        let detail = format!("could not verify pending resource: {e}");
-                        self.retain_pending_rollback(r, &detail);
                     }
                 }
                 continue;
@@ -814,7 +826,10 @@ impl cua_sandbox_core::Provider for CloudSandboxes {
         rec.extra.insert(detail::MACHINE_TYPE.into(), machine_type);
         rec.extra
             .insert(detail::USD_PER_HOUR.into(), format!("{eff_usd:.4}"));
-        if !conn.account.trim().is_empty() {
+        if rec.provider == "aliyun-ecs"
+            && rec.resource_type == "instance"
+            && !conn.account.trim().is_empty()
+        {
             rec.extra
                 .insert(model::RESOURCE_ACCOUNT.into(), conn.account.trim().into());
         }
@@ -889,6 +904,12 @@ impl cua_sandbox_core::Provider for CloudSandboxes {
                     "failed",
                     &e.to_string(),
                 ));
+                if self.api.take_unallocated_create(&rec.name) {
+                    rec.extra.insert(
+                        model::CREATE_ALLOCATION.into(),
+                        model::ALLOCATION_UNALLOCATED.into(),
+                    );
+                }
                 self.rollback(&conn, &owner, &[rec], &machine).await;
                 return Err(e);
             }
@@ -903,7 +924,11 @@ impl cua_sandbox_core::Provider for CloudSandboxes {
             } else {
                 r
             };
-            if !conn.account.trim().is_empty() && !r.extra.contains_key(model::RESOURCE_ACCOUNT) {
+            if r.provider == "aliyun-ecs"
+                && r.resource_type == "instance"
+                && !conn.account.trim().is_empty()
+                && !r.extra.contains_key(model::RESOURCE_ACCOUNT)
+            {
                 r.extra
                     .insert(model::RESOURCE_ACCOUNT.into(), conn.account.trim().into());
             }
@@ -1012,12 +1037,15 @@ impl cua_sandbox_core::Provider for CloudSandboxes {
             Some(r) => (r, false),
             None => {
                 if self.api.name() == "aliyun-ecs"
-                    && self
+                    && let Some(provenance) = self
                         .store
-                        .is_confirmed_deleted(self.api.name(), id, &conn)
+                        .confirmed_deletion(self.api.name(), "instance", id, &conn)
                         .map_err(Self::io)?
                 {
-                    return Ok(());
+                    let scoped = crate::sweep::scoped_connection(&conn, &provenance);
+                    if self.api.describe(&scoped, &provenance).await?.is_none() {
+                        return Ok(());
+                    }
                 }
                 // Not recorded here: only a resource verified in this owner's
                 // current region listing may be deleted. For Aliyun ECS, a miss
@@ -1063,7 +1091,9 @@ impl cua_sandbox_core::Provider for CloudSandboxes {
             ));
             return Err(e);
         }
-        self.store.mark_confirmed_deleted(&rec).map_err(Self::io)?;
+        self.store
+            .mark_confirmed_deleted(&rec, &conn.account)
+            .map_err(Self::io)?;
         self.store.forget(&rec).map_err(Self::io)?;
         self.store.audit(audit::of_resource(
             "resource_deleted",

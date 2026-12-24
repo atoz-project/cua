@@ -103,7 +103,7 @@ impl AliyunEcs {
         f: F,
     ) -> Result<T>
     where
-        F: FnOnce(Option<String>) -> Fut,
+        F: FnOnce(String) -> Fut,
         Fut: Future<Output = Result<T>>,
     {
         self.with_pinned_credentials(self.profile_hint(conn), async move {
@@ -117,7 +117,7 @@ impl AliyunEcs {
         &self,
         conn: &Connection,
         resource: Option<&Resource>,
-    ) -> Result<Option<String>> {
+    ) -> Result<String> {
         let conn_account = conn.account.trim();
         let conn_account = (!conn_account.is_empty()).then_some(conn_account);
         let rec_account = resource.and_then(Resource::account_id);
@@ -134,8 +134,8 @@ impl AliyunEcs {
                     "aliyun-ecs: resource {target} belongs to account {rec_acc}, but connection is bound to account {conn_acc}"
                 )));
             }
-            (Some(acc), _) | (None, Some(acc)) => acc,
-            (None, None) => return Ok(None),
+            (Some(acc), _) | (None, Some(acc)) => Some(acc),
+            (None, None) => None,
         };
         let profile_hint = self.profile_hint(conn);
         let identity = self
@@ -157,12 +157,14 @@ impl AliyunEcs {
                 "aliyun-ecs: sts:GetCallerIdentity returned an empty AccountId".into(),
             ));
         }
-        if actual != expected {
+        if let Some(expected) = expected
+            && actual != expected
+        {
             return Err(Error::Cloud(format!(
                 "aliyun-ecs: active credentials belong to account {actual}, expected {expected}"
             )));
         }
-        Ok(Some(actual.to_string()))
+        Ok(actual.to_string())
     }
 
     pub(super) async fn describe_instance_raw(
@@ -711,7 +713,7 @@ impl AliyunEcs {
     fn instance_resource_from_json(
         inst: &serde_json::Value,
         default_region: &str,
-        verified_account: Option<&str>,
+        verified_account: &str,
     ) -> Result<Resource> {
         let id = inst["InstanceId"].as_str().unwrap_or_default();
         if id.trim().is_empty() {
@@ -756,11 +758,38 @@ impl AliyunEcs {
                 model::rfc3339(auto_release),
             );
         }
-        if let Some(acc) = verified_account {
+        if !verified_account.trim().is_empty() {
             r.extra
-                .insert(model::RESOURCE_ACCOUNT.into(), acc.to_string());
+                .insert(model::RESOURCE_ACCOUNT.into(), verified_account.to_string());
         }
         Ok(r)
+    }
+
+    /// Parses a `DescribeInstances` page sequence, rejecting missing or
+    /// duplicate `InstanceId` rows in one place.
+    fn parse_unique_instances(
+        rows: &[serde_json::Value],
+        default_region: &str,
+        verified_account: &str,
+    ) -> Result<Vec<Resource>> {
+        let mut seen = BTreeSet::new();
+        let mut out = Vec::with_capacity(rows.len());
+        for inst in rows {
+            // Missing IDs or overlapping pages can hide a resource even when totals agree.
+            let id = inst["InstanceId"].as_str().unwrap_or_default();
+            if id.trim().is_empty() || !seen.insert(id) {
+                return Err(Error::Cloud(
+                    "aliyun-ecs: DescribeInstances returned a missing or duplicate InstanceId"
+                        .into(),
+                ));
+            }
+            out.push(Self::instance_resource_from_json(
+                inst,
+                default_region,
+                verified_account,
+            )?);
+        }
+        Ok(out)
     }
 
     pub(crate) async fn list_owned_resources(
@@ -787,6 +816,7 @@ impl AliyunEcs {
                     profile_hint,
                 )
                 .await?;
+            let parsed = Self::parse_unique_instances(&instances, &conn.region, &verified_account)?;
 
             let mut decomm_holds: BTreeMap<String, Option<String>> = BTreeMap::new();
             let mut record_hold = |id: &str, rel: Option<&str>| {
@@ -802,21 +832,7 @@ impl AliyunEcs {
             };
 
             let mut out = Vec::new();
-            let mut seen = BTreeSet::new();
-            for inst in &instances {
-                // Missing IDs or overlapping pages can hide a resource even when totals agree.
-                let id = inst["InstanceId"].as_str().unwrap_or_default();
-                if id.trim().is_empty() || !seen.insert(id) {
-                    return Err(Error::Cloud(
-                        "aliyun-ecs: DescribeInstances returned a missing or duplicate InstanceId"
-                            .into(),
-                    ));
-                }
-                let r = Self::instance_resource_from_json(
-                    inst,
-                    &conn.region,
-                    verified_account.as_deref(),
-                )?;
+            for (inst, r) in instances.iter().zip(parsed) {
                 if !model::is_ours(&r.tags, owner) {
                     continue;
                 }
@@ -848,10 +864,6 @@ impl AliyunEcs {
                         net::auto_release_hold_reason(rel_opt.as_deref()),
                     );
                 }
-                if let Some(ref acc) = verified_account {
-                    part.extra
-                        .insert(model::RESOURCE_ACCOUNT.into(), acc.clone());
-                }
             }
             out.extend(parts);
             Ok(out)
@@ -860,8 +872,9 @@ impl AliyunEcs {
     }
 
     /// Verifies an empty-ID pending ECS instance in its bound origin account
-    /// and region without filtering by `cua-owner`, so stripped ownership tags
-    /// or name collisions cannot cause false absence or broadened deletion.
+    /// and region without filtering by `cua-owner`, so stripped ownership tags,
+    /// incomplete rows, renames, or name collisions cannot cause false absence
+    /// or broadened deletion.
     pub(crate) async fn verify_pending_resource(
         &self,
         conn: &Connection,
@@ -877,15 +890,18 @@ impl AliyunEcs {
                 "pending record has no recorded origin region".into(),
             ));
         }
-        let Some(rec_account) = r.account_id() else {
-            return Ok(PendingVerification::Ambiguous(
-                "pending record has no recorded origin account".into(),
-            ));
-        };
         let conn_account = conn.account.trim();
-        if conn_account.is_empty() || conn_account != rec_account {
+        if conn_account.is_empty() {
+            return Ok(PendingVerification::Ambiguous(
+                "connection has no bound account ID".into(),
+            ));
+        }
+        let rec_account = r.account_id();
+        if let Some(rec_acc) = rec_account
+            && rec_acc != conn_account
+        {
             return Ok(PendingVerification::Ambiguous(format!(
-                "pending record belongs to account {rec_account}, outside this connection"
+                "pending record belongs to account {rec_acc}, outside this connection"
             )));
         }
         let expected_name = r.name.trim();
@@ -895,11 +911,13 @@ impl AliyunEcs {
             ));
         }
         let expected_machine = r.machine_id().map(str::to_string);
+        let has_bound_account = rec_account.is_some();
+        let unallocated = r.is_unallocated_create();
         self.with_verified_account(conn, Some(r), |verified_account| async move {
             let profile_hint = self.profile_hint(conn);
             let ep = self.ecs_endpoint(region);
 
-            let by_name = self
+            let by_name_raw = self
                 .paginated_page_number(
                     &ep,
                     "DescribeInstances",
@@ -912,26 +930,18 @@ impl AliyunEcs {
                     profile_hint,
                 )
                 .await?;
-            let mut merged: BTreeMap<String, Resource> = BTreeMap::new();
-            let mut seen_name = BTreeSet::new();
-            for inst in &by_name {
-                let id = inst["InstanceId"].as_str().unwrap_or_default();
-                if id.trim().is_empty() || !seen_name.insert(id) {
-                    return Err(Error::Cloud(
-                        "aliyun-ecs: DescribeInstances returned a missing or duplicate InstanceId"
-                            .into(),
-                    ));
+            let by_name = Self::parse_unique_instances(&by_name_raw, region, &verified_account)?;
+            for cand in &by_name {
+                if cand.name != expected_name {
+                    return Ok(PendingVerification::Ambiguous(format!(
+                        "DescribeInstances(InstanceName={expected_name}) returned {} with incomplete or mismatched name {:?}",
+                        cand.id, cand.name
+                    )));
                 }
-                let parsed = Self::instance_resource_from_json(
-                    inst,
-                    region,
-                    verified_account.as_deref(),
-                )?;
-                merged.insert(parsed.id.clone(), parsed);
             }
 
-            if let Some(ref machine) = expected_machine {
-                let by_machine = self
+            let by_machine = if let Some(ref machine) = expected_machine {
+                let raw = self
                     .paginated_page_number(
                         &ep,
                         "DescribeInstances",
@@ -945,21 +955,53 @@ impl AliyunEcs {
                         profile_hint,
                     )
                     .await?;
-                let mut seen_machine = BTreeSet::new();
-                for inst in &by_machine {
-                    let id = inst["InstanceId"].as_str().unwrap_or_default();
-                    if id.trim().is_empty() || !seen_machine.insert(id) {
-                        return Err(Error::Cloud(
-                            "aliyun-ecs: DescribeInstances returned a missing or duplicate InstanceId"
-                                .into(),
-                        ));
+                let parsed = Self::parse_unique_instances(&raw, region, &verified_account)?;
+                for cand in &parsed {
+                    if cand.machine_id() != Some(machine.as_str()) {
+                        return Ok(PendingVerification::Ambiguous(format!(
+                            "DescribeInstances(cua-machine={machine}) returned {} with incomplete or mismatched machine tag",
+                            cand.id
+                        )));
                     }
-                    let parsed = Self::instance_resource_from_json(
-                        inst,
-                        region,
-                        verified_account.as_deref(),
-                    )?;
-                    merged.entry(parsed.id.clone()).or_insert(parsed);
+                }
+                Some(parsed)
+            } else {
+                None
+            };
+
+            // Cross-check consistency between the name and machine-tag queries.
+            if let (Some(machine), Some(machine_rows)) =
+                (expected_machine.as_deref(), by_machine.as_deref())
+            {
+                let name_ids: BTreeSet<&str> = by_name.iter().map(|c| c.id.as_str()).collect();
+                let machine_ids: BTreeSet<&str> =
+                    machine_rows.iter().map(|c| c.id.as_str()).collect();
+                for cand in &by_name {
+                    if cand.machine_id() == Some(machine) && !machine_ids.contains(cand.id.as_str())
+                    {
+                        return Ok(PendingVerification::Ambiguous(format!(
+                            "inconsistent DescribeInstances results for {} across name and machine queries",
+                            cand.id
+                        )));
+                    }
+                }
+                for cand in machine_rows {
+                    if cand.name == expected_name && !name_ids.contains(cand.id.as_str()) {
+                        return Ok(PendingVerification::Ambiguous(format!(
+                            "inconsistent DescribeInstances results for {} across machine and name queries",
+                            cand.id
+                        )));
+                    }
+                }
+            }
+
+            let mut merged: BTreeMap<String, Resource> = BTreeMap::new();
+            for cand in by_name {
+                merged.insert(cand.id.clone(), cand);
+            }
+            if let Some(machine_rows) = by_machine {
+                for cand in machine_rows {
+                    merged.entry(cand.id.clone()).or_insert(cand);
                 }
             }
 
@@ -974,10 +1016,20 @@ impl AliyunEcs {
                         Some(_) if cand.name == expected_name => {
                             other_machine_name_matches.push(cand)
                         }
-                        _ => {}
+                        _ => {
+                            return Ok(PendingVerification::Ambiguous(format!(
+                                "DescribeInstances returned {} which could not be reconciled with pending record {expected_name}",
+                                cand.id
+                            )));
+                        }
                     }
                 } else if cand.name == expected_name {
                     exact_matches.push(cand);
+                } else {
+                    return Ok(PendingVerification::Ambiguous(format!(
+                        "DescribeInstances returned {} which could not be reconciled with pending record {expected_name}",
+                        cand.id
+                    )));
                 }
             }
 
@@ -1006,6 +1058,38 @@ impl AliyunEcs {
                 return Ok(PendingVerification::Ambiguous(format!(
                     "another instance with a different machine ID in {region} shares pending name {expected_name}"
                 )));
+            }
+            if !has_bound_account {
+                return Ok(PendingVerification::Ambiguous(
+                    "pending record has no recorded origin account and was not found in the active account"
+                        .into(),
+                ));
+            }
+            if !unallocated {
+                // Filtered name/machine misses alone cannot prove absence for an
+                // allocated-or-uncertain create if both the mutable name and tags
+                // changed. Verify against an unfiltered region listing.
+                let all_raw = self
+                    .paginated_page_number(
+                        &ep,
+                        "DescribeInstances",
+                        ECS_API_VERSION,
+                        &[("RegionId".into(), region.to_string())],
+                        ("Instances", "Instance"),
+                        profile_hint,
+                    )
+                    .await?;
+                let all_in_region =
+                    Self::parse_unique_instances(&all_raw, region, &verified_account)?;
+                let has_unaccounted = all_in_region.iter().any(|inst| match inst.machine_id() {
+                    None => true,
+                    Some(m) => expected_machine.as_deref() == Some(m),
+                });
+                if has_unaccounted {
+                    return Ok(PendingVerification::Ambiguous(format!(
+                        "filtered name/machine queries missed in {region}, but unverified instance(s) still exist"
+                    )));
+                }
             }
             Ok(PendingVerification::Absent)
         })

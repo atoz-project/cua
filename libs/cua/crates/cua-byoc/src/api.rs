@@ -388,6 +388,7 @@ pub trait CloudApi: Send + Sync + 'static {
 
     /// Verifies an empty-ID pending resource in its bound origin scope without
     /// treating an owner-filtered listing miss as confirmed absence.
+    #[doc(hidden)]
     async fn verify_pending(
         &self,
         _conn: &Connection,
@@ -395,6 +396,13 @@ pub trait CloudApi: Send + Sync + 'static {
         _owner: &str,
     ) -> Result<PendingVerification> {
         Ok(PendingVerification::UseListing)
+    }
+
+    /// Consumes whether a failed create named `name` was explicitly refused
+    /// before or without allocating a cloud resource.
+    #[doc(hidden)]
+    fn take_unallocated_create(&self, _name: &str) -> bool {
+        false
     }
 
     /// What it supplies to the elastic pool, how it bills, where and its

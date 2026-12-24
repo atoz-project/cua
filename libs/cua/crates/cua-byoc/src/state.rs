@@ -56,6 +56,8 @@ const MAX_CONFIRMED_DELETED: usize = 256;
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 struct ConfirmedDeletion {
     provider: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    resource_type: String,
     id: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     region: String,
@@ -464,8 +466,11 @@ impl Store {
                 }
             }
             if !r.id.is_empty() {
-                s.confirmed_deleted
-                    .retain(|d| !(d.provider == r.provider && d.id == r.id));
+                s.confirmed_deleted.retain(|d| {
+                    !(d.provider == r.provider
+                        && (d.resource_type.is_empty() || d.resource_type == r.resource_type)
+                        && d.id == r.id)
+                });
             }
             s.resources.retain(|x| !x.same_identity(&r));
             s.resources.push(r);
@@ -474,47 +479,131 @@ impl Store {
         Ok(())
     }
 
-    /// Records that `r` was credibly confirmed deleted or absent in the cloud.
-    pub(crate) fn mark_confirmed_deleted(&self, r: &Resource) -> std::io::Result<()> {
-        if r.id.trim().is_empty() {
+    fn referenced_sandbox_targets(&self) -> std::collections::BTreeSet<(String, String)> {
+        let mut out = std::collections::BTreeSet::new();
+        let Some(home) = self.home() else {
+            return out;
+        };
+        let state_store = cua_sandbox_core::state::StateStore::new(home.join("sandboxes"));
+        for s in state_store.list_all() {
+            let cua_sandbox_core::state::SandboxState::Local(l) = s else {
+                continue;
+            };
+            if let (Some(provider), Some(id)) = (
+                l.extra.get("contrib_provider").and_then(|v| v.as_str()),
+                l.extra.get("contrib_id").and_then(|v| v.as_str()),
+            ) && !provider.is_empty()
+                && !id.is_empty()
+            {
+                out.insert((provider.to_string(), id.to_string()));
+            }
+        }
+        out
+    }
+
+    /// Records provenance for an Aliyun ECS instance credibly confirmed deleted
+    /// or absent in a verified account scope. Entries referenced by an existing
+    /// local sandbox state file are pinned until that sandbox is cleaned up;
+    /// unpinned entries are bounded per provider.
+    pub(crate) fn mark_confirmed_deleted(
+        &self,
+        r: &Resource,
+        verified_account: &str,
+    ) -> std::io::Result<()> {
+        if r.provider != "aliyun-ecs"
+            || r.resource_type != "instance"
+            || r.id.trim().is_empty()
+            || r.region.trim().is_empty()
+        {
             return Ok(());
         }
+        let account = r.account_id().filter(|a| !a.is_empty()).or_else(|| {
+            let a = verified_account.trim();
+            (!a.is_empty()).then_some(a)
+        });
+        let Some(account) = account else {
+            return Ok(());
+        };
         let entry = ConfirmedDeletion {
             provider: r.provider.clone(),
+            resource_type: r.resource_type.clone(),
             id: r.id.clone(),
-            region: r.region.clone(),
-            account: r.account_id().unwrap_or_default().to_string(),
+            region: r.region.trim().to_string(),
+            account: account.to_string(),
             confirmed_at: crate::model::now(),
         };
+        let pinned = self.referenced_sandbox_targets();
         self.update(|s| {
-            s.confirmed_deleted
-                .retain(|d| !(d.provider == entry.provider && d.id == entry.id));
+            s.confirmed_deleted.retain(|d| {
+                !(d.provider == entry.provider
+                    && (d.resource_type.is_empty() || d.resource_type == entry.resource_type)
+                    && d.id == entry.id)
+            });
             s.confirmed_deleted.push(entry);
-            if s.confirmed_deleted.len() > MAX_CONFIRMED_DELETED {
-                let drop_count = s.confirmed_deleted.len() - MAX_CONFIRMED_DELETED;
-                s.confirmed_deleted.drain(..drop_count);
+            // Bound unpinned entries per provider while keeping entries that
+            // still have a local sandbox state file awaiting cleanup.
+            let mut unpinned_per_provider: std::collections::BTreeMap<String, usize> =
+                std::collections::BTreeMap::new();
+            let mut keep_flags = vec![false; s.confirmed_deleted.len()];
+            for (idx, d) in s.confirmed_deleted.iter().enumerate().rev() {
+                let is_pinned = pinned.contains(&(d.provider.clone(), d.id.clone()));
+                if is_pinned {
+                    keep_flags[idx] = true;
+                } else {
+                    let count = unpinned_per_provider.entry(d.provider.clone()).or_default();
+                    if *count < MAX_CONFIRMED_DELETED {
+                        *count += 1;
+                        keep_flags[idx] = true;
+                    }
+                }
             }
+            let mut idx = 0;
+            s.confirmed_deleted.retain(|_| {
+                let keep = keep_flags[idx];
+                idx += 1;
+                keep
+            });
         })
     }
 
-    /// Whether `(provider, id)` was previously confirmed deleted/absent in the
-    /// bound account scope.
-    pub(crate) fn is_confirmed_deleted(
+    /// Returns a provenance [`Resource`] if `(provider, resource_type, id)` was
+    /// previously confirmed deleted/absent in the connection's exact bound
+    /// account scope (never matching empty accounts, other types, or other
+    /// providers).
+    pub(crate) fn confirmed_deletion(
         &self,
         provider: &str,
+        resource_type: &str,
         id: &str,
         conn: &Connection,
-    ) -> std::io::Result<bool> {
-        if id.trim().is_empty() {
-            return Ok(false);
+    ) -> std::io::Result<Option<Resource>> {
+        let id = id.trim();
+        let conn_acc = conn.account.trim();
+        if id.is_empty() || conn_acc.is_empty() || resource_type.is_empty() {
+            return Ok(None);
         }
         let _g = self.lock.lock().expect("cloud state lock");
         let s = self.read()?;
-        let conn_acc = conn.account.trim();
-        Ok(s.confirmed_deleted.iter().any(|d| {
+        let found = s.confirmed_deleted.iter().rev().find(|d| {
             d.provider == provider
+                && !d.resource_type.is_empty()
+                && d.resource_type == resource_type
                 && d.id == id
-                && (d.account.is_empty() || (!conn_acc.is_empty() && d.account == conn_acc))
+                && !d.account.is_empty()
+                && d.account == conn_acc
+                && !d.region.trim().is_empty()
+        });
+        Ok(found.map(|d| {
+            let mut r = Resource {
+                provider: d.provider.clone(),
+                resource_type: d.resource_type.clone(),
+                id: d.id.clone(),
+                region: d.region.clone(),
+                ..Default::default()
+            };
+            r.extra
+                .insert(crate::model::RESOURCE_ACCOUNT.into(), d.account.clone());
+            r
         }))
     }
 
@@ -527,15 +616,24 @@ impl Store {
     }
 
     fn forget_quietly(&self, r: &Resource) -> std::io::Result<()> {
+        let is_concrete_aliyun_instance =
+            r.provider == "aliyun-ecs" && r.resource_type == "instance" && !r.id.is_empty();
+        let matches = |x: &Resource| {
+            if is_concrete_aliyun_instance && x.id.is_empty() {
+                false
+            } else {
+                x.same_identity(r)
+            }
+        };
         self.update(|s| {
             let t = crate::model::now();
             let gone: Vec<Resource> = s
                 .resources
                 .iter()
-                .filter(|x| x.same_identity(r))
+                .filter(|x| matches(x))
                 .cloned()
                 .collect();
-            s.resources.retain(|x| !x.same_identity(r));
+            s.resources.retain(|x| !matches(x));
             for g in gone.iter().filter(|g| !g.pending()) {
                 // Its run, for `cloud_cost` (a record, not a gate).
                 if let Some(u) = crate::usage::Usage::of(g, t)
