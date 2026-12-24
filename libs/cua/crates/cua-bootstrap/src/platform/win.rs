@@ -50,10 +50,9 @@ use windows_sys::Win32::Security::{
     TokenGroups, TokenLinkedToken, TokenUser,
 };
 use windows_sys::Win32::Storage::FileSystem::{
-    BY_HANDLE_FILE_INFORMATION, CreateDirectoryW, CreateFileW, FILE_ATTRIBUTE_DIRECTORY,
-    FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
-    FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, GetFileInformationByHandle,
-    OPEN_EXISTING, READ_CONTROL, WRITE_DAC,
+    BY_HANDLE_FILE_INFORMATION, CreateDirectoryW, CreateFileW, FILE_ATTRIBUTE_REPARSE_POINT,
+    FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_DELETE, FILE_SHARE_READ,
+    FILE_SHARE_WRITE, GetFileInformationByHandle, OPEN_EXISTING, READ_CONTROL, WRITE_DAC,
 };
 use windows_sys::Win32::Storage::Packaging::Appx::GetPackageFullName;
 use windows_sys::Win32::System::Diagnostics::ToolHelp::{
@@ -81,14 +80,16 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindow
 use crate::engine::SystemOps;
 use crate::ops::{BootstrapPaths, LiveSpacesdProcess, ProcessIdentity, SpacesdInvocation};
 use crate::platform::{
-    WIN_STATUS_BUFFER_TOO_SMALL, WIN_STATUS_INFO_LENGTH_MISMATCH, WinCmdlineQuery, WinSpacesdProbe,
-    classify_win_cmdline_error_status, classify_win_pid_query_failure, classify_win_spacesd_probe,
+    WIN_ERROR_SHUTDOWN_IS_SCHEDULED, WIN_STATUS_BUFFER_TOO_SMALL, WIN_STATUS_INFO_LENGTH_MISMATCH,
+    WinCmdlineQuery, WinSessionLookup, WinSpacesdProbe, classify_win_cmdline_error_status,
+    classify_win_pid_query_failure, classify_win_session_lookup, classify_win_shutdown_now_exit,
+    classify_win_spacesd_probe,
 };
 use crate::session::{
     EXPECTED_SESSION_ACCOUNT, ExplorerCandidate, ForegroundDesktopInfo, LOCAL_ADMIN_SID,
     LocalSessionContract, SessionProbe, SessionProbeOutcome, SessionProcessInfo, SetupState,
     VerifiedSession, WinlogonHint, WtsSessionInfo, WtsSessionState, is_setup_check_exe,
-    is_valid_local_sandbox_sid, is_valid_user_sid, select_interactive_session,
+    is_valid_local_sandbox_sid, select_interactive_session,
 };
 use crate::state::write_bytes_atomic;
 use crate::tasks::{
@@ -100,7 +101,6 @@ const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
 const SE_GROUP_ENABLED: u32 = 0x0000_0004;
 const SE_GROUP_USE_FOR_DENY_ONLY: u32 = 0x0000_0010;
-const ERROR_SHUTDOWN_IS_SCHEDULED: i32 = 1190;
 const PROCESS_BASIC_INFORMATION_CLASS: u32 = 0;
 const PROCESS_COMMAND_LINE_INFORMATION: u32 = 60;
 
@@ -241,16 +241,19 @@ impl SystemOps for WindowsPlatform {
             if !seen_pids.insert(proc.pid) {
                 continue;
             }
-            let sid = match process_session_id(proc.pid) {
-                Some(sid) if sid < 1 => continue,
-                Some(sid) => sid,
-                None => {
-                    let err = std::io::Error::last_os_error().raw_os_error().unwrap_or(0) as u32;
-                    if let Some(placeholder) = classify_win_pid_query_failure(proc.pid, 0, err) {
-                        found.push(placeholder);
-                    }
+            let session_id = process_session_id(proc.pid);
+            let err = if session_id.is_none() {
+                std::io::Error::last_os_error().raw_os_error().unwrap_or(0) as u32
+            } else {
+                0
+            };
+            let sid = match classify_win_session_lookup(proc.pid, session_id, err) {
+                WinSessionLookup::Inspect(sid) => sid,
+                WinSessionLookup::Placeholder(placeholder) => {
+                    found.push(placeholder);
                     continue;
                 }
+                WinSessionLookup::Exited => continue,
             };
             let snapshot_parent_pid = (proc.parent_pid != 0).then_some(proc.parent_pid);
             if let Some(info) = inspect_live_spacesd_process(proc.pid, snapshot_parent_pid, sid) {
@@ -273,7 +276,7 @@ impl SystemOps for WindowsPlatform {
         log_dir: &Path,
         user_sid: &str,
     ) -> Result<(), String> {
-        if !is_valid_user_sid(user_sid) {
+        if !is_valid_local_sandbox_sid(user_sid) {
             return Err("invalid_user_sid_for_acl".into());
         }
         // Root `C:\ProgramData\cua`: SYSTEM+Admins Full (inherited by bootstrap/expires),
@@ -430,7 +433,7 @@ impl SystemOps for WindowsPlatform {
                 "cua: sandbox TTL reached",
             ],
         )?;
-        if code == 0 || code == ERROR_SHUTDOWN_IS_SCHEDULED {
+        if code == 0 || code == WIN_ERROR_SHUTDOWN_IS_SCHEDULED {
             Ok(())
         } else {
             Err(format!("shutdown_schedule_exit_{code}"))
@@ -454,11 +457,7 @@ impl SystemOps for WindowsPlatform {
             &shutdown,
             &["/s", "/t", "0", "/f", "/c", "cua: sandbox TTL reached"],
         )?;
-        if code == 0 || code == ERROR_SHUTDOWN_IS_SCHEDULED {
-            Ok(())
-        } else {
-            Err(format!("shutdown_now_exit_{code}"))
-        }
+        classify_win_shutdown_now_exit(code)
     }
 }
 
@@ -1527,8 +1526,6 @@ fn lock_existing_path_by_handle(path: &Path, sddl: &str) -> Result<(), String> {
             return Err(format!("set_security_info_failed_{set_rc}"));
         }
 
-        // If directory, check children aren't reparse points either when locking.
-        let _is_dir = (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
         Ok(())
     }
 }

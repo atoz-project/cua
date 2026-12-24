@@ -309,6 +309,113 @@ fn expire_check_triggers_shutdown_only_at_or_past_deadline() {
     assert!(sys.shutdown_called.load(Ordering::Relaxed));
 }
 
+#[test]
+fn expire_check_propagates_scheduled_shutdown_error_and_refuses_symlinked_expires() {
+    struct FailingShutdownSys {
+        calls: AtomicU32,
+        err: String,
+    }
+    impl SystemOps for FailingShutdownSys {
+        fn current_pid(&self) -> u32 {
+            std::process::id()
+        }
+        fn current_user_sid(&self) -> Result<String, String> {
+            Ok(USER_SID.into())
+        }
+        fn is_pid_alive(&self, _pid: u32) -> bool {
+            false
+        }
+        fn list_live_spacesd_processes(&self) -> Vec<LiveSpacesdProcess> {
+            Vec::new()
+        }
+        fn ensure_secure_dir_system_only(&self, _path: &Path) -> Result<(), String> {
+            Ok(())
+        }
+        fn ensure_secure_spacesd_dirs(
+            &self,
+            _: &Path,
+            _: &Path,
+            _: &Path,
+            _: &str,
+        ) -> Result<(), String> {
+            Ok(())
+        }
+        fn lock_system_only_file(&self, _path: &Path) -> Result<(), String> {
+            Ok(())
+        }
+        fn apply_desktop_policy(&self) -> Result<(), String> {
+            Ok(())
+        }
+        fn register_tasks(
+            &self,
+            _: &BootstrapPaths,
+            _: &VerifiedSession,
+            _: u64,
+        ) -> Result<(), String> {
+            Ok(())
+        }
+        fn start_spacesd_task(&self) -> Result<(), String> {
+            Ok(())
+        }
+        fn spawn_spacesd_detached(
+            &self,
+            _: &SpacesdInvocation,
+            _: u32,
+            _: &str,
+        ) -> Result<ProcessIdentity, String> {
+            Err("unused".into())
+        }
+        fn schedule_ttl_shutdown(&self, _delay_secs: u64) -> Result<(), String> {
+            Ok(())
+        }
+        fn run_tscon(&self, _session_id: u32) -> Result<(), String> {
+            Ok(())
+        }
+        fn shutdown_now(&self) -> Result<(), String> {
+            self.calls.fetch_add(1, Ordering::Relaxed);
+            Err(self.err.clone())
+        }
+    }
+
+    // 1. When shutdown_now fails (e.g. ERROR_SHUTDOWN_IS_SCHEDULED 1190), expire-check
+    //    must log the failure and return Err rather than falsely succeeding.
+    let dir = tempfile::tempdir().unwrap();
+    let paths = BootstrapPaths::under_root(dir.path());
+    std::fs::create_dir_all(paths.expires_file.parent().unwrap()).unwrap();
+    std::fs::write(&paths.expires_file, format!("{}\n", NOW + 60)).unwrap();
+
+    let sys = FailingShutdownSys {
+        calls: AtomicU32::new(0),
+        err: "shutdown_now_blocked_by_scheduled_shutdown_1190".into(),
+    };
+    let at_deadline = FixedClock::new(NOW + 60);
+    let err = run_expire_check(&paths, &sys, &at_deadline).unwrap_err();
+    assert_eq!(err, "shutdown_now_blocked_by_scheduled_shutdown_1190");
+    assert_eq!(sys.calls.load(Ordering::Relaxed), 1);
+    let log = std::fs::read_to_string(&paths.log_file).unwrap_or_default();
+    assert!(log.contains("event=ttl_expired"), "{log}");
+    assert!(log.contains("event=ttl_shutdown_now_failed"), "{log}");
+
+    // 2. Symlinked expires file is refused before reading or calling shutdown_now.
+    #[cfg(unix)]
+    {
+        let dir2 = tempfile::tempdir().unwrap();
+        let paths2 = BootstrapPaths::under_root(dir2.path());
+        std::fs::create_dir_all(paths2.expires_file.parent().unwrap()).unwrap();
+        let decoy = dir2.path().join("decoy-expires");
+        std::fs::write(&decoy, format!("{}\n", NOW - 10)).unwrap();
+        std::os::unix::fs::symlink(&decoy, &paths2.expires_file).unwrap();
+
+        let sys2 = FailingShutdownSys {
+            calls: AtomicU32::new(0),
+            err: "must_not_be_called".into(),
+        };
+        let err2 = run_expire_check(&paths2, &sys2, &at_deadline).unwrap_err();
+        assert!(err2.starts_with("expires_reparse:"), "{err2}");
+        assert_eq!(sys2.calls.load(Ordering::Relaxed), 0);
+    }
+}
+
 fn stage_launch_gate(
     paths: &BootstrapPaths,
     phase: BootstrapPhase,

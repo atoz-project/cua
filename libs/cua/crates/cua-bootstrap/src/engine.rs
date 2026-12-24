@@ -11,7 +11,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
-use crate::config::{Config, ConfigError, redact_url};
+use crate::config::{Config, ConfigError, MAX_ENVELOPE_JSON_BYTES, redact_url};
 use crate::imds::{Adapter, MetadataFetch, MetadataSource};
 use crate::log::MilestoneLogger;
 use crate::ops::{
@@ -21,7 +21,8 @@ use crate::ops::{
     validate_live_spacesd,
 };
 use crate::session::{
-    SessionProbe, SessionProbeOutcome, VerifiedSession, detect_blocking_setup_ui,
+    EXPECTED_SESSION_ACCOUNT, SessionProbe, SessionProbeOutcome, VerifiedSession,
+    detect_blocking_setup_ui, is_valid_local_sandbox_sid, normalize_account_name,
     select_disconnected_session,
 };
 use crate::state::{
@@ -176,9 +177,10 @@ pub trait SystemOps {
     fn current_pid(&self) -> u32;
     fn current_user_sid(&self) -> Result<String, String>;
     fn is_pid_alive(&self, pid: u32) -> bool;
-    /// Lists all live `cua-spacesd.exe` processes across interactive sessions (`SessionId >= 1`)
-    /// with full durable identity (`pid`, `creation_time_100ns`, `exe_path`, `session_id`,
-    /// `owner_sid`) and parsed `join` machine identity.
+    /// Lists all live `cua-spacesd.exe` processes across all sessions (including
+    /// Session 0 so `validate_live_spacesd` fails closed on `session_0_process`)
+    /// with full durable identity (`pid`, `creation_time_100ns`, `exe_path`,
+    /// `session_id`, `owner_sid`) and parsed `join` machine identity.
     fn list_live_spacesd_processes(&self) -> Vec<LiveSpacesdProcess>;
     /// Atomically creates/verifies `path` (and its `ProgramData\cua` root) with
     /// protected `SYSTEM` + `Administrators` ACLs, refusing junctions/reparse points
@@ -312,6 +314,47 @@ pub fn run_early(
     coordinate_handoff(&ctx, cfg)
 }
 
+/// Maximum raw stdin payload accepted by `vminit --stdin` before permanent rejection.
+pub const MAX_VMINIT_STDIN_BYTES: usize = MAX_ENVELOPE_JSON_BYTES * 2;
+
+/// Executes the `vminit --stdin` recovery/primary path from raw stdin bytes,
+/// persisting sticky `Rejected` on oversized or non-UTF-8 input identically to
+/// IMDS `PermanentError`.
+pub fn run_vminit_bytes(
+    raw_bytes: &[u8],
+    paths: &BootstrapPaths,
+    sessions: &dyn SessionProbe,
+    sys: &dyn SystemOps,
+    clock: &dyn Clock,
+    budgets: &BootstrapBudgets,
+) -> Result<BootstrapOutcome, BootstrapError> {
+    let raw_input = if raw_bytes.len() > MAX_VMINIT_STDIN_BYTES {
+        Err("vminit_stdin_too_large")
+    } else {
+        std::str::from_utf8(raw_bytes).map_err(|_| "vminit_stdin_non_utf8")
+    };
+    match raw_input {
+        Ok(s) => run_vminit(s, paths, sessions, sys, clock, budgets),
+        Err(reason) => {
+            let logger =
+                MilestoneLogger::new(paths.log_file.clone(), Entrypoint::Vminit.as_str(), true);
+            ensure_bootstrap_base_dirs(paths, sys)?;
+            let ctx = RunContext {
+                entry: Entrypoint::Vminit,
+                paths,
+                sessions,
+                sys,
+                clock,
+                budgets,
+                logger: &logger,
+            };
+            ctx.log("start", &[]);
+            let persist = record_sticky_rejection(&ctx, None, reason);
+            Err(permanent_rejection_with_persist(reason, persist))
+        }
+    }
+}
+
 /// Executes the `vminit --stdin` recovery/primary path using UserData already
 /// delivered by Alibaba Cloud `vminit`.
 pub fn run_vminit(
@@ -432,6 +475,8 @@ pub fn run_expire_check(
     sys: &dyn SystemOps,
     clock: &dyn Clock,
 ) -> Result<ExpireDecision, String> {
+    reject_if_reparse_or_symlink(&paths.expires_file)
+        .map_err(|e| format!("expires_reparse:{}", e.kind()))?;
     let decision = evaluate_expire_check(&paths.expires_file, clock.now_unix());
     if let ExpireDecision::Expired { expires } = decision {
         let logger = MilestoneLogger::new(paths.log_file.clone(), "expire-check", false);
@@ -441,7 +486,15 @@ pub fn run_expire_check(
             "ttl_expired",
             &[("expires", &expires.to_string())],
         );
-        sys.shutdown_now()?;
+        if let Err(err) = sys.shutdown_now() {
+            logger.log(
+                clock.now_unix(),
+                clock.monotonic_elapsed(),
+                "ttl_shutdown_now_failed",
+                &[("expires", &expires.to_string()), ("reason", &err)],
+            );
+            return Err(err);
+        }
     }
     Ok(decision)
 }
@@ -1625,6 +1678,43 @@ fn acquire_launcher_lock_if_present(
     }
 }
 
+struct VerifiedSessionTarget {
+    session_id: u32,
+    session_user: String,
+    session_sid: String,
+}
+
+fn resolve_known_session_target(
+    existing_state: Option<&BootstrapState>,
+    verified_session: Option<&VerifiedSession>,
+) -> Option<VerifiedSessionTarget> {
+    if let Some(vs) = verified_session {
+        return Some(VerifiedSessionTarget {
+            session_id: vs.session_id,
+            session_user: vs.username.clone(),
+            session_sid: vs.user_sid.clone(),
+        });
+    }
+    let st = existing_state?;
+    let session_id = st.session_id.filter(|&id| id >= 1)?;
+    let session_user = st
+        .session_user
+        .as_deref()
+        .map(normalize_account_name)
+        .filter(|u| u.eq_ignore_ascii_case(EXPECTED_SESSION_ACCOUNT))?
+        .to_string();
+    let session_sid = st
+        .session_sid
+        .as_deref()
+        .filter(|sid| is_valid_local_sandbox_sid(sid))?
+        .to_string();
+    Some(VerifiedSessionTarget {
+        session_id,
+        session_user,
+        session_sid,
+    })
+}
+
 /// Checks existing on-disk credentials, expiry record, launcher record, and live
 /// `cua-spacesd` processes BEFORE writing `Claimed`, overwriting secrets,
 /// registering tasks, or scheduling shutdown.
@@ -1632,14 +1722,22 @@ fn check_pre_write_conflicts(
     ctx: &RunContext<'_>,
     cfg: &Config,
     existing_state: Option<&BootstrapState>,
+    verified_session: Option<&VerifiedSession>,
 ) -> Result<Option<BootstrapOutcome>, BootstrapError> {
     let mut launcher_lock = acquire_launcher_lock_if_present(ctx)?;
     let owns_existing_state = existing_state.is_some();
+    let sticky = if owns_existing_state {
+        StickyRejection::AcquireLauncherLock
+    } else {
+        StickyRejection::None
+    };
 
     // 1. Existing machine-id file must not belong to a different instance.
-    reject_if_reparse_or_symlink(&ctx.paths.machine_id_file()).map_err(|e| {
-        BootstrapError::PermanentRejection(format!("machine_id_reparse:{}", e.kind()))
-    })?;
+    if let Err(e) = reject_if_reparse_or_symlink(&ctx.paths.machine_id_file()) {
+        let reason = format!("machine_id_reparse:{}", e.kind());
+        let persist = sticky.record(ctx, cfg, &reason, &launcher_lock);
+        return Err(permanent_rejection_with_persist(reason, persist));
+    }
     let staged_mid = match fs::read_to_string(ctx.paths.machine_id_file()) {
         Ok(s) => {
             let trimmed = s.trim().to_string();
@@ -1651,8 +1749,15 @@ fn check_pre_write_conflicts(
                         ("incoming_machine_id", &cfg.machine_id),
                     ],
                 );
-                return Err(BootstrapError::PermanentRejection(
-                    "existing_credentials_machine_id_mismatch".into(),
+                let persist = sticky.record(
+                    ctx,
+                    cfg,
+                    "existing_credentials_machine_id_mismatch",
+                    &launcher_lock,
+                );
+                return Err(permanent_rejection_with_persist(
+                    "existing_credentials_machine_id_mismatch",
+                    persist,
                 ));
             }
             Some(trimmed).filter(|t| !t.is_empty())
@@ -1667,22 +1772,30 @@ fn check_pre_write_conflicts(
     };
 
     // 2. Existing expires file must agree with cfg.expires and not be expired/corrupt.
-    reject_if_reparse_or_symlink(&ctx.paths.expires_file)
-        .map_err(|e| BootstrapError::PermanentRejection(format!("expires_reparse:{}", e.kind())))?;
+    if let Err(e) = reject_if_reparse_or_symlink(&ctx.paths.expires_file) {
+        let reason = format!("expires_reparse:{}", e.kind());
+        let persist = sticky.record(ctx, cfg, &reason, &launcher_lock);
+        return Err(permanent_rejection_with_persist(reason, persist));
+    }
     match evaluate_expire_check(&ctx.paths.expires_file, ctx.clock.now_unix()) {
         ExpireDecision::NoFile => {}
         ExpireDecision::NotDue { expires, .. } if expires == cfg.expires => {}
         ExpireDecision::NotDue { .. } => {
-            return Err(BootstrapError::PermanentRejection(
-                "expires_file_mismatch".into(),
+            let persist = sticky.record(ctx, cfg, "expires_file_mismatch", &launcher_lock);
+            return Err(permanent_rejection_with_persist(
+                "expires_file_mismatch",
+                persist,
             ));
         }
         ExpireDecision::Expired { .. } => {
-            return Err(BootstrapError::PermanentRejection("expired".into()));
+            let persist = sticky.record(ctx, cfg, "expired", &launcher_lock);
+            return Err(permanent_rejection_with_persist("expired", persist));
         }
         ExpireDecision::Malformed => {
-            return Err(BootstrapError::PermanentRejection(
-                "expires_file_corrupt".into(),
+            let persist = sticky.record(ctx, cfg, "expires_file_corrupt", &launcher_lock);
+            return Err(permanent_rejection_with_persist(
+                "expires_file_corrupt",
+                persist,
             ));
         }
     }
@@ -1692,21 +1805,24 @@ fn check_pre_write_conflicts(
     // `spacesd-proc.json` on the initial poll and every refresh, dropping
     // `launcher_lock` before sleeping on any `TransientHelperOverlap` so
     // `spacesd-launcher.lock` is never held across multi-second waits; if
-    // dropped, re-acquire briefly and re-verify against the retained pinned
-    // identity before committing `HandedOff`.
+    // dropped, re-acquire briefly and re-verify both `spacesd-proc.json` and
+    // live processes against the retained pinned identity before committing.
+    let mut target = resolve_known_session_target(existing_state, verified_session);
+    let expected_session_id = verified_session
+        .map(|s| s.session_id)
+        .or_else(|| existing_state.and_then(|s| s.session_id));
+    let expected_owner_sid = verified_session
+        .map(|s| s.user_sid.as_str())
+        .or_else(|| existing_state.and_then(|s| s.session_sid.as_deref()));
     let expect = CoordinatorLiveExpectation {
-        expected_session_id: existing_state.and_then(|s| s.session_id),
-        expected_owner_sid: existing_state.and_then(|s| s.session_sid.as_deref()),
+        expected_session_id,
+        expected_owner_sid,
         event_prefix: if owns_existing_state {
             "takeover"
         } else {
             "prewrite"
         },
-        sticky: if owns_existing_state {
-            StickyRejection::AcquireLauncherLock
-        } else {
-            StickyRejection::None
-        },
+        sticky,
         empty_policy: EmptySnapshotPolicy::ReturnNone,
     };
     let mut first_recorded = None;
@@ -1718,37 +1834,146 @@ fn check_pre_write_conflicts(
         &mut launcher_lock,
     )?;
 
-    let proc_info = match live_outcome {
+    let mut verified_proc = match live_outcome {
         LiveCheck::None => return Ok(None),
         LiveCheck::Exact(p) | LiveCheck::Adopted(p) => p,
     };
 
-    if launcher_lock.is_none() {
-        launcher_lock = acquire_launcher_lock_if_present(ctx)?;
-        if cfg.is_expired(ctx.clock.now_unix()) {
-            let persist = expect.sticky.record(ctx, cfg, "expired", &launcher_lock);
-            ctx.log(&format!("{}_expired", expect.event_prefix), &[]);
-            return Err(permanent_rejection_with_persist("expired", persist));
-        }
-        if let Err(err) =
-            read_validated_launcher_record(ctx, cfg, &mut first_recorded, Some(&proc_info.identity))
-        {
-            return Err(handle_coordinator_hook_error(
-                ctx,
-                cfg,
-                &expect,
-                &launcher_lock,
-                err,
-            ));
-        }
-    }
-    let _commit_lock = launcher_lock;
-
     if staged_mid.as_deref() != Some(cfg.machine_id.as_str()) {
-        return Err(BootstrapError::PermanentRejection(
-            "spacesd_running_without_staged_credentials".into(),
+        let persist = sticky.record(
+            ctx,
+            cfg,
+            "spacesd_running_without_staged_credentials",
+            &launcher_lock,
+        );
+        return Err(permanent_rejection_with_persist(
+            "spacesd_running_without_staged_credentials",
+            persist,
         ));
     }
+
+    let mut need_reverify = launcher_lock.is_none() && ctx.paths.spacesd_data_dir.is_dir();
+
+    // When adopting from absent/Claimed state (no recorded verified session yet),
+    // resolve the target interactive session without holding `spacesd-launcher.lock`,
+    // then re-verify the live process against that session & owner SID before commit.
+    let target = match target.take() {
+        Some(t) => t,
+        None => {
+            let _ = launcher_lock.take();
+            need_reverify = true;
+            let vs = wait_for_interactive_session(ctx, cfg, sticky)?;
+            VerifiedSessionTarget {
+                session_id: vs.session_id,
+                session_user: vs.username,
+                session_sid: vs.user_sid,
+            }
+        }
+    };
+
+    let _commit_lock = if need_reverify {
+        let recheck_start = ctx.clock.monotonic_elapsed();
+        let recheck_poll = ctx
+            .budgets
+            .spacesd_spawn_poll_interval
+            .max(Duration::from_millis(1));
+        loop {
+            let lock = acquire_launcher_lock_if_present(ctx)?;
+            if cfg.is_expired(ctx.clock.now_unix()) {
+                let persist = expect.sticky.record(ctx, cfg, "expired", &lock);
+                ctx.log(&format!("{}_expired", expect.event_prefix), &[]);
+                return Err(permanent_rejection_with_persist("expired", persist));
+            }
+            if let Err(err) = read_validated_launcher_record(
+                ctx,
+                cfg,
+                &mut first_recorded,
+                Some(&verified_proc.identity),
+            ) {
+                return Err(handle_coordinator_hook_error(ctx, cfg, &expect, &lock, err));
+            }
+            let live = ctx.sys.list_live_spacesd_processes();
+            match validate_live_spacesd(
+                &live,
+                &ctx.paths.spacesd_exe,
+                Some(target.session_id),
+                Some(&target.session_sid),
+                &cfg.machine_id,
+                &ctx.paths.spacesd_data_dir,
+                Some(&verified_proc.identity),
+            ) {
+                SpacesdMatchOutcome::ExactMatch(p) | SpacesdMatchOutcome::AdoptedValid(p) => {
+                    verified_proc = p;
+                    break lock;
+                }
+                SpacesdMatchOutcome::TransientHelperOverlap { helper_pids, .. } => {
+                    drop(lock);
+                    if cfg.is_expired(ctx.clock.now_unix()) {
+                        let persist = expect.sticky.record(ctx, cfg, "expired", &None);
+                        ctx.log(&format!("{}_expired", expect.event_prefix), &[]);
+                        return Err(permanent_rejection_with_persist("expired", persist));
+                    }
+                    let elapsed = ctx.clock.monotonic_elapsed().saturating_sub(recheck_start);
+                    if elapsed >= ctx.budgets.spacesd_spawn_wait_budget {
+                        let persist =
+                            expect
+                                .sticky
+                                .record(ctx, cfg, "multiple_spacesd_instances", &None);
+                        ctx.log(
+                            &format!("{}_multiple_spacesd", expect.event_prefix),
+                            &[("count", &(helper_pids.len() + 1).to_string())],
+                        );
+                        return Err(permanent_rejection_with_persist(
+                            "multiple_spacesd_instances",
+                            persist,
+                        ));
+                    }
+                    let rem = ctx
+                        .budgets
+                        .spacesd_spawn_wait_budget
+                        .saturating_sub(elapsed);
+                    ctx.clock.sleep(recheck_poll.min(rem));
+                }
+                SpacesdMatchOutcome::WrongIdentity { pid, reason } => {
+                    return Err(handle_coordinator_hook_error(
+                        ctx,
+                        cfg,
+                        &expect,
+                        &lock,
+                        CoordinatorHookError::WrongIdentity { pid, reason },
+                    ));
+                }
+                SpacesdMatchOutcome::MultipleInstances(pids) => {
+                    let persist =
+                        expect
+                            .sticky
+                            .record(ctx, cfg, "multiple_spacesd_instances", &lock);
+                    ctx.log(
+                        &format!("{}_multiple_spacesd", expect.event_prefix),
+                        &[("count", &pids.len().to_string())],
+                    );
+                    return Err(permanent_rejection_with_persist(
+                        "multiple_spacesd_instances",
+                        persist,
+                    ));
+                }
+                SpacesdMatchOutcome::None => {
+                    let persist =
+                        expect
+                            .sticky
+                            .record(ctx, cfg, "handed_off_spacesd_exited", &lock);
+                    ctx.log(&format!("{}_spacesd_exited", expect.event_prefix), &[]);
+                    return Err(permanent_rejection_with_persist(
+                        "handed_off_spacesd_exited",
+                        persist,
+                    ));
+                }
+            }
+        }
+    } else {
+        launcher_lock
+    };
+
     let fp = cfg.fingerprint();
     let mut reconciled = existing_state.cloned().unwrap_or(BootstrapState {
         machine_id: cfg.machine_id.clone(),
@@ -1771,10 +1996,11 @@ fn check_pre_write_conflicts(
     reconciled.phase = BootstrapPhase::HandedOff;
     reconciled.owner_entrypoint = ctx.entry;
     reconciled.owner_pid = ctx.sys.current_pid();
-    reconciled.session_id = Some(proc_info.identity.session_id);
-    reconciled.session_sid = Some(proc_info.identity.owner_sid.clone());
-    reconciled.spacesd_pid = Some(proc_info.identity.pid);
-    reconciled.spacesd_identity = Some(proc_info.identity.clone());
+    reconciled.session_id = Some(target.session_id);
+    reconciled.session_user = Some(target.session_user);
+    reconciled.session_sid = Some(target.session_sid);
+    reconciled.spacesd_pid = Some(verified_proc.identity.pid);
+    reconciled.spacesd_identity = Some(verified_proc.identity.clone());
     reconciled.takeover_reason = Some("crash_after_spacesd_start".into());
     reconciled.updated_at = ctx.clock.now_unix();
 
@@ -1795,13 +2021,13 @@ fn check_pre_write_conflicts(
                 "old_pid",
                 &existing_state.map(|s| s.owner_pid).unwrap_or(0).to_string(),
             ),
-            ("session_id", &proc_info.identity.session_id.to_string()),
-            ("spacesd_pid", &proc_info.identity.pid.to_string()),
+            ("session_id", &verified_proc.identity.session_id.to_string()),
+            ("spacesd_pid", &verified_proc.identity.pid.to_string()),
         ],
     );
     Ok(Some(BootstrapOutcome::Reused {
-        session_id: proc_info.identity.session_id,
-        spacesd_pid: proc_info.identity.pid,
+        session_id: verified_proc.identity.session_id,
+        spacesd_pid: verified_proc.identity.pid,
     }))
 }
 
@@ -1958,7 +2184,7 @@ fn coordinate_handoff(
 
     // Check existing live processes, credentials, expires, and launcher record
     // BEFORE making any side effects (never clobber valid credentials on conflict!).
-    if let Some(reused) = check_pre_write_conflicts(ctx, &cfg, existing.as_ref())? {
+    if let Some(reused) = check_pre_write_conflicts(ctx, &cfg, existing.as_ref(), None)? {
         return Ok(reused);
     }
 
@@ -1993,7 +2219,7 @@ fn coordinate_handoff(
         .map_err(|e| BootstrapError::Transient(format!("state_write_claimed:{e}")))?;
 
     // Wait for qualified active interactive desktop session (bounded, postponing on OOBE/setup UI).
-    let session = wait_for_interactive_session(ctx, &cfg)?;
+    let session = wait_for_interactive_session(ctx, &cfg, StickyRejection::AcquireLauncherLock)?;
 
     // Re-check expiry before staging or launching.
     if cfg.is_expired(ctx.clock.now_unix()) {
@@ -2002,7 +2228,7 @@ fn coordinate_handoff(
     }
 
     // Re-verify no conflicting process or credentials appeared while waiting for Session 1.
-    if let Some(reused) = check_pre_write_conflicts(ctx, &cfg, Some(&state))? {
+    if let Some(reused) = check_pre_write_conflicts(ctx, &cfg, Some(&state), Some(&session))? {
         return Ok(reused);
     }
 
@@ -2109,8 +2335,12 @@ fn acquire_lock_bounded(
                     waited = true;
                     ctx.log("lock_wait", &[]);
                 }
+                if cfg.is_expired(ctx.clock.now_unix()) {
+                    ctx.log("lock_wait_expired", &[]);
+                    return Err(BootstrapError::PermanentRejection("expired".into()));
+                }
                 let elapsed = ctx.clock.monotonic_elapsed().saturating_sub(start);
-                if elapsed >= ctx.budgets.lock_wait_budget || cfg.is_expired(ctx.clock.now_unix()) {
+                if elapsed >= ctx.budgets.lock_wait_budget {
                     return Err(BootstrapError::Transient("lock_wait_timeout".into()));
                 }
                 let rem = ctx.budgets.lock_wait_budget.saturating_sub(elapsed);
@@ -2129,6 +2359,7 @@ fn acquire_lock_bounded(
 fn wait_for_interactive_session(
     ctx: &RunContext<'_>,
     cfg: &Config,
+    sticky: StickyRejection,
 ) -> Result<VerifiedSession, BootstrapError> {
     let start = ctx.clock.monotonic_elapsed();
     let mut attempts = 0u32;
@@ -2173,8 +2404,16 @@ fn wait_for_interactive_session(
             SessionProbeOutcome::NotReady(reason) => (reason.clone(), reason),
         };
 
+        if cfg.is_expired(ctx.clock.now_unix()) {
+            ctx.log(
+                "session_probe_expired",
+                &[("attempts", &attempts.to_string()), ("reason", &log_reason)],
+            );
+            let persist = sticky.record(ctx, cfg, "expired", &None);
+            return Err(permanent_rejection_with_persist("expired", persist));
+        }
         let elapsed = ctx.clock.monotonic_elapsed().saturating_sub(start);
-        if elapsed >= ctx.budgets.session_wait_budget || cfg.is_expired(ctx.clock.now_unix()) {
+        if elapsed >= ctx.budgets.session_wait_budget {
             ctx.log(
                 "session_probe_timeout",
                 &[("attempts", &attempts.to_string()), ("reason", &log_reason)],
@@ -2334,7 +2573,7 @@ fn record_sticky_rejection(
         return Err(detail);
     }
     let wait_start = ctx.clock.monotonic_elapsed();
-    let lock_budget = ctx.budgets.lock_wait_budget.min(Duration::from_secs(5));
+    let lock_budget = ctx.budgets.lock_wait_budget;
     let _lock = loop {
         match ExclusiveFileLock::try_acquire(&ctx.paths.lock_file()) {
             Ok(Some(guard)) => break guard,
@@ -2393,17 +2632,62 @@ fn record_rejection_under_lock(
     }
 }
 
+fn can_overwrite_in_progress_with_rejection(
+    existing: &BootstrapState,
+    cfg: Option<&Config>,
+    now_unix: u64,
+) -> bool {
+    if existing.expires == 0 || now_unix >= existing.expires {
+        return true;
+    }
+    match cfg {
+        Some(c) => {
+            existing.machine_id == c.machine_id
+                && existing.config_sha256 == c.fingerprint()
+                && existing.expires == c.expires
+        }
+        None => false,
+    }
+}
+
 fn write_rejection_state(
     ctx: &RunContext<'_>,
     cfg: Option<&Config>,
     reason: &str,
 ) -> Result<(), String> {
-    // Never overwrite an already-valid `HandedOff` state or blindly clobber
-    // a corrupt/unreadable state file.
+    // Never overwrite an already-valid `HandedOff` state, an earlier `Rejected`
+    // root reason, a valid unexpired in-progress `Claimed`/`Staged` state from an
+    // external/unparsed payload, or a corrupt/unreadable state file.
     match read_state(&ctx.paths.state_file()) {
         Ok(Some(existing)) if existing.phase == BootstrapPhase::HandedOff => {
             ctx.log(
                 "rejection_preserved_existing_handoff",
+                &[("reason", reason)],
+            );
+            return Ok(());
+        }
+        Ok(Some(existing)) if existing.phase == BootstrapPhase::Rejected => {
+            ctx.log(
+                "rejection_preserved_existing_rejected",
+                &[(
+                    "prior_reason",
+                    existing.rejection_reason.as_deref().unwrap_or("unknown"),
+                )],
+            );
+            return Ok(());
+        }
+        Ok(Some(existing))
+            if matches!(
+                existing.phase,
+                BootstrapPhase::Claimed | BootstrapPhase::Staged
+            ) && !can_overwrite_in_progress_with_rejection(
+                &existing,
+                cfg,
+                ctx.clock.now_unix(),
+            ) =>
+        {
+            ctx.log(
+                "rejection_preserved_existing_in_progress",
                 &[("reason", reason)],
             );
             return Ok(());

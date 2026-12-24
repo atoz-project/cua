@@ -14,10 +14,9 @@
 use std::io::Read;
 use std::process::ExitCode;
 
-use cua_bootstrap::config::MAX_ENVELOPE_JSON_BYTES;
 use cua_bootstrap::engine::{
-    BootstrapBudgets, BootstrapError, BootstrapOutcome, SystemClock, run_early, run_expire_check,
-    run_launch_spacesd, run_tscon_recover, run_vminit,
+    BootstrapBudgets, BootstrapError, BootstrapOutcome, MAX_VMINIT_STDIN_BYTES, SystemClock,
+    run_early, run_expire_check, run_launch_spacesd, run_tscon_recover, run_vminit_bytes,
 };
 use cua_bootstrap::imds::{Adapter, AliyunImdsClient};
 use cua_bootstrap::ops::BootstrapPaths;
@@ -27,8 +26,6 @@ const EXIT_RUNTIME_ERR: u8 = 1;
 const EXIT_USAGE: u8 = 2;
 const EXIT_PERMANENT_REJECTION: u8 = 3;
 const EXIT_TRANSIENT: u8 = 4;
-
-const MAX_STDIN_BYTES: u64 = (MAX_ENVELOPE_JSON_BYTES as u64) * 2;
 
 #[cfg(windows)]
 fn native_platform() -> cua_bootstrap::platform::win::WindowsPlatform {
@@ -86,13 +83,13 @@ fn dispatch(args: &[String]) -> Result<u8, (u8, String)> {
         }
         "vminit" => {
             parse_vminit_args(&args[1..])?;
-            let raw = read_bounded_stdin()?;
+            let raw_bytes = read_bounded_stdin_bytes()?;
             let paths = BootstrapPaths::default_windows();
             let platform = native_platform();
             let clock = SystemClock::new();
             let budgets = BootstrapBudgets::default_vminit();
-            map_bootstrap_result(run_vminit(
-                &raw, &paths, &platform, &platform, &clock, &budgets,
+            map_bootstrap_result(run_vminit_bytes(
+                &raw_bytes, &paths, &platform, &platform, &clock, &budgets,
             ))
         }
         "launch-spacesd" => {
@@ -175,24 +172,13 @@ fn parse_vminit_args(rest: &[String]) -> Result<(), (u8, String)> {
     }
 }
 
-fn read_bounded_stdin() -> Result<String, (u8, String)> {
+fn read_bounded_stdin_bytes() -> Result<Vec<u8>, (u8, String)> {
     let mut buf = Vec::new();
     std::io::stdin()
-        .take(MAX_STDIN_BYTES + 1)
+        .take((MAX_VMINIT_STDIN_BYTES as u64) + 1)
         .read_to_end(&mut buf)
         .map_err(|e| (EXIT_RUNTIME_ERR, format!("stdin read failed: {}", e.kind())))?;
-    if (buf.len() as u64) > MAX_STDIN_BYTES {
-        return Err((
-            EXIT_PERMANENT_REJECTION,
-            "stdin envelope exceeds maximum allowed size".into(),
-        ));
-    }
-    String::from_utf8(buf).map_err(|_| {
-        (
-            EXIT_PERMANENT_REJECTION,
-            "stdin envelope is not valid UTF-8".into(),
-        )
-    })
+    Ok(buf)
 }
 
 fn usage() -> String {

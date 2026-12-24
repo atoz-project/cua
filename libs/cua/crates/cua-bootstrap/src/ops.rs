@@ -475,6 +475,12 @@ fn validate_single_spacesd(
             reason: "owner_sid_mismatch",
         };
     }
+    if !crate::session::is_valid_local_sandbox_sid(&cand.identity.owner_sid) {
+        return SpacesdMatchOutcome::WrongIdentity {
+            pid: cand.identity.pid,
+            reason: "invalid_owner_sid",
+        };
+    }
     match cand.join_machine_id.as_deref() {
         Some(actual) if actual == expected_machine_id => {}
         Some(_) => {
@@ -641,6 +647,9 @@ pub enum ExpireDecision {
 
 /// Evaluates whether the persisted expiry timestamp has been reached.
 pub fn evaluate_expire_check(expires_path: &Path, now_unix: u64) -> ExpireDecision {
+    if crate::state::reject_if_reparse_or_symlink(expires_path).is_err() {
+        return ExpireDecision::Malformed;
+    }
     let raw = match std::fs::read_to_string(expires_path) {
         Ok(s) => s,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return ExpireDecision::NoFile,

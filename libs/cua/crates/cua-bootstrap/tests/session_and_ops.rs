@@ -803,7 +803,7 @@ fn process_identity_validation_rejects_name_only_wrong_identity_pid_reuse_and_mu
     wrong_owner.identity.owner_sid = "S-1-5-21-1-2-3-500".into();
     assert_eq!(
         validate_live_spacesd(
-            &[wrong_owner],
+            std::slice::from_ref(&wrong_owner),
             exe,
             Some(1),
             Some(sid),
@@ -814,6 +814,24 @@ fn process_identity_validation_rejects_name_only_wrong_identity_pid_reuse_and_mu
         SpacesdMatchOutcome::WrongIdentity {
             pid: 4200,
             reason: "owner_sid_mismatch",
+        }
+    );
+    // Built-in Administrator (RID 500) and Guest (RID 501) must fail closed even
+    // when expected_owner_sid is not yet known (None).
+    assert_eq!(
+        validate_live_spacesd(&[wrong_owner], exe, None, None, "cloud-123", data, None),
+        SpacesdMatchOutcome::WrongIdentity {
+            pid: 4200,
+            reason: "invalid_owner_sid",
+        }
+    );
+    let mut guest_owner = good_proc.clone();
+    guest_owner.identity.owner_sid = "S-1-5-21-1-2-3-501".into();
+    assert_eq!(
+        validate_live_spacesd(&[guest_owner], exe, None, None, "cloud-123", data, None),
+        SpacesdMatchOutcome::WrongIdentity {
+            pid: 4200,
+            reason: "invalid_owner_sid",
         }
     );
 
@@ -1303,4 +1321,142 @@ fn windows_process_probe_classification_fails_closed_on_ambiguous_errors_and_fil
             helper_pids: vec![4205],
         }
     );
+}
+
+#[test]
+fn windows_session_0_spacesd_is_inspected_and_rejected_fail_closed() {
+    use cua_bootstrap::platform::{
+        WIN_ERROR_INVALID_PARAMETER, WinCmdlineQuery, WinSessionLookup, WinSpacesdProbe,
+        classify_win_session_lookup, classify_win_spacesd_probe,
+    };
+
+    let exe_str = r"C:\Program Files\Cua\spacesd\cua-spacesd.exe";
+    let exe = std::path::Path::new(exe_str);
+    let data = std::path::Path::new(r"C:\ProgramData\cua\spacesd\data");
+    let sid = "S-1-5-21-1-2-3-1001";
+
+    // Session 0 must be inspected rather than skipped, while gone PIDs exit cleanly
+    // and non-gone ProcessIdToSessionId errors emit fail-closed placeholders.
+    assert_eq!(
+        classify_win_session_lookup(4300, Some(0), 0),
+        WinSessionLookup::Inspect(0)
+    );
+    assert_eq!(
+        classify_win_session_lookup(4301, Some(1), 0),
+        WinSessionLookup::Inspect(1)
+    );
+    assert_eq!(
+        classify_win_session_lookup(4302, None, WIN_ERROR_INVALID_PARAMETER),
+        WinSessionLookup::Exited
+    );
+    assert!(matches!(
+        classify_win_session_lookup(4303, None, 5),
+        WinSessionLookup::Placeholder(ref p) if p.identity.pid == 4303
+    ));
+
+    let s0_proc = classify_win_spacesd_probe(WinSpacesdProbe {
+        pid: 4300,
+        session_id: 0,
+        snapshot_parent_pid: Some(500),
+        handle_parent_pid: Some(500),
+        confirmed_exited: false,
+        exe_path: Some(exe_str.into()),
+        creation_time_100ns: Some(133_800_000_000_000_100),
+        owner_sid: Some("S-1-5-18".into()),
+        cmdline: WinCmdlineQuery::Available(format!(
+            r#""{exe_str}" join --machine-id cloud-123 --data-dir "C:\ProgramData\cua\spacesd\data""#
+        )),
+    })
+    .expect("live Session 0 cua-spacesd.exe must be retained for validation");
+    assert_eq!(s0_proc.identity.session_id, 0);
+
+    // Alone (with or without expected session/owner) -> WrongIdentity("session_0_process").
+    assert_eq!(
+        validate_live_spacesd(
+            std::slice::from_ref(&s0_proc),
+            exe,
+            Some(1),
+            Some(sid),
+            "cloud-123",
+            data,
+            None,
+        ),
+        SpacesdMatchOutcome::WrongIdentity {
+            pid: 4300,
+            reason: "session_0_process",
+        }
+    );
+    assert_eq!(
+        validate_live_spacesd(
+            std::slice::from_ref(&s0_proc),
+            exe,
+            None,
+            None,
+            "cloud-123",
+            data,
+            None,
+        ),
+        SpacesdMatchOutcome::WrongIdentity {
+            pid: 4300,
+            reason: "session_0_process",
+        }
+    );
+
+    // Alongside a valid Session 1 process -> MultipleInstances (never ignored or treated as helper).
+    let s1_parent = LiveSpacesdProcess {
+        identity: ProcessIdentity {
+            pid: 4200,
+            creation_time_100ns: 133_800_000_000_000_000,
+            exe_path: exe_str.into(),
+            session_id: 1,
+            owner_sid: sid.into(),
+        },
+        parent_pid: Some(1200),
+        bare_exe_cmdline: false,
+        join_machine_id: Some("cloud-123".into()),
+        join_data_dir: Some(r"C:\ProgramData\cua\spacesd\data".into()),
+    };
+    assert_eq!(
+        validate_live_spacesd(
+            &[s1_parent.clone(), s0_proc],
+            exe,
+            Some(1),
+            Some(sid),
+            "cloud-123",
+            data,
+            Some(&s1_parent.identity),
+        ),
+        SpacesdMatchOutcome::MultipleInstances(vec![4200, 4300])
+    );
+}
+
+#[test]
+fn windows_shutdown_now_does_not_treat_scheduled_shutdown_1190_as_immediate_success() {
+    use cua_bootstrap::platform::{
+        WIN_ERROR_SHUTDOWN_IS_SCHEDULED, classify_win_shutdown_now_exit,
+    };
+
+    assert_eq!(WIN_ERROR_SHUTDOWN_IS_SCHEDULED, 1190);
+    assert_eq!(classify_win_shutdown_now_exit(0), Ok(()));
+    assert_eq!(
+        classify_win_shutdown_now_exit(WIN_ERROR_SHUTDOWN_IS_SCHEDULED),
+        Err("shutdown_now_blocked_by_scheduled_shutdown_1190".into())
+    );
+    assert_eq!(
+        classify_win_shutdown_now_exit(5),
+        Err("shutdown_now_exit_5".into())
+    );
+
+    #[cfg(unix)]
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("real-expires");
+        let link = dir.path().join("expires");
+        std::fs::write(&target, "1800000000\n").unwrap();
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        assert_eq!(
+            evaluate_expire_check(&link, 1_900_000_000),
+            ExpireDecision::Malformed
+        );
+    }
 }

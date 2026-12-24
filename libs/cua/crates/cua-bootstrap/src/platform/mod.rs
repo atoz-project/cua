@@ -32,6 +32,11 @@ pub const WIN_STATUS_INFO_LENGTH_MISMATCH: i32 = 0xC000_0004_u32 as i32;
 /// `GetExitCodeProcess` flips away from `STILL_ACTIVE`.
 pub const WIN_STATUS_PROCESS_IS_TERMINATING: i32 = 0xC000_010A_u32 as i32;
 
+/// Win32 `ERROR_SHUTDOWN_IS_SCHEDULED` (1190): a timed shutdown is already
+/// pending, so `shutdown.exe /s /t 0 /f` was rejected without initiating an
+/// immediate shutdown.
+pub const WIN_ERROR_SHUTDOWN_IS_SCHEDULED: i32 = 1190;
+
 /// Result of querying a live Windows process's command line via
 /// `NtQueryInformationProcess(ProcessCommandLineInformation)`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -86,6 +91,35 @@ pub fn inaccessible_spacesd_placeholder(pid: u32, session_id: u32) -> LiveSpaces
     }
 }
 
+/// Result of resolving a Windows `cua-spacesd.exe` process's WTS session ID.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WinSessionLookup {
+    /// Session ID resolved (including Session 0, which must still be inspected
+    /// so `validate_live_spacesd` fails closed with `session_0_process`).
+    Inspect(u32),
+    /// `ProcessIdToSessionId` failed with a non-gone OS error; emit a
+    /// fail-closed placeholder so inaccessible processes are never skipped.
+    Placeholder(LiveSpacesdProcess),
+    /// Process already exited (`ERROR_INVALID_PARAMETER`).
+    Exited,
+}
+
+/// Classifies the outcome of `ProcessIdToSessionId(pid)` for a `cua-spacesd.exe`
+/// candidate. Session 0 is never skipped.
+pub fn classify_win_session_lookup(
+    pid: u32,
+    session_id: Option<u32>,
+    os_error: u32,
+) -> WinSessionLookup {
+    match session_id {
+        Some(sid) => WinSessionLookup::Inspect(sid),
+        None => match classify_win_pid_query_failure(pid, 0, os_error) {
+            Some(placeholder) => WinSessionLookup::Placeholder(placeholder),
+            None => WinSessionLookup::Exited,
+        },
+    }
+}
+
 /// Classifies a Win32 error from `OpenProcess` or `ProcessIdToSessionId`.
 ///
 /// Only `ERROR_INVALID_PARAMETER` (PID gone) is skipped (`None`); `ERROR_ACCESS_DENIED`,
@@ -111,6 +145,24 @@ pub fn classify_win_cmdline_error_status(status: i32) -> WinCmdlineQuery {
         WinCmdlineQuery::Terminating
     } else {
         WinCmdlineQuery::Unavailable
+    }
+}
+
+/// Classifies the exit code of `shutdown.exe /s /t 0 /f` for immediate TTL expiry.
+///
+/// Only exit code `0` confirms an immediate shutdown was accepted.
+/// `ERROR_SHUTDOWN_IS_SCHEDULED` (`1190`) means a prior scheduled shutdown blocked
+/// immediate execution and must NOT be reported as `Ok(())`. We intentionally do
+/// NOT invoke `shutdown.exe /a` unconditionally because Windows provides no
+/// ownership-checked abort primitive and cancelling a system-wide pending shutdown
+/// could abort another task's shutdown.
+pub fn classify_win_shutdown_now_exit(exit_code: i32) -> Result<(), String> {
+    match exit_code {
+        0 => Ok(()),
+        WIN_ERROR_SHUTDOWN_IS_SCHEDULED => {
+            Err("shutdown_now_blocked_by_scheduled_shutdown_1190".into())
+        }
+        code => Err(format!("shutdown_now_exit_{code}")),
     }
 }
 
