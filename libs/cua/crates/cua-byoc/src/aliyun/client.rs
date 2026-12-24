@@ -356,6 +356,23 @@ pub(crate) fn is_instance_not_found(code: &str) -> bool {
     )
 }
 
+/// Both exact lookups and ownership listings may be used to confirm absence.
+pub(super) fn instance_page(response: &Value) -> Result<(&[Value], u64)> {
+    let rows = response["Instances"]["Instance"]
+        .as_array()
+        .ok_or_else(|| {
+            Error::Cloud(
+                "aliyun-ecs: DescribeInstances returned no Instances.Instance array".into(),
+            )
+        })?;
+    let total = response["TotalCount"].as_u64().ok_or_else(|| {
+        Error::Cloud(
+            "aliyun-ecs: DescribeInstances requires a nonnegative integer TotalCount".into(),
+        )
+    })?;
+    Ok((rows, total))
+}
+
 impl AliyunEcs {
     pub(crate) async fn call_raw(
         &self,
@@ -538,6 +555,7 @@ impl AliyunEcs {
         const PAGE_SIZE: usize = 50;
         const MAX_PAGES: usize = 100;
         let mut out = Vec::new();
+        let mut instance_total = None;
         for page in 1..=MAX_PAGES {
             let mut params = base_params.to_vec();
             params.push(("PageNumber".into(), page.to_string()));
@@ -545,16 +563,31 @@ impl AliyunEcs {
             let v = self
                 .call_ok(endpoint, "GET", action, version, &params, profile_hint)
                 .await?;
-            let items = v[outer_key][inner_key]
-                .as_array()
-                .cloned()
-                .unwrap_or_default();
-            let count = items.len();
-            out.extend(items);
-            let total = v["TotalCount"].as_u64().map(|n| n as usize);
-            if count == 0 || count < PAGE_SIZE || total.is_some_and(|t| out.len() >= t) {
+            let (items, total) = if action == "DescribeInstances" {
+                let (rows, total) = instance_page(&v)?;
+                if instance_total.is_some_and(|previous| previous != total) {
+                    return Err(Error::Cloud(
+                        "aliyun-ecs: DescribeInstances TotalCount changed between pages".into(),
+                    ));
+                }
+                instance_total = Some(total);
+                (rows, instance_total)
+            } else {
+                let rows = v[outer_key][inner_key]
+                    .as_array()
+                    .map_or(&[][..], Vec::as_slice);
+                (rows, v["TotalCount"].as_u64())
+            };
+            out.extend_from_slice(items);
+            if items.len() < PAGE_SIZE || total.is_some_and(|t| out.len() as u64 >= t) {
                 break;
             }
+        }
+        if instance_total.is_some_and(|total| total != out.len() as u64) {
+            return Err(Error::Cloud(format!(
+                "aliyun-ecs: DescribeInstances TotalCount does not match {} collected rows",
+                out.len()
+            )));
         }
         Ok(out)
     }

@@ -4,15 +4,15 @@
 //! Instance lifecycle operations (`describe`, `stop`, `start`, `delete`,
 //! `list_owned`, `boot_log`) for `aliyun-ecs`.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use base64::Engine as _;
 use cua_sandbox_core::Error;
 
 use super::AliyunEcs;
 use super::client::{
-    ApiBody, ECS_API_VERSION, api_error_code_message, is_instance_not_found, map_api_error,
-    state_of,
+    ApiBody, ECS_API_VERSION, api_error_code_message, instance_page, is_instance_not_found,
+    map_api_error, state_of,
 };
 use super::existing_vpc;
 use super::net;
@@ -97,13 +97,16 @@ impl AliyunEcs {
                 profile_hint,
             )
             .await?;
-        let rows = v["Instances"]["Instance"].as_array().ok_or_else(|| {
-            Error::Cloud(format!(
-                "aliyun-ecs: DescribeInstances for {} returned no Instances.Instance array",
-                r.id
-            ))
-        })?;
-        let inst = match rows.as_slice() {
+        let (rows, total) = instance_page(&v)?;
+        // An exact ID lookup fits on one page. An empty page alone cannot prove absence.
+        if total != rows.len() as u64 {
+            return Err(Error::Cloud(format!(
+                "aliyun-ecs: DescribeInstances for {} expected TotalCount to match {} rows",
+                r.id,
+                rows.len()
+            )));
+        }
+        let inst = match rows {
             [] => return Ok(None),
             [inst] if inst["InstanceId"].as_str() == Some(r.id.as_str()) => inst,
             [inst] => {
@@ -614,8 +617,17 @@ impl AliyunEcs {
         };
 
         let mut out = Vec::new();
-        for inst in instances {
-            let tags = net::tags_of(&inst);
+        let mut seen = BTreeSet::new();
+        for inst in &instances {
+            // Missing IDs or overlapping pages can hide a resource even when totals agree.
+            let id = inst["InstanceId"].as_str().unwrap_or_default();
+            if id.trim().is_empty() || !seen.insert(id) {
+                return Err(Error::Cloud(
+                    "aliyun-ecs: DescribeInstances returned a missing or duplicate InstanceId"
+                        .into(),
+                ));
+            }
+            let tags = net::tags_of(inst);
             if !model::is_ours(&tags, owner) {
                 continue;
             }
@@ -638,13 +650,9 @@ impl AliyunEcs {
                     }
                 }
             }
-            let id = inst["InstanceId"].as_str().unwrap_or_default().to_string();
-            if id.is_empty() {
-                continue;
-            }
             let mut r = Resource {
                 provider: "aliyun-ecs".into(),
-                id,
+                id: id.to_string(),
                 resource_type: "instance".into(),
                 name: inst["InstanceName"]
                     .as_str()
@@ -670,7 +678,7 @@ impl AliyunEcs {
             {
                 r.extra.insert("vswitch".into(), vsw.into());
             }
-            if let Some(auto_release) = parse_auto_release_secs(&inst) {
+            if let Some(auto_release) = parse_auto_release_secs(inst) {
                 r.extra.insert(
                     detail::AUTO_RELEASE_TIME.into(),
                     model::rfc3339(auto_release),
