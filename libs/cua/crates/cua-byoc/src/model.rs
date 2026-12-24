@@ -575,16 +575,53 @@ impl Resource {
         self.expires > 0 && now >= self.expires
     }
 
+    /// The recorded origin account ID, if present.
+    pub(crate) fn account_id(&self) -> Option<&str> {
+        self.extra
+            .get(RESOURCE_ACCOUNT)
+            .map(String::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    }
+
+    /// The stable creation machine ID from `machine` or the `cua-machine` tag.
+    pub(crate) fn machine_id(&self) -> Option<&str> {
+        let direct = self.machine.trim();
+        if !direct.is_empty() {
+            return Some(direct);
+        }
+        self.tags
+            .get(tag::MACHINE)
+            .map(String::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    }
+
     /// Whether `self` and `other` refer to the same cloud resource: same
     /// provider and type, and the same cloud id (or, while one is pending,
-    /// the same name).
+    /// the same name without conflicting region, account, or machine id).
     pub fn same_identity(&self, other: &Self) -> bool {
         self.provider == other.provider
             && self.resource_type == other.resource_type
             && if !self.id.is_empty() && !other.id.is_empty() {
                 self.id == other.id
             } else {
-                !self.name.is_empty() && self.name == other.name
+                let region_ok = self.region.trim().is_empty()
+                    || other.region.trim().is_empty()
+                    || self.region.trim() == other.region.trim();
+                let account_ok = match (self.account_id(), other.account_id()) {
+                    (Some(a), Some(b)) => a == b,
+                    _ => true,
+                };
+                let machine_ok = match (self.machine_id(), other.machine_id()) {
+                    (Some(a), Some(b)) => a == b,
+                    _ => true,
+                };
+                !self.name.is_empty()
+                    && self.name == other.name
+                    && region_ok
+                    && account_ok
+                    && machine_ok
             }
     }
 

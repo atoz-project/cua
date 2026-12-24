@@ -5,6 +5,7 @@
 //! `list_owned`, `boot_log`) for `aliyun-ecs`.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::future::Future;
 
 use base64::Engine as _;
 use cua_sandbox_core::Error;
@@ -16,7 +17,7 @@ use super::client::{
 };
 use super::existing_vpc;
 use super::net;
-use crate::api::{Result, SweepDelete};
+use crate::api::{PendingVerification, Result, SweepDelete};
 use crate::model::{self, Connection, Resource, tag};
 use crate::provider::detail;
 
@@ -29,6 +30,16 @@ fn is_permission_denied(code: &str) -> bool {
     )
 }
 
+pub(crate) fn require_non_empty_id(r: &Resource, verb: &str) -> Result<()> {
+    if r.id.trim().is_empty() {
+        return Err(Error::InvalidArgument(format!(
+            "aliyun-ecs: {verb} requires one non-empty {} ID",
+            r.resource_type
+        )));
+    }
+    Ok(())
+}
+
 pub(crate) fn effective_region<'a>(conn: &'a Connection, r: &'a Resource) -> &'a str {
     if r.region.trim().is_empty() {
         conn.region.trim()
@@ -37,12 +48,17 @@ pub(crate) fn effective_region<'a>(conn: &'a Connection, r: &'a Resource) -> &'a
     }
 }
 
-fn require_region<'a>(conn: &'a Connection, r: &'a Resource) -> Result<&'a str> {
-    let region = effective_region(conn, r);
+fn require_instance_region(r: &Resource) -> Result<&str> {
+    let region = r.region.trim();
     if region.is_empty() {
-        return Err(Error::InvalidArgument(
-            "aliyun-ecs: region is required for instance operations".into(),
-        ));
+        return Err(Error::Cloud(format!(
+            "aliyun-ecs: instance {} has no recorded origin region; refusing to fall back to the connection region",
+            if r.id.is_empty() {
+                r.name.as_str()
+            } else {
+                r.id.as_str()
+            }
+        )));
     }
     Ok(region)
 }
@@ -80,6 +96,23 @@ pub(super) struct InstanceDescription {
 }
 
 impl AliyunEcs {
+    pub(crate) async fn with_verified_account<T, F, Fut>(
+        &self,
+        conn: &Connection,
+        resource: Option<&Resource>,
+        f: F,
+    ) -> Result<T>
+    where
+        F: FnOnce(Option<String>) -> Fut,
+        Fut: Future<Output = Result<T>>,
+    {
+        self.with_pinned_credentials(self.profile_hint(conn), async move {
+            let verified = self.verify_caller_account(conn, resource).await?;
+            f(verified).await
+        })
+        .await
+    }
+
     pub(crate) async fn verify_caller_account(
         &self,
         conn: &Connection,
@@ -87,11 +120,7 @@ impl AliyunEcs {
     ) -> Result<Option<String>> {
         let conn_account = conn.account.trim();
         let conn_account = (!conn_account.is_empty()).then_some(conn_account);
-        let rec_account = resource
-            .and_then(|r| r.extra.get(model::RESOURCE_ACCOUNT))
-            .map(String::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty());
+        let rec_account = resource.and_then(Resource::account_id);
         let expected = match (rec_account, conn_account) {
             (Some(rec_acc), Some(conn_acc)) if rec_acc != conn_acc => {
                 let target = resource.map_or("", |r| {
@@ -147,7 +176,7 @@ impl AliyunEcs {
                 r.resource_type, r.id
             )));
         }
-        let region = require_region(conn, r)?;
+        let region = require_instance_region(r)?;
         let profile_hint = self.profile_hint(conn);
         let ids_json = serde_json::to_string(&[&r.id]).unwrap_or_default();
         let v = self
@@ -292,7 +321,7 @@ impl AliyunEcs {
         if matches!(state.as_str(), "stopped" | "terminated" | "deleted") {
             return Ok(());
         }
-        let region = require_region(conn, r)?;
+        let region = require_instance_region(r)?;
         let profile_hint = self.profile_hint(conn);
         if state != "stopping" {
             let mut params = vec![
@@ -352,20 +381,17 @@ impl AliyunEcs {
         conn: &Connection,
         r: &Resource,
     ) -> Result<Option<(String, BTreeMap<String, String>)>> {
-        if r.id.trim().is_empty() {
-            return Err(Error::InvalidArgument(format!(
-                "aliyun-ecs: describe requires one non-empty {} ID",
-                r.resource_type
-            )));
-        }
-        self.verify_caller_account(conn, Some(r)).await?;
-        if net::is_network_type(&r.resource_type) {
-            return net::describe_part(self, conn, r).await;
-        }
-        Ok(self
-            .describe_instance_raw(conn, r)
-            .await?
-            .map(|described| (described.state, described.tags)))
+        require_non_empty_id(r, "describe")?;
+        self.with_verified_account(conn, Some(r), |_| async move {
+            if net::is_network_type(&r.resource_type) {
+                return net::describe_part(self, conn, r).await;
+            }
+            Ok(self
+                .describe_instance_raw(conn, r)
+                .await?
+                .map(|described| (described.state, described.tags)))
+        })
+        .await
     }
 
     pub(crate) async fn stop_resource(
@@ -379,19 +405,17 @@ impl AliyunEcs {
                 .reject_non_instance_stop_start(conn, r, owner, "stop")
                 .await;
         }
-        if r.id.trim().is_empty() {
-            return Err(Error::InvalidArgument(
-                "aliyun-ecs: stop requires one non-empty instance ID".into(),
-            ));
-        }
-        self.verify_caller_account(conn, Some(r)).await?;
-        let Some(owned) = self.inspect_owned_instance(conn, r, owner, "stop").await? else {
-            return Err(Error::NotFound(format!("aliyun-ecs instance {}", r.id)));
-        };
-        if matches!(owned.state.as_str(), "terminated" | "deleted") {
-            return Err(Error::NotFound(format!("aliyun-ecs instance {}", r.id)));
-        }
-        self.stop_owned_instance(conn, r, &owned.state, false).await
+        require_non_empty_id(r, "stop")?;
+        self.with_verified_account(conn, Some(r), |_| async move {
+            let Some(owned) = self.inspect_owned_instance(conn, r, owner, "stop").await? else {
+                return Err(Error::NotFound(format!("aliyun-ecs instance {}", r.id)));
+            };
+            if matches!(owned.state.as_str(), "terminated" | "deleted") {
+                return Err(Error::NotFound(format!("aliyun-ecs instance {}", r.id)));
+            }
+            self.stop_owned_instance(conn, r, &owned.state, false).await
+        })
+        .await
     }
 
     pub(crate) async fn start_resource(
@@ -405,47 +429,45 @@ impl AliyunEcs {
                 .reject_non_instance_stop_start(conn, r, owner, "start")
                 .await;
         }
-        if r.id.trim().is_empty() {
-            return Err(Error::InvalidArgument(
-                "aliyun-ecs: start requires one non-empty instance ID".into(),
-            ));
-        }
-        self.verify_caller_account(conn, Some(r)).await?;
-        let Some(owned) = self.inspect_owned_instance(conn, r, owner, "start").await? else {
-            return Err(Error::NotFound(format!("aliyun-ecs instance {}", r.id)));
-        };
-        if matches!(owned.state.as_str(), "terminated" | "deleted") {
-            return Err(Error::NotFound(format!("aliyun-ecs instance {}", r.id)));
-        }
-        let state = owned.state;
-        if state == "running" {
-            return Ok(());
-        }
-        if state == "stopping" {
-            for _ in 0..60 {
-                match self
-                    .describe_instance_raw(conn, r)
-                    .await?
-                    .map(|d| d.state)
-                    .as_deref()
-                {
-                    Some("stopping") => tokio::time::sleep(self.poll_interval()).await,
-                    _ => break,
+        require_non_empty_id(r, "start")?;
+        self.with_verified_account(conn, Some(r), |_| async move {
+            let Some(owned) = self.inspect_owned_instance(conn, r, owner, "start").await? else {
+                return Err(Error::NotFound(format!("aliyun-ecs instance {}", r.id)));
+            };
+            if matches!(owned.state.as_str(), "terminated" | "deleted") {
+                return Err(Error::NotFound(format!("aliyun-ecs instance {}", r.id)));
+            }
+            let state = owned.state;
+            if state == "running" {
+                return Ok(());
+            }
+            if state == "stopping" {
+                for _ in 0..60 {
+                    match self
+                        .describe_instance_raw(conn, r)
+                        .await?
+                        .map(|d| d.state)
+                        .as_deref()
+                    {
+                        Some("stopping") => tokio::time::sleep(self.poll_interval()).await,
+                        _ => break,
+                    }
                 }
             }
-        }
-        let region = require_region(conn, r)?;
-        let profile_hint = self.profile_hint(conn);
-        self.call_ok(
-            &self.ecs_endpoint(region),
-            "POST",
-            "StartInstance",
-            ECS_API_VERSION,
-            &[("InstanceId".into(), r.id.clone())],
-            profile_hint,
-        )
-        .await?;
-        Ok(())
+            let region = require_instance_region(r)?;
+            let profile_hint = self.profile_hint(conn);
+            self.call_ok(
+                &self.ecs_endpoint(region),
+                "POST",
+                "StartInstance",
+                ECS_API_VERSION,
+                &[("InstanceId".into(), r.id.clone())],
+                profile_hint,
+            )
+            .await?;
+            Ok(())
+        })
+        .await
     }
 
     async fn decommissioned_outcome(
@@ -590,15 +612,13 @@ impl AliyunEcs {
         owner: &str,
     ) -> Result<SweepDelete> {
         existing_vpc::guard_user_network_untouched(conn, r)?;
-        if r.id.trim().is_empty() {
-            return Err(Error::InvalidArgument(format!(
-                "aliyun-ecs: delete requires one non-empty {} ID",
-                r.resource_type
-            )));
-        }
+        require_non_empty_id(r, "delete")?;
         if net::is_network_type(&r.resource_type) {
-            self.verify_caller_account(conn, Some(r)).await?;
-            return net::delete_part_owned(self, conn, r, Some(owner)).await;
+            return self
+                .with_verified_account(conn, Some(r), |_| async move {
+                    net::delete_part_owned(self, conn, r, Some(owner)).await
+                })
+                .await;
         }
         if r.resource_type != "instance" {
             return Err(Error::InvalidArgument(format!(
@@ -606,75 +626,141 @@ impl AliyunEcs {
                 r.resource_type
             )));
         }
-        self.verify_caller_account(conn, Some(r)).await?;
-        let Some(owned) = self
-            .inspect_owned_instance(conn, r, owner, "delete")
-            .await?
-        else {
-            return Ok(SweepDelete::Deleted);
-        };
-        if owned.tags.get(DECOMMISSIONED_TAG_KEY).map(String::as_str) == Some("true") {
-            return self
-                .decommissioned_outcome(
-                    conn,
-                    r,
-                    "DeleteInstance was denied when this instance was decommissioned",
-                )
-                .await;
-        }
-        let region = require_region(conn, r)?;
-        let profile_hint = self.profile_hint(conn);
-        let (status, body) = self
-            .call_raw(
-                &self.ecs_endpoint(region),
-                "POST",
-                "DeleteInstance",
-                ECS_API_VERSION,
-                &[
-                    ("InstanceId".into(), r.id.clone()),
-                    ("Force".into(), "true".into()),
-                ],
-                profile_hint,
-            )
-            .await?;
-        if !status.is_success() {
-            let code = match &body {
-                ApiBody::Json(v) => api_error_code_message(v).0,
-                ApiBody::Text(_) => "",
+        let region = require_instance_region(r)?;
+        self.with_verified_account(conn, Some(r), |_| async move {
+            let Some(owned) = self
+                .inspect_owned_instance(conn, r, owner, "delete")
+                .await?
+            else {
+                // Without a bound origin account on the record, an empty lookup in
+                // the active account cannot prove the instance does not still run
+                // in another account.
+                if r.account_id().is_none() {
+                    return Err(Error::Cloud(format!(
+                        "aliyun-ecs: instance {} has no bound origin account and was not found in the active account; cannot confirm absence across accounts",
+                        r.id
+                    )));
+                }
+                return Ok(SweepDelete::Deleted);
             };
-            if is_instance_not_found(code) {
-                return match self.describe_instance_raw(conn, r).await? {
-                    None => Ok(SweepDelete::Deleted),
-                    Some(current) => Err(Error::Cloud(format!(
-                        "aliyun-ecs: DeleteInstance reported {code} for {}, but a fresh DescribeInstances returned it as {}",
-                        r.id, current.state
-                    ))),
-                };
-            }
-            if is_permission_denied(code) {
-                let denial =
-                    map_api_error("DeleteInstance", ECS_API_VERSION, status, &body).to_string();
+            if owned.tags.get(DECOMMISSIONED_TAG_KEY).map(String::as_str) == Some("true") {
                 return self
-                    .decommission_without_delete(conn, r, &owned, &denial)
+                    .decommissioned_outcome(
+                        conn,
+                        r,
+                        "DeleteInstance was denied when this instance was decommissioned",
+                    )
                     .await;
             }
-            return Err(map_api_error(
-                "DeleteInstance",
-                ECS_API_VERSION,
-                status,
-                &body,
+            let profile_hint = self.profile_hint(conn);
+            let (status, body) = self
+                .call_raw(
+                    &self.ecs_endpoint(region),
+                    "POST",
+                    "DeleteInstance",
+                    ECS_API_VERSION,
+                    &[
+                        ("InstanceId".into(), r.id.clone()),
+                        ("Force".into(), "true".into()),
+                    ],
+                    profile_hint,
+                )
+                .await?;
+            if !status.is_success() {
+                let code = match &body {
+                    ApiBody::Json(v) => api_error_code_message(v).0,
+                    ApiBody::Text(_) => "",
+                };
+                if is_instance_not_found(code) {
+                    return match self.describe_instance_raw(conn, r).await? {
+                        None => Ok(SweepDelete::Deleted),
+                        Some(current) => Err(Error::Cloud(format!(
+                            "aliyun-ecs: DeleteInstance reported {code} for {}, but a fresh DescribeInstances returned it as {}",
+                            r.id, current.state
+                        ))),
+                    };
+                }
+                if is_permission_denied(code) {
+                    let denial =
+                        map_api_error("DeleteInstance", ECS_API_VERSION, status, &body).to_string();
+                    return self
+                        .decommission_without_delete(conn, r, &owned, &denial)
+                        .await;
+                }
+                return Err(map_api_error(
+                    "DeleteInstance",
+                    ECS_API_VERSION,
+                    status,
+                    &body,
+                ));
+            }
+            for _ in 0..30 {
+                match self.describe_instance_raw(conn, r).await? {
+                    None => return Ok(SweepDelete::Deleted),
+                    Some(_) => tokio::time::sleep(self.poll_interval()).await,
+                }
+            }
+            Err(Error::Timeout(format!(
+                "aliyun-ecs: instance {} remained visible after 30 DeleteInstance presence checks",
+                r.id
+            )))
+        })
+        .await
+    }
+
+    fn instance_resource_from_json(
+        inst: &serde_json::Value,
+        default_region: &str,
+        verified_account: Option<&str>,
+    ) -> Result<Resource> {
+        let id = inst["InstanceId"].as_str().unwrap_or_default();
+        if id.trim().is_empty() {
+            return Err(Error::Cloud(
+                "aliyun-ecs: DescribeInstances returned a missing or duplicate InstanceId".into(),
             ));
         }
-        for _ in 0..30 {
-            match self.describe_instance_raw(conn, r).await? {
-                None => return Ok(SweepDelete::Deleted),
-                Some(_) => tokio::time::sleep(self.poll_interval()).await,
-            }
+        let tags = net::tags_of(inst);
+        let st = state_of(inst["Status"].as_str().unwrap_or(""));
+        let mut r = Resource {
+            provider: "aliyun-ecs".into(),
+            id: id.to_string(),
+            resource_type: "instance".into(),
+            name: inst["InstanceName"]
+                .as_str()
+                .unwrap_or_default()
+                .to_string(),
+            region: inst["RegionId"]
+                .as_str()
+                .unwrap_or(default_region)
+                .to_string(),
+            zone: inst["ZoneId"].as_str().unwrap_or_default().to_string(),
+            machine: tags.get(tag::MACHINE).cloned().unwrap_or_default(),
+            state: st,
+            expires: model::tag_expires(&tags),
+            tags,
+            ..Default::default()
+        };
+        if let Some(vpc) = inst["VpcAttributes"]["VpcId"].as_str()
+            && !vpc.is_empty()
+        {
+            r.extra.insert("vpc".into(), vpc.into());
         }
-        Err(Error::Timeout(format!(
-            "aliyun-ecs: instance {} remained visible after 30 DeleteInstance presence checks",
-            r.id
-        )))
+        if let Some(vsw) = inst["VpcAttributes"]["VSwitchId"].as_str()
+            && !vsw.is_empty()
+        {
+            r.extra.insert("vswitch".into(), vsw.into());
+        }
+        if let Some(auto_release) = parse_auto_release_secs(inst) {
+            r.extra.insert(
+                detail::AUTO_RELEASE_TIME.into(),
+                model::rfc3339(auto_release),
+            );
+        }
+        if let Some(acc) = verified_account {
+            r.extra
+                .insert(model::RESOURCE_ACCOUNT.into(), acc.to_string());
+        }
+        Ok(r)
     }
 
     pub(crate) async fn list_owned_resources(
@@ -687,122 +773,243 @@ impl AliyunEcs {
                 "aliyun-ecs: region is required to list owned resources".into(),
             ));
         }
-        let verified_account = self.verify_caller_account(conn, None).await?;
-        let profile_hint = self.profile_hint(conn);
-        let mut base = vec![("RegionId".into(), conn.region.clone())];
-        base.extend(net::owner_tag_filters(owner));
-        let instances = self
-            .paginated_page_number(
-                &self.ecs_endpoint(&conn.region),
-                "DescribeInstances",
-                ECS_API_VERSION,
-                &base,
-                ("Instances", "Instance"),
-                profile_hint,
-            )
-            .await?;
+        self.with_verified_account(conn, None, |verified_account| async move {
+            let profile_hint = self.profile_hint(conn);
+            let mut base = vec![("RegionId".into(), conn.region.clone())];
+            base.extend(net::owner_tag_filters(owner));
+            let instances = self
+                .paginated_page_number(
+                    &self.ecs_endpoint(&conn.region),
+                    "DescribeInstances",
+                    ECS_API_VERSION,
+                    &base,
+                    ("Instances", "Instance"),
+                    profile_hint,
+                )
+                .await?;
 
-        let mut decomm_holds: BTreeMap<String, Option<String>> = BTreeMap::new();
-        let mut record_hold = |id: &str, rel: Option<&str>| {
-            if id.is_empty() {
-                return;
-            }
-            let entry = decomm_holds.entry(id.to_string()).or_insert(None);
-            if let Some(ts) = rel
-                && entry.as_deref().is_none_or(|cur| ts > cur)
-            {
-                *entry = Some(ts.to_string());
-            }
-        };
+            let mut decomm_holds: BTreeMap<String, Option<String>> = BTreeMap::new();
+            let mut record_hold = |id: &str, rel: Option<&str>| {
+                if id.is_empty() {
+                    return;
+                }
+                let entry = decomm_holds.entry(id.to_string()).or_insert(None);
+                if let Some(ts) = rel
+                    && entry.as_deref().is_none_or(|cur| ts > cur)
+                {
+                    *entry = Some(ts.to_string());
+                }
+            };
 
-        let mut out = Vec::new();
-        let mut seen = BTreeSet::new();
-        for inst in &instances {
-            // Missing IDs or overlapping pages can hide a resource even when totals agree.
-            let id = inst["InstanceId"].as_str().unwrap_or_default();
-            if id.trim().is_empty() || !seen.insert(id) {
-                return Err(Error::Cloud(
-                    "aliyun-ecs: DescribeInstances returned a missing or duplicate InstanceId"
-                        .into(),
-                ));
-            }
-            let tags = net::tags_of(inst);
-            if !model::is_ours(&tags, owner) {
-                continue;
-            }
-            let st = state_of(inst["Status"].as_str().unwrap_or(""));
-            let decommissioned =
-                tags.get(DECOMMISSIONED_TAG_KEY).map(String::as_str) == Some("true");
-            if decommissioned && !matches!(st.as_str(), "terminated" | "deleted") {
-                let rel = inst["AutoReleaseTime"]
-                    .as_str()
-                    .and_then(normalize_aliyun_iso8601);
-                if let Some(vpc) = inst["VpcAttributes"]["VpcId"].as_str() {
-                    record_hold(vpc, rel.as_deref());
+            let mut out = Vec::new();
+            let mut seen = BTreeSet::new();
+            for inst in &instances {
+                // Missing IDs or overlapping pages can hide a resource even when totals agree.
+                let id = inst["InstanceId"].as_str().unwrap_or_default();
+                if id.trim().is_empty() || !seen.insert(id) {
+                    return Err(Error::Cloud(
+                        "aliyun-ecs: DescribeInstances returned a missing or duplicate InstanceId"
+                            .into(),
+                    ));
                 }
-                if let Some(vsw) = inst["VpcAttributes"]["VSwitchId"].as_str() {
-                    record_hold(vsw, rel.as_deref());
+                let r = Self::instance_resource_from_json(
+                    inst,
+                    &conn.region,
+                    verified_account.as_deref(),
+                )?;
+                if !model::is_ours(&r.tags, owner) {
+                    continue;
                 }
-                if let Some(sgs) = inst["SecurityGroupIds"]["SecurityGroupId"].as_array() {
-                    for sg in sgs.iter().filter_map(|v| v.as_str()) {
-                        record_hold(sg, rel.as_deref());
+                let decommissioned =
+                    r.tags.get(DECOMMISSIONED_TAG_KEY).map(String::as_str) == Some("true");
+                if decommissioned && !matches!(r.state.as_str(), "terminated" | "deleted") {
+                    let rel = inst["AutoReleaseTime"]
+                        .as_str()
+                        .and_then(normalize_aliyun_iso8601);
+                    if let Some(vpc) = inst["VpcAttributes"]["VpcId"].as_str() {
+                        record_hold(vpc, rel.as_deref());
+                    }
+                    if let Some(vsw) = inst["VpcAttributes"]["VSwitchId"].as_str() {
+                        record_hold(vsw, rel.as_deref());
+                    }
+                    if let Some(sgs) = inst["SecurityGroupIds"]["SecurityGroupId"].as_array() {
+                        for sg in sgs.iter().filter_map(|v| v.as_str()) {
+                            record_hold(sg, rel.as_deref());
+                        }
                     }
                 }
+                out.push(r);
             }
-            let mut r = Resource {
-                provider: "aliyun-ecs".into(),
-                id: id.to_string(),
-                resource_type: "instance".into(),
-                name: inst["InstanceName"]
-                    .as_str()
-                    .unwrap_or_default()
-                    .to_string(),
-                region: inst["RegionId"]
-                    .as_str()
-                    .unwrap_or(&conn.region)
-                    .to_string(),
-                zone: inst["ZoneId"].as_str().unwrap_or_default().to_string(),
-                state: st,
-                expires: model::tag_expires(&tags),
-                tags,
-                ..Default::default()
-            };
-            if let Some(vpc) = inst["VpcAttributes"]["VpcId"].as_str()
-                && !vpc.is_empty()
-            {
-                r.extra.insert("vpc".into(), vpc.into());
+            let mut parts = net::list_parts(self, conn, owner).await?;
+            for part in &mut parts {
+                if let Some(rel_opt) = decomm_holds.get(&part.id) {
+                    part.extra.insert(
+                        model::DECOMMISSIONING_HOLD.into(),
+                        net::auto_release_hold_reason(rel_opt.as_deref()),
+                    );
+                }
+                if let Some(ref acc) = verified_account {
+                    part.extra
+                        .insert(model::RESOURCE_ACCOUNT.into(), acc.clone());
+                }
             }
-            if let Some(vsw) = inst["VpcAttributes"]["VSwitchId"].as_str()
-                && !vsw.is_empty()
-            {
-                r.extra.insert("vswitch".into(), vsw.into());
-            }
-            if let Some(auto_release) = parse_auto_release_secs(inst) {
-                r.extra.insert(
-                    detail::AUTO_RELEASE_TIME.into(),
-                    model::rfc3339(auto_release),
-                );
-            }
-            if let Some(ref acc) = verified_account {
-                r.extra.insert(model::RESOURCE_ACCOUNT.into(), acc.clone());
-            }
-            out.push(r);
+            out.extend(parts);
+            Ok(out)
+        })
+        .await
+    }
+
+    /// Verifies an empty-ID pending ECS instance in its bound origin account
+    /// and region without filtering by `cua-owner`, so stripped ownership tags
+    /// or name collisions cannot cause false absence or broadened deletion.
+    pub(crate) async fn verify_pending_resource(
+        &self,
+        conn: &Connection,
+        r: &Resource,
+        owner: &str,
+    ) -> Result<PendingVerification> {
+        if r.resource_type != "instance" {
+            return Ok(PendingVerification::UseListing);
         }
-        let mut parts = net::list_parts(self, conn, owner).await?;
-        for part in &mut parts {
-            if let Some(rel_opt) = decomm_holds.get(&part.id) {
-                part.extra.insert(
-                    model::DECOMMISSIONING_HOLD.into(),
-                    net::auto_release_hold_reason(rel_opt.as_deref()),
-                );
-            }
-            if let Some(ref acc) = verified_account {
-                part.extra
-                    .insert(model::RESOURCE_ACCOUNT.into(), acc.clone());
-            }
+        let region = r.region.trim();
+        if region.is_empty() {
+            return Ok(PendingVerification::Ambiguous(
+                "pending record has no recorded origin region".into(),
+            ));
         }
-        out.extend(parts);
-        Ok(out)
+        let Some(rec_account) = r.account_id() else {
+            return Ok(PendingVerification::Ambiguous(
+                "pending record has no recorded origin account".into(),
+            ));
+        };
+        let conn_account = conn.account.trim();
+        if conn_account.is_empty() || conn_account != rec_account {
+            return Ok(PendingVerification::Ambiguous(format!(
+                "pending record belongs to account {rec_account}, outside this connection"
+            )));
+        }
+        let expected_name = r.name.trim();
+        if expected_name.is_empty() {
+            return Ok(PendingVerification::Ambiguous(
+                "pending record has no creation name".into(),
+            ));
+        }
+        let expected_machine = r.machine_id().map(str::to_string);
+        self.with_verified_account(conn, Some(r), |verified_account| async move {
+            let profile_hint = self.profile_hint(conn);
+            let ep = self.ecs_endpoint(region);
+
+            let by_name = self
+                .paginated_page_number(
+                    &ep,
+                    "DescribeInstances",
+                    ECS_API_VERSION,
+                    &[
+                        ("RegionId".into(), region.to_string()),
+                        ("InstanceName".into(), expected_name.to_string()),
+                    ],
+                    ("Instances", "Instance"),
+                    profile_hint,
+                )
+                .await?;
+            let mut merged: BTreeMap<String, Resource> = BTreeMap::new();
+            let mut seen_name = BTreeSet::new();
+            for inst in &by_name {
+                let id = inst["InstanceId"].as_str().unwrap_or_default();
+                if id.trim().is_empty() || !seen_name.insert(id) {
+                    return Err(Error::Cloud(
+                        "aliyun-ecs: DescribeInstances returned a missing or duplicate InstanceId"
+                            .into(),
+                    ));
+                }
+                let parsed = Self::instance_resource_from_json(
+                    inst,
+                    region,
+                    verified_account.as_deref(),
+                )?;
+                merged.insert(parsed.id.clone(), parsed);
+            }
+
+            if let Some(ref machine) = expected_machine {
+                let by_machine = self
+                    .paginated_page_number(
+                        &ep,
+                        "DescribeInstances",
+                        ECS_API_VERSION,
+                        &[
+                            ("RegionId".into(), region.to_string()),
+                            ("Tag.1.Key".into(), tag::MACHINE.into()),
+                            ("Tag.1.Value".into(), machine.clone()),
+                        ],
+                        ("Instances", "Instance"),
+                        profile_hint,
+                    )
+                    .await?;
+                let mut seen_machine = BTreeSet::new();
+                for inst in &by_machine {
+                    let id = inst["InstanceId"].as_str().unwrap_or_default();
+                    if id.trim().is_empty() || !seen_machine.insert(id) {
+                        return Err(Error::Cloud(
+                            "aliyun-ecs: DescribeInstances returned a missing or duplicate InstanceId"
+                                .into(),
+                        ));
+                    }
+                    let parsed = Self::instance_resource_from_json(
+                        inst,
+                        region,
+                        verified_account.as_deref(),
+                    )?;
+                    merged.entry(parsed.id.clone()).or_insert(parsed);
+                }
+            }
+
+            let mut exact_matches = Vec::new();
+            let mut untagged_name_matches = Vec::new();
+            let mut other_machine_name_matches = Vec::new();
+            for cand in merged.into_values() {
+                if let Some(ref machine) = expected_machine {
+                    match cand.machine_id() {
+                        Some(m) if m == machine.as_str() => exact_matches.push(cand),
+                        None if cand.name == expected_name => untagged_name_matches.push(cand),
+                        Some(_) if cand.name == expected_name => {
+                            other_machine_name_matches.push(cand)
+                        }
+                        _ => {}
+                    }
+                } else if cand.name == expected_name {
+                    exact_matches.push(cand);
+                }
+            }
+
+            if exact_matches.len() > 1 {
+                return Ok(PendingVerification::Ambiguous(format!(
+                    "multiple instances in {region} match pending creation identity {expected_name}"
+                )));
+            }
+            if let Some(found) = exact_matches.into_iter().next() {
+                if !untagged_name_matches.is_empty() {
+                    return Ok(PendingVerification::Ambiguous(format!(
+                        "untagged instance in {region} shares pending name {expected_name}"
+                    )));
+                }
+                if model::is_ours(&found.tags, owner) {
+                    return Ok(PendingVerification::Owned(Box::new(found)));
+                }
+                return Ok(PendingVerification::OwnershipChanged { state: found.state });
+            }
+            if let Some(untagged) = untagged_name_matches.into_iter().next() {
+                return Ok(PendingVerification::OwnershipChanged {
+                    state: untagged.state,
+                });
+            }
+            if !other_machine_name_matches.is_empty() {
+                return Ok(PendingVerification::Ambiguous(format!(
+                    "another instance with a different machine ID in {region} shares pending name {expected_name}"
+                )));
+            }
+            Ok(PendingVerification::Absent)
+        })
+        .await
     }
 
     pub(crate) async fn fetch_boot_log(

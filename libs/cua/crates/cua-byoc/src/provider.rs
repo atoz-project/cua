@@ -19,7 +19,7 @@ use cua_sandbox_core::provider::{
 };
 use cua_sandbox_core::{Error, ServiceEndpoint, Status};
 
-use crate::api::{CloudApi, Result};
+use crate::api::{CloudApi, PendingVerification, Result};
 use crate::audit;
 use crate::bootlog;
 use crate::bootstrap::{
@@ -78,17 +78,21 @@ pub struct CloudSandboxes {
 
 pub(crate) fn merge_refreshed_record(rec: &Resource, fresh: Resource) -> Resource {
     let mut updated = rec.clone();
+    let orig_account = rec.account_id().map(str::to_string);
     if updated.id.is_empty() && !fresh.id.is_empty() {
         updated.id = fresh.id;
     }
     if !fresh.name.is_empty() {
         updated.name = fresh.name;
     }
-    if !fresh.region.is_empty() {
+    if updated.region.trim().is_empty() && !fresh.region.trim().is_empty() {
         updated.region = fresh.region;
     }
     if !fresh.zone.is_empty() {
         updated.zone = fresh.zone;
+    }
+    if updated.machine.is_empty() && !fresh.machine.is_empty() {
+        updated.machine = fresh.machine;
     }
     updated.state = if rec.state == "failed" {
         rec.state.clone()
@@ -99,6 +103,10 @@ pub(crate) fn merge_refreshed_record(rec: &Resource, fresh: Resource) -> Resourc
     updated.tags = fresh.tags;
     updated.extra.remove(detail::AUTO_RELEASE_TIME);
     updated.extra.extend(fresh.extra);
+    // Preserve the original bound account identity across failed-delete refreshes.
+    if let Some(acc) = orig_account {
+        updated.extra.insert(model::RESOURCE_ACCOUNT.into(), acc);
+    }
     updated
 }
 
@@ -198,10 +206,24 @@ impl CloudSandboxes {
     }
 
     async fn refresh_record(&self, conn: &Connection, owner: &str, rec: &Resource) -> bool {
+        if let Some(rec_acc) = rec.account_id() {
+            let conn_acc = conn.account.trim();
+            if conn_acc.is_empty() || conn_acc != rec_acc {
+                return false;
+            }
+        }
+        if self.api.name() == "aliyun-ecs"
+            && rec.resource_type == "instance"
+            && rec.region.trim().is_empty()
+        {
+            return false;
+        }
         let mut scoped = conn.clone();
         if !rec.region.is_empty() && rec.region != conn.region {
             scoped.region = rec.region.clone();
-            scoped.zone = String::new();
+            scoped.zone = rec.zone.clone();
+        } else if !rec.zone.is_empty() && rec.zone != conn.zone {
+            scoped.zone = rec.zone.clone();
         }
         let listed = match self.api.list_owned(&scoped, owner).await {
             Ok(listed) => listed,
@@ -276,6 +298,54 @@ impl CloudSandboxes {
         }
     }
 
+    async fn rollback_delete_concrete(&self, scoped: &Connection, owner: &str, r: &Resource) {
+        match self.api.delete(scoped, r, owner).await {
+            Ok(()) => {
+                let _ = self.store.mark_confirmed_deleted(r);
+                let _ = self.store.forget(r);
+                self.store.audit(audit::of_resource(
+                    "resource_deleted",
+                    r,
+                    "rollback",
+                    "ok",
+                    "the create failed",
+                ));
+            }
+            Err(e) => {
+                self.store.audit(audit::of_resource(
+                    "resource_deleted",
+                    r,
+                    "rollback",
+                    "failed",
+                    &e.to_string(),
+                ));
+                tracing::warn!(resource = %r.id, "rollback left it for the sweeper: {e}");
+                let mut failed = r.clone();
+                failed.state = "failed".into();
+                if !self.refresh_record(scoped, owner, &failed).await {
+                    let _ = self.store.record(failed);
+                }
+            }
+        }
+    }
+
+    fn retain_pending_rollback(&self, r: &Resource, detail: &str) {
+        self.store.audit(audit::of_resource(
+            "resource_deleted",
+            r,
+            "rollback",
+            "failed",
+            detail,
+        ));
+        tracing::warn!(
+            resource = %r.name,
+            "rollback left pending record for the sweeper: {detail}"
+        );
+        let mut failed = r.clone();
+        failed.state = "failed".into();
+        let _ = self.store.record(failed);
+    }
+
     /// Deletes what a failed create made (best effort; what could not be
     /// deleted or verified stays recorded, for the sweeper).
     async fn rollback(&self, conn: &Connection, owner: &str, made: &[Resource], machine: &str) {
@@ -283,116 +353,45 @@ impl CloudSandboxes {
             let mut scoped = conn.clone();
             if !r.region.is_empty() && r.region != conn.region {
                 scoped.region = r.region.clone();
-                scoped.zone = String::new();
+                scoped.zone = r.zone.clone();
             }
             if r.id.is_empty() {
-                match self.api.list_owned(&scoped, owner).await {
-                    Ok(listed) => {
-                        let matches: Vec<Resource> = listed
-                            .into_iter()
-                            .filter(|x| r.same_identity(x) && !x.id.is_empty())
-                            .collect();
-                        if matches.is_empty() {
+                match self.api.verify_pending(&scoped, r, owner).await {
+                    Ok(PendingVerification::UseListing) => {
+                        if let Ok(listed) = self.api.list_owned(&scoped, owner).await
+                            && !listed.iter().any(|x| x.name == r.name)
+                        {
                             let _ = self.store.forget(r);
-                        } else if matches.len() == 1 {
-                            let mut found =
-                                merge_refreshed_record(r, matches.into_iter().next().unwrap());
-                            let _ = self.store.record(found.clone());
-                            match self.api.delete(&scoped, &found, owner).await {
-                                Ok(()) => {
-                                    let _ = self.store.forget(&found);
-                                    self.store.audit(audit::of_resource(
-                                        "resource_deleted",
-                                        &found,
-                                        "rollback",
-                                        "ok",
-                                        "the create failed",
-                                    ));
-                                }
-                                Err(e) => {
-                                    self.store.audit(audit::of_resource(
-                                        "resource_deleted",
-                                        &found,
-                                        "rollback",
-                                        "failed",
-                                        &e.to_string(),
-                                    ));
-                                    tracing::warn!(
-                                        resource = %found.id,
-                                        "rollback left it for the sweeper: {e}"
-                                    );
-                                    found.state = "failed".into();
-                                    if !self.refresh_record(&scoped, owner, &found).await {
-                                        let _ = self.store.record(found);
-                                    }
-                                }
-                            }
-                        } else {
-                            let detail = format!(
-                                "ambiguous rollback lookup matched {} resources for {}",
-                                matches.len(),
-                                r.name
-                            );
-                            self.store.audit(audit::of_resource(
-                                "resource_deleted",
-                                r,
-                                "rollback",
-                                "failed",
-                                &detail,
-                            ));
-                            tracing::warn!(resource = %r.name, "{detail}; keeping pending record");
-                            let mut failed = r.clone();
-                            failed.state = "failed".into();
-                            let _ = self.store.record(failed);
                         }
+                    }
+                    Ok(PendingVerification::Absent) => {
+                        let _ = self.store.forget(r);
+                    }
+                    Ok(PendingVerification::Owned(matched)) => {
+                        // Persist as `failed` before issuing async deletion so a crash
+                        // mid-delete leaves the bound record eligible for sweep cleanup.
+                        let mut found = merge_refreshed_record(r, *matched);
+                        found.state = "failed".into();
+                        let _ = self.store.record(found.clone());
+                        self.rollback_delete_concrete(&scoped, owner, &found).await;
+                    }
+                    Ok(PendingVerification::OwnershipChanged { state }) => {
+                        let detail = format!(
+                            "pending resource still exists as {state} with changed ownership tags"
+                        );
+                        self.retain_pending_rollback(r, &detail);
+                    }
+                    Ok(PendingVerification::Ambiguous(reason)) => {
+                        self.retain_pending_rollback(r, &reason);
                     }
                     Err(e) => {
                         let detail = format!("could not verify pending resource: {e}");
-                        self.store.audit(audit::of_resource(
-                            "resource_deleted",
-                            r,
-                            "rollback",
-                            "failed",
-                            &detail,
-                        ));
-                        tracing::warn!(
-                            resource = %r.name,
-                            "rollback left pending record for the sweeper: {detail}"
-                        );
-                        let mut failed = r.clone();
-                        failed.state = "failed".into();
-                        let _ = self.store.record(failed);
+                        self.retain_pending_rollback(r, &detail);
                     }
                 }
                 continue;
             }
-            match self.api.delete(&scoped, r, owner).await {
-                Ok(()) => {
-                    let _ = self.store.forget(r);
-                    self.store.audit(audit::of_resource(
-                        "resource_deleted",
-                        r,
-                        "rollback",
-                        "ok",
-                        "the create failed",
-                    ));
-                }
-                Err(e) => {
-                    self.store.audit(audit::of_resource(
-                        "resource_deleted",
-                        r,
-                        "rollback",
-                        "failed",
-                        &e.to_string(),
-                    ));
-                    tracing::warn!(resource = %r.id, "rollback left it for the sweeper: {e}");
-                    let mut failed = r.clone();
-                    failed.state = "failed".into();
-                    if !self.refresh_record(&scoped, owner, &failed).await {
-                        let _ = self.store.record(failed);
-                    }
-                }
-            }
+            self.rollback_delete_concrete(&scoped, owner, r).await;
         }
         if !machine.is_empty() {
             self.forget_connection_machine(conn, machine).await;
@@ -599,6 +598,12 @@ impl cua_sandbox_core::Provider for CloudSandboxes {
 
     async fn create(&self, spec: &ProviderCreate) -> Result<ProviderInstance> {
         let conn = self.connection()?;
+        if self.api.name() == "aliyun-ecs" && conn.account.trim().is_empty() {
+            return Err(Error::Cloud(
+                "aliyun-ecs: connection has no bound account ID; reconnect with `cua cloud connect aliyun-ecs`"
+                    .into(),
+            ));
+        }
         let family = create_family(spec);
         if let Some(url) = conn.spacesd_download_url.as_deref() {
             crate::target::normalize_spacesd_download_url(url)?;
@@ -996,14 +1001,28 @@ impl cua_sandbox_core::Provider for CloudSandboxes {
             )));
         }
         let conn = self.connection()?;
+        if self.api.name() == "aliyun-ecs" && conn.account.trim().is_empty() {
+            return Err(Error::Cloud(
+                "aliyun-ecs: connection has no bound account ID; refusing to delete or confirm absence"
+                    .into(),
+            ));
+        }
         let owner = self.store.owner_id().map_err(Self::io)?;
         let (rec, recovered) = match self.record_of(id)? {
             Some(r) => (r, false),
             None => {
+                if self.api.name() == "aliyun-ecs"
+                    && self
+                        .store
+                        .is_confirmed_deleted(self.api.name(), id, &conn)
+                        .map_err(Self::io)?
+                {
+                    return Ok(());
+                }
                 // Not recorded here: only a resource verified in this owner's
-                // current region listing may be deleted. A miss in a filtered
-                // listing alone cannot prove absence across regions, accounts,
-                // or changed ownership tags.
+                // current region listing may be deleted. For Aliyun ECS, a miss
+                // in a filtered listing alone cannot prove absence across
+                // regions, accounts, or changed ownership tags.
                 let listed = self.api.list_owned(&conn, &owner).await?;
                 match listed.into_iter().find(|r| {
                     r.provider == self.api.name()
@@ -1044,6 +1063,7 @@ impl cua_sandbox_core::Provider for CloudSandboxes {
             ));
             return Err(e);
         }
+        self.store.mark_confirmed_deleted(&rec).map_err(Self::io)?;
         self.store.forget(&rec).map_err(Self::io)?;
         self.store.audit(audit::of_resource(
             "resource_deleted",

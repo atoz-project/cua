@@ -72,6 +72,20 @@ pub(crate) fn bad_req(code: &str, msg: &str) -> Response {
     err(StatusCode::BAD_REQUEST, code, msg)
 }
 
+pub(crate) fn paged_payload(
+    outer: &str,
+    inner: &str,
+    items: Vec<Value>,
+    params: &Params,
+    req_id: &str,
+) -> Value {
+    let (page, total, page_num, page_size) = paginate(items, params);
+    json!({
+        outer: { inner: page }, "TotalCount": total,
+        "PageNumber": page_num, "PageSize": page_size, "RequestId": req_id
+    })
+}
+
 pub(crate) fn paged_ok(
     outer: &str,
     inner: &str,
@@ -79,11 +93,7 @@ pub(crate) fn paged_ok(
     params: &Params,
     req_id: &str,
 ) -> Response {
-    let (page, total, page_num, page_size) = paginate(items, params);
-    ok(json!({
-        outer: { inner: page }, "TotalCount": total,
-        "PageNumber": page_num, "PageSize": page_size, "RequestId": req_id
-    }))
+    ok(paged_payload(outer, inner, items, params, req_id))
 }
 
 pub(crate) fn p_str(p: &Params, k: &str) -> String {
@@ -287,6 +297,7 @@ fn handle_describe_instances(f: &mut FakeAliyun, params: &Params) -> Response {
     let id_filter: Option<Vec<String>> = params
         .get("InstanceIds")
         .and_then(|s| serde_json::from_str::<Vec<String>>(s).ok());
+    let name_filter = params.get("InstanceName");
     let items: Vec<Value> = f
         .instances
         .values_mut()
@@ -295,6 +306,7 @@ fn handle_describe_instances(f: &mut FakeAliyun, params: &Params) -> Response {
                 && id_filter
                     .as_ref()
                     .is_none_or(|ids| ids.iter().any(|id| id == &inst.instance_id))
+                && name_filter.is_none_or(|n| &inst.instance_name == n)
                 && tag_filters.iter().all(|(k, v)| inst.tags.get(k) == Some(v))
         })
         .map(|inst| {
@@ -307,14 +319,7 @@ fn handle_describe_instances(f: &mut FakeAliyun, params: &Params) -> Response {
             inst.to_api_json()
         })
         .collect();
-    let (page, total, page_num, page_size) = paginate(items, params);
-    let mut payload = json!({
-        "Instances": { "Instance": page },
-        "TotalCount": total,
-        "PageNumber": page_num,
-        "PageSize": page_size,
-        "RequestId": "req-instances-1"
-    });
+    let mut payload = paged_payload("Instances", "Instance", items, params, "req-instances-1");
     if fault_applies {
         if f.describe_instances_omit_total_count {
             payload.as_object_mut().unwrap().remove("TotalCount");

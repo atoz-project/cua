@@ -5,6 +5,7 @@
 //! retry/backoff, error mapping, hostname helpers, and shared pagination loops.
 
 use std::collections::BTreeMap;
+use std::future::Future;
 use std::time::SystemTime;
 
 use cua_sandbox_core::Error;
@@ -15,6 +16,10 @@ use sha2::{Digest, Sha256};
 use super::AliyunEcs;
 use super::auth::AliyunCredentials;
 use crate::api::{Result, cloud_err, retry_backoff, retryable_status};
+
+tokio::task_local! {
+    static PINNED_CREDS: AliyunCredentials;
+}
 
 /// Alibaba Cloud STS OpenAPI version.
 pub const STS_API_VERSION: &str = "2015-04-01";
@@ -374,6 +379,24 @@ pub(super) fn instance_page(response: &Value) -> Result<(&[Value], u64)> {
 }
 
 impl AliyunEcs {
+    /// Resolves credentials once and pins them across all requests executed by
+    /// `fut` so an account check and its subsequent cloud calls cannot split
+    /// across different credentials.
+    pub(crate) async fn with_pinned_credentials<T, F>(
+        &self,
+        profile_hint: Option<&str>,
+        fut: F,
+    ) -> Result<T>
+    where
+        F: Future<Output = Result<T>>,
+    {
+        if PINNED_CREDS.try_with(|_| ()).is_ok() {
+            return fut.await;
+        }
+        let (creds, _) = self.resolve_credentials(profile_hint)?;
+        PINNED_CREDS.scope(creds, fut).await
+    }
+
     pub(crate) async fn call_raw(
         &self,
         endpoint: &str,
@@ -385,7 +408,10 @@ impl AliyunEcs {
     ) -> Result<(reqwest::StatusCode, ApiBody)> {
         let is_post = method.eq_ignore_ascii_case("POST");
         let idempotent = method.eq_ignore_ascii_case("GET");
-        let (creds, _) = self.resolve_credentials(profile_hint)?;
+        let creds = match PINNED_CREDS.try_with(Clone::clone) {
+            Ok(c) => c,
+            Err(_) => self.resolve_credentials(profile_hint)?.0,
+        };
         let base = endpoint.trim_end_matches('/');
         let encoded = canonical_query_string(params);
         let (full_url, canonical_query, body_bytes, content_type): (_, _, Vec<u8>, Option<&str>) =

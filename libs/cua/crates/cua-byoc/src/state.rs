@@ -44,6 +44,25 @@ struct State {
     /// provider (the rest of [`Store::spent_month`]).
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     spent: std::collections::BTreeMap<String, Spent>,
+    /// Recently confirmed cloud deletions/absences (bounded), so repeat
+    /// deletes and post-sweep sandbox cleanup stay idempotent without
+    /// treating unknown IDs as deleted.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    confirmed_deleted: Vec<ConfirmedDeletion>,
+}
+
+const MAX_CONFIRMED_DELETED: usize = 256;
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+struct ConfirmedDeletion {
+    provider: String,
+    id: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    region: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    account: String,
+    #[serde(default)]
+    confirmed_at: u64,
 }
 
 /// One provider's closed spend in one month.
@@ -444,11 +463,59 @@ impl Store {
                     r.extra.insert(crate::model::STARTED_BY.into(), who);
                 }
             }
+            if !r.id.is_empty() {
+                s.confirmed_deleted
+                    .retain(|d| !(d.provider == r.provider && d.id == r.id));
+            }
             s.resources.retain(|x| !x.same_identity(&r));
             s.resources.push(r);
         })?;
         self.share_spend(&provider);
         Ok(())
+    }
+
+    /// Records that `r` was credibly confirmed deleted or absent in the cloud.
+    pub(crate) fn mark_confirmed_deleted(&self, r: &Resource) -> std::io::Result<()> {
+        if r.id.trim().is_empty() {
+            return Ok(());
+        }
+        let entry = ConfirmedDeletion {
+            provider: r.provider.clone(),
+            id: r.id.clone(),
+            region: r.region.clone(),
+            account: r.account_id().unwrap_or_default().to_string(),
+            confirmed_at: crate::model::now(),
+        };
+        self.update(|s| {
+            s.confirmed_deleted
+                .retain(|d| !(d.provider == entry.provider && d.id == entry.id));
+            s.confirmed_deleted.push(entry);
+            if s.confirmed_deleted.len() > MAX_CONFIRMED_DELETED {
+                let drop_count = s.confirmed_deleted.len() - MAX_CONFIRMED_DELETED;
+                s.confirmed_deleted.drain(..drop_count);
+            }
+        })
+    }
+
+    /// Whether `(provider, id)` was previously confirmed deleted/absent in the
+    /// bound account scope.
+    pub(crate) fn is_confirmed_deleted(
+        &self,
+        provider: &str,
+        id: &str,
+        conn: &Connection,
+    ) -> std::io::Result<bool> {
+        if id.trim().is_empty() {
+            return Ok(false);
+        }
+        let _g = self.lock.lock().expect("cloud state lock");
+        let s = self.read()?;
+        let conn_acc = conn.account.trim();
+        Ok(s.confirmed_deleted.iter().any(|d| {
+            d.provider == provider
+                && d.id == id
+                && (d.account.is_empty() || (!conn_acc.is_empty() && d.account == conn_acc))
+        }))
     }
 
     /// Forgets `r`. What a machine that was created cost this month is

@@ -615,6 +615,57 @@ async fn a_throttled_call_is_retried_a_few_times_then_gives_up() {
     assert_eq!(s.lock().unwrap().calls.len(), 4);
 }
 
+#[tokio::test]
+async fn gcp_sweep_preserves_recorded_zone_for_cross_region_records() {
+    use cua_sandbox_core::byoc::CloudManager as _;
+    let (gcp, s) = start().await;
+    let dir = tempfile::tempdir().unwrap();
+    let store = Arc::new(cua_byoc::Store::new(dir.path()));
+    let clouds = cua_byoc::Clouds::new(
+        dir.path(),
+        vec![Arc::new(gcp) as Arc<dyn CloudApi>],
+        store.clone(),
+    );
+    clouds
+        .connect(
+            &Target {
+                provider: "gcp".into(),
+                project: Some("p".into()),
+                profile: Some("ada@example.com".into()),
+                zone: Some("us-central1-a".into()),
+                ..Default::default()
+            },
+            false,
+            None,
+        )
+        .await
+        .unwrap();
+    store
+        .record(Resource {
+            provider: "gcp".into(),
+            id: "cua-gcp-eu".into(),
+            resource_type: "instance".into(),
+            name: "cua-gcp-eu".into(),
+            region: "europe-west4".into(),
+            zone: "europe-west4-a".into(),
+            state: "running".into(),
+            created: 1,
+            ..Default::default()
+        })
+        .unwrap();
+    s.lock().unwrap().calls.clear();
+    let _ = clouds.sweep(Some("gcp"), true, false).await.unwrap();
+    let calls = s.lock().unwrap().calls.clone();
+    assert!(
+        calls.iter().all(|c| !c.contains("/zones//")),
+        "GCP sweep must never strip a recorded zone into /zones//: {calls:?}"
+    );
+    assert!(
+        calls.iter().any(|c| c.contains("/zones/europe-west4-a/")),
+        "expected cross-region GCP sweep to query the recorded zone europe-west4-a: {calls:?}"
+    );
+}
+
 /// The elastic pool's provider conformance suite against the fake Compute
 /// Engine API.
 #[tokio::test]
