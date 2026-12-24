@@ -638,6 +638,11 @@ impl Resource {
     }
 }
 
+/// The [`Resource::extra`] key that records which cloud account ID the
+/// resource was created in (internal to `cua-byoc`, used to prevent
+/// cross-account deletion or false absence confirmation).
+pub(crate) const RESOURCE_ACCOUNT: &str = "account";
+
 /// The [`Resource::extra`] key that says who started it: an agent's name,
 /// or `user`. Records made before it was kept have none.
 pub const STARTED_BY: &str = "started_by";

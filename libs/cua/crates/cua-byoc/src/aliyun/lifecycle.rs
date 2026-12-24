@@ -11,8 +11,8 @@ use cua_sandbox_core::Error;
 
 use super::AliyunEcs;
 use super::client::{
-    ApiBody, ECS_API_VERSION, api_error_code_message, instance_page, is_instance_not_found,
-    map_api_error, state_of,
+    ApiBody, ECS_API_VERSION, STS_API_VERSION, api_error_code_message, instance_page,
+    is_instance_not_found, map_api_error, state_of,
 };
 use super::existing_vpc;
 use super::net;
@@ -30,11 +30,21 @@ fn is_permission_denied(code: &str) -> bool {
 }
 
 pub(crate) fn effective_region<'a>(conn: &'a Connection, r: &'a Resource) -> &'a str {
-    if r.region.is_empty() {
-        conn.region.as_str()
+    if r.region.trim().is_empty() {
+        conn.region.trim()
     } else {
-        r.region.as_str()
+        r.region.trim()
     }
+}
+
+fn require_region<'a>(conn: &'a Connection, r: &'a Resource) -> Result<&'a str> {
+    let region = effective_region(conn, r);
+    if region.is_empty() {
+        return Err(Error::InvalidArgument(
+            "aliyun-ecs: region is required for instance operations".into(),
+        ));
+    }
+    Ok(region)
 }
 
 /// Normalizes Alibaba Cloud ECS ISO-8601 timestamps into RFC3339 strings
@@ -70,6 +80,62 @@ pub(super) struct InstanceDescription {
 }
 
 impl AliyunEcs {
+    pub(crate) async fn verify_caller_account(
+        &self,
+        conn: &Connection,
+        resource: Option<&Resource>,
+    ) -> Result<Option<String>> {
+        let conn_account = conn.account.trim();
+        let conn_account = (!conn_account.is_empty()).then_some(conn_account);
+        let rec_account = resource
+            .and_then(|r| r.extra.get(model::RESOURCE_ACCOUNT))
+            .map(String::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let expected = match (rec_account, conn_account) {
+            (Some(rec_acc), Some(conn_acc)) if rec_acc != conn_acc => {
+                let target = resource.map_or("", |r| {
+                    if r.id.is_empty() {
+                        r.name.as_str()
+                    } else {
+                        r.id.as_str()
+                    }
+                });
+                return Err(Error::Cloud(format!(
+                    "aliyun-ecs: resource {target} belongs to account {rec_acc}, but connection is bound to account {conn_acc}"
+                )));
+            }
+            (Some(acc), _) | (None, Some(acc)) => acc,
+            (None, None) => return Ok(None),
+        };
+        let profile_hint = self.profile_hint(conn);
+        let identity = self
+            .call_ok(
+                &self.sts_endpoint,
+                "GET",
+                "GetCallerIdentity",
+                STS_API_VERSION,
+                &[],
+                profile_hint,
+            )
+            .await?;
+        let actual = identity["AccountId"]
+            .as_str()
+            .map(str::trim)
+            .unwrap_or_default();
+        if actual.is_empty() {
+            return Err(Error::Cloud(
+                "aliyun-ecs: sts:GetCallerIdentity returned an empty AccountId".into(),
+            ));
+        }
+        if actual != expected {
+            return Err(Error::Cloud(format!(
+                "aliyun-ecs: active credentials belong to account {actual}, expected {expected}"
+            )));
+        }
+        Ok(Some(actual.to_string()))
+    }
+
     pub(super) async fn describe_instance_raw(
         &self,
         conn: &Connection,
@@ -81,7 +147,7 @@ impl AliyunEcs {
                 r.resource_type, r.id
             )));
         }
-        let region = effective_region(conn, r);
+        let region = require_region(conn, r)?;
         let profile_hint = self.profile_hint(conn);
         let ids_json = serde_json::to_string(&[&r.id]).unwrap_or_default();
         let v = self
@@ -209,9 +275,9 @@ impl AliyunEcs {
             for _ in 0..30 {
                 tokio::time::sleep(self.poll_interval()).await;
                 match self
-                    .describe_resource(conn, r)
+                    .describe_instance_raw(conn, r)
                     .await?
-                    .map(|(s, _)| s)
+                    .map(|d| d.state)
                     .as_deref()
                 {
                     Some("pending") => {}
@@ -226,7 +292,7 @@ impl AliyunEcs {
         if matches!(state.as_str(), "stopped" | "terminated" | "deleted") {
             return Ok(());
         }
-        let region = effective_region(conn, r);
+        let region = require_region(conn, r)?;
         let profile_hint = self.profile_hint(conn);
         if state != "stopping" {
             let mut params = vec![
@@ -266,9 +332,9 @@ impl AliyunEcs {
         }
         for _ in 0..60 {
             match self
-                .describe_resource(conn, r)
+                .describe_instance_raw(conn, r)
                 .await?
-                .map(|(s, _)| s)
+                .map(|d| d.state)
                 .as_deref()
             {
                 Some("stopped" | "terminated" | "deleted") | None => return Ok(()),
@@ -286,9 +352,13 @@ impl AliyunEcs {
         conn: &Connection,
         r: &Resource,
     ) -> Result<Option<(String, BTreeMap<String, String>)>> {
-        if r.id.is_empty() {
-            return Ok(None);
+        if r.id.trim().is_empty() {
+            return Err(Error::InvalidArgument(format!(
+                "aliyun-ecs: describe requires one non-empty {} ID",
+                r.resource_type
+            )));
         }
+        self.verify_caller_account(conn, Some(r)).await?;
         if net::is_network_type(&r.resource_type) {
             return net::describe_part(self, conn, r).await;
         }
@@ -309,6 +379,12 @@ impl AliyunEcs {
                 .reject_non_instance_stop_start(conn, r, owner, "stop")
                 .await;
         }
+        if r.id.trim().is_empty() {
+            return Err(Error::InvalidArgument(
+                "aliyun-ecs: stop requires one non-empty instance ID".into(),
+            ));
+        }
+        self.verify_caller_account(conn, Some(r)).await?;
         let Some(owned) = self.inspect_owned_instance(conn, r, owner, "stop").await? else {
             return Err(Error::NotFound(format!("aliyun-ecs instance {}", r.id)));
         };
@@ -329,6 +405,12 @@ impl AliyunEcs {
                 .reject_non_instance_stop_start(conn, r, owner, "start")
                 .await;
         }
+        if r.id.trim().is_empty() {
+            return Err(Error::InvalidArgument(
+                "aliyun-ecs: start requires one non-empty instance ID".into(),
+            ));
+        }
+        self.verify_caller_account(conn, Some(r)).await?;
         let Some(owned) = self.inspect_owned_instance(conn, r, owner, "start").await? else {
             return Err(Error::NotFound(format!("aliyun-ecs instance {}", r.id)));
         };
@@ -342,9 +424,9 @@ impl AliyunEcs {
         if state == "stopping" {
             for _ in 0..60 {
                 match self
-                    .describe_resource(conn, r)
+                    .describe_instance_raw(conn, r)
                     .await?
-                    .map(|(s, _)| s)
+                    .map(|d| d.state)
                     .as_deref()
                 {
                     Some("stopping") => tokio::time::sleep(self.poll_interval()).await,
@@ -352,7 +434,7 @@ impl AliyunEcs {
                 }
             }
         }
-        let region = effective_region(conn, r);
+        let region = require_region(conn, r)?;
         let profile_hint = self.profile_hint(conn);
         self.call_ok(
             &self.ecs_endpoint(region),
@@ -508,12 +590,23 @@ impl AliyunEcs {
         owner: &str,
     ) -> Result<SweepDelete> {
         existing_vpc::guard_user_network_untouched(conn, r)?;
+        if r.id.trim().is_empty() {
+            return Err(Error::InvalidArgument(format!(
+                "aliyun-ecs: delete requires one non-empty {} ID",
+                r.resource_type
+            )));
+        }
         if net::is_network_type(&r.resource_type) {
+            self.verify_caller_account(conn, Some(r)).await?;
             return net::delete_part_owned(self, conn, r, Some(owner)).await;
         }
-        if r.resource_type != "instance" || r.id.is_empty() {
-            return Ok(SweepDelete::Deleted);
+        if r.resource_type != "instance" {
+            return Err(Error::InvalidArgument(format!(
+                "aliyun-ecs: cannot delete {}",
+                r.resource_type
+            )));
         }
+        self.verify_caller_account(conn, Some(r)).await?;
         let Some(owned) = self
             .inspect_owned_instance(conn, r, owner, "delete")
             .await?
@@ -529,7 +622,7 @@ impl AliyunEcs {
                 )
                 .await;
         }
-        let region = effective_region(conn, r);
+        let region = require_region(conn, r)?;
         let profile_hint = self.profile_hint(conn);
         let (status, body) = self
             .call_raw(
@@ -589,6 +682,12 @@ impl AliyunEcs {
         conn: &Connection,
         owner: &str,
     ) -> Result<Vec<Resource>> {
+        if conn.region.trim().is_empty() {
+            return Err(Error::InvalidArgument(
+                "aliyun-ecs: region is required to list owned resources".into(),
+            ));
+        }
+        let verified_account = self.verify_caller_account(conn, None).await?;
         let profile_hint = self.profile_hint(conn);
         let mut base = vec![("RegionId".into(), conn.region.clone())];
         base.extend(net::owner_tag_filters(owner));
@@ -684,6 +783,9 @@ impl AliyunEcs {
                     model::rfc3339(auto_release),
                 );
             }
+            if let Some(ref acc) = verified_account {
+                r.extra.insert(model::RESOURCE_ACCOUNT.into(), acc.clone());
+            }
             out.push(r);
         }
         let mut parts = net::list_parts(self, conn, owner).await?;
@@ -693,6 +795,10 @@ impl AliyunEcs {
                     model::DECOMMISSIONING_HOLD.into(),
                     net::auto_release_hold_reason(rel_opt.as_deref()),
                 );
+            }
+            if let Some(ref acc) = verified_account {
+                part.extra
+                    .insert(model::RESOURCE_ACCOUNT.into(), acc.clone());
             }
         }
         out.extend(parts);

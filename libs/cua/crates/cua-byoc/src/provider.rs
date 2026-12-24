@@ -78,9 +78,18 @@ pub struct CloudSandboxes {
 
 pub(crate) fn merge_refreshed_record(rec: &Resource, fresh: Resource) -> Resource {
     let mut updated = rec.clone();
-    updated.name = fresh.name;
-    updated.region = fresh.region;
-    updated.zone = fresh.zone;
+    if updated.id.is_empty() && !fresh.id.is_empty() {
+        updated.id = fresh.id;
+    }
+    if !fresh.name.is_empty() {
+        updated.name = fresh.name;
+    }
+    if !fresh.region.is_empty() {
+        updated.region = fresh.region;
+    }
+    if !fresh.zone.is_empty() {
+        updated.zone = fresh.zone;
+    }
     updated.state = if rec.state == "failed" {
         rec.state.clone()
     } else {
@@ -268,17 +277,96 @@ impl CloudSandboxes {
     }
 
     /// Deletes what a failed create made (best effort; what could not be
-    /// deleted stays recorded, for the sweeper).
+    /// deleted or verified stays recorded, for the sweeper).
     async fn rollback(&self, conn: &Connection, owner: &str, made: &[Resource], machine: &str) {
         for r in made {
+            let mut scoped = conn.clone();
+            if !r.region.is_empty() && r.region != conn.region {
+                scoped.region = r.region.clone();
+                scoped.zone = String::new();
+            }
             if r.id.is_empty() {
-                let listed = self.api.list_owned(conn, owner).await.unwrap_or_default();
-                if !listed.iter().any(|x| x.name == r.name) {
-                    let _ = self.store.forget(r);
+                match self.api.list_owned(&scoped, owner).await {
+                    Ok(listed) => {
+                        let matches: Vec<Resource> = listed
+                            .into_iter()
+                            .filter(|x| r.same_identity(x) && !x.id.is_empty())
+                            .collect();
+                        if matches.is_empty() {
+                            let _ = self.store.forget(r);
+                        } else if matches.len() == 1 {
+                            let mut found =
+                                merge_refreshed_record(r, matches.into_iter().next().unwrap());
+                            let _ = self.store.record(found.clone());
+                            match self.api.delete(&scoped, &found, owner).await {
+                                Ok(()) => {
+                                    let _ = self.store.forget(&found);
+                                    self.store.audit(audit::of_resource(
+                                        "resource_deleted",
+                                        &found,
+                                        "rollback",
+                                        "ok",
+                                        "the create failed",
+                                    ));
+                                }
+                                Err(e) => {
+                                    self.store.audit(audit::of_resource(
+                                        "resource_deleted",
+                                        &found,
+                                        "rollback",
+                                        "failed",
+                                        &e.to_string(),
+                                    ));
+                                    tracing::warn!(
+                                        resource = %found.id,
+                                        "rollback left it for the sweeper: {e}"
+                                    );
+                                    found.state = "failed".into();
+                                    if !self.refresh_record(&scoped, owner, &found).await {
+                                        let _ = self.store.record(found);
+                                    }
+                                }
+                            }
+                        } else {
+                            let detail = format!(
+                                "ambiguous rollback lookup matched {} resources for {}",
+                                matches.len(),
+                                r.name
+                            );
+                            self.store.audit(audit::of_resource(
+                                "resource_deleted",
+                                r,
+                                "rollback",
+                                "failed",
+                                &detail,
+                            ));
+                            tracing::warn!(resource = %r.name, "{detail}; keeping pending record");
+                            let mut failed = r.clone();
+                            failed.state = "failed".into();
+                            let _ = self.store.record(failed);
+                        }
+                    }
+                    Err(e) => {
+                        let detail = format!("could not verify pending resource: {e}");
+                        self.store.audit(audit::of_resource(
+                            "resource_deleted",
+                            r,
+                            "rollback",
+                            "failed",
+                            &detail,
+                        ));
+                        tracing::warn!(
+                            resource = %r.name,
+                            "rollback left pending record for the sweeper: {detail}"
+                        );
+                        let mut failed = r.clone();
+                        failed.state = "failed".into();
+                        let _ = self.store.record(failed);
+                    }
                 }
                 continue;
             }
-            match self.api.delete(conn, r, owner).await {
+            match self.api.delete(&scoped, r, owner).await {
                 Ok(()) => {
                     let _ = self.store.forget(r);
                     self.store.audit(audit::of_resource(
@@ -300,7 +388,7 @@ impl CloudSandboxes {
                     tracing::warn!(resource = %r.id, "rollback left it for the sweeper: {e}");
                     let mut failed = r.clone();
                     failed.state = "failed".into();
-                    if !self.refresh_record(conn, owner, &failed).await {
+                    if !self.refresh_record(&scoped, owner, &failed).await {
                         let _ = self.store.record(failed);
                     }
                 }
@@ -721,6 +809,10 @@ impl cua_sandbox_core::Provider for CloudSandboxes {
         rec.extra.insert(detail::MACHINE_TYPE.into(), machine_type);
         rec.extra
             .insert(detail::USD_PER_HOUR.into(), format!("{eff_usd:.4}"));
+        if !conn.account.trim().is_empty() {
+            rec.extra
+                .insert(model::RESOURCE_ACCOUNT.into(), conn.account.trim().into());
+        }
         if matches!(self.api.tier(), Tier::Vm) {
             let detail_rt = if effective_runtime == "native" {
                 "native"
@@ -798,7 +890,7 @@ impl cua_sandbox_core::Provider for CloudSandboxes {
         };
         let mut all = Vec::new();
         for (i, r) in made.into_iter().enumerate() {
-            let r = if i == 0 {
+            let mut r = if i == 0 {
                 rec.id = r.id.clone();
                 rec.state = r.state.clone();
                 rec.extra.extend(r.extra.clone());
@@ -806,6 +898,10 @@ impl cua_sandbox_core::Provider for CloudSandboxes {
             } else {
                 r
             };
+            if !conn.account.trim().is_empty() && !r.extra.contains_key(model::RESOURCE_ACCOUNT) {
+                r.extra
+                    .insert(model::RESOURCE_ACCOUNT.into(), conn.account.trim().into());
+            }
             self.store.record(r.clone()).map_err(Self::io)?;
             self.store.audit(audit::of_resource(
                 "resource_created",
@@ -893,23 +989,52 @@ impl cua_sandbox_core::Provider for CloudSandboxes {
     }
 
     async fn delete(&self, id: &str) -> Result<()> {
+        if id.trim().is_empty() {
+            return Err(Error::InvalidArgument(format!(
+                "{}: cannot delete resource with an empty ID",
+                self.api.name()
+            )));
+        }
         let conn = self.connection()?;
         let owner = self.store.owner_id().map_err(Self::io)?;
-        let rec = match self.record_of(id)? {
-            Some(r) => r,
+        let (rec, recovered) = match self.record_of(id)? {
+            Some(r) => (r, false),
             None => {
-                // Not recorded here: only a resource tagged with this owner
-                // is deleted (a create from this home that died before its
-                // record was written).
+                // Not recorded here: only a resource verified in this owner's
+                // current region listing may be deleted. A miss in a filtered
+                // listing alone cannot prove absence across regions, accounts,
+                // or changed ownership tags.
                 let listed = self.api.list_owned(&conn, &owner).await?;
-                match listed.into_iter().find(|r| r.id == id) {
-                    Some(r) => r,
+                match listed.into_iter().find(|r| {
+                    r.provider == self.api.name()
+                        && matches!(r.resource_type.as_str(), "instance" | "sandbox")
+                        && r.id == id
+                }) {
+                    Some(r) => (r, true),
+                    None if self.api.name() == "aliyun-ecs" => {
+                        return Err(Error::Cloud(format!(
+                            "{}: cannot confirm deletion of unrecorded {} {id} from the current {} ownership listing alone \
+                             (it may exist in another region, under changed ownership tags, or in another account)",
+                            self.api.name(),
+                            match self.api.tier() {
+                                Tier::Vm => "instance",
+                                Tier::Sandbox => "sandbox",
+                            },
+                            if conn.region.is_empty() {
+                                "connection"
+                            } else {
+                                conn.region.as_str()
+                            }
+                        )));
+                    }
                     None => return Ok(()),
                 }
             }
         };
         if let Err(e) = self.api.delete(&conn, &rec, &owner).await {
-            self.refresh_record(&conn, &owner, &rec).await;
+            if !self.refresh_record(&conn, &owner, &rec).await && recovered {
+                let _ = self.store.record(rec.clone());
+            }
             self.store.audit(audit::of_resource(
                 "resource_deleted",
                 &rec,

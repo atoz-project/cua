@@ -21,7 +21,8 @@ use super::sig::{
     parse_instance_ids_param, parse_query_params, parse_tags, verify_acs3_signature,
 };
 use super::state::{
-    BootCallback, BootFailMode, FakeAliyun, FakeInstance, RecordedCall, RunHook, S, StateCallback,
+    BootCallback, BootFailMode, DeleteErrorHook, FakeAliyun, FakeInstance, RecordedCall, RunHook,
+    S, StateCallback,
 };
 
 pub(crate) type Params = BTreeMap<String, String>;
@@ -31,6 +32,7 @@ pub struct PostHooks {
     pub boot: Option<(FakeInstance, Params, BootCallback)>,
     pub run_instance: Option<(String, Params, RunHook)>,
     pub power: Vec<(FakeInstance, bool, StateCallback)>,
+    pub delete_error: Vec<(String, DeleteErrorHook)>,
 }
 
 impl PostHooks {
@@ -43,6 +45,9 @@ impl PostHooks {
         }
         for (inst, online, cb) in self.power {
             cb(&inst, online);
+        }
+        for (id, cb) in self.delete_error {
+            cb(&id);
         }
     }
 }
@@ -208,7 +213,8 @@ pub fn dispatch_locked(
 
     let resp = match (version.as_str(), action.as_str()) {
         ("2015-04-01", "GetCallerIdentity") => ok(json!({
-            "AccountId": "123456789012", "Arn": "acs:ram::123456789012:user/cua-byoc",
+            "AccountId": f.account_id,
+            "Arn": format!("acs:ram::{}:user/cua-byoc", f.account_id),
             "IdentityType": "RAMUser", "PrincipalId": "20000001",
             "RequestId": "req-sts-1", "UserId": "20000001"
         })),
@@ -269,14 +275,18 @@ pub fn dispatch_locked(
 }
 
 fn handle_describe_instances(f: &mut FakeAliyun, params: &Params) -> Response {
-    if let Some(response) = &f.describe_instances_response {
+    let region = params.get("RegionId").cloned();
+    let fault_applies = f
+        .describe_instances_fault_region
+        .as_ref()
+        .is_none_or(|r| region.as_deref() == Some(r.as_str()));
+    if fault_applies && let Some(response) = &f.describe_instances_response {
         return ok(response.clone());
     }
     let tag_filters = parse_tags(params);
     let id_filter: Option<Vec<String>> = params
         .get("InstanceIds")
         .and_then(|s| serde_json::from_str::<Vec<String>>(s).ok());
-    let region = params.get("RegionId").cloned();
     let items: Vec<Value> = f
         .instances
         .values_mut()
@@ -297,7 +307,22 @@ fn handle_describe_instances(f: &mut FakeAliyun, params: &Params) -> Response {
             inst.to_api_json()
         })
         .collect();
-    paged_ok("Instances", "Instance", items, params, "req-instances-1")
+    let (page, total, page_num, page_size) = paginate(items, params);
+    let mut payload = json!({
+        "Instances": { "Instance": page },
+        "TotalCount": total,
+        "PageNumber": page_num,
+        "PageSize": page_size,
+        "RequestId": "req-instances-1"
+    });
+    if fault_applies {
+        if f.describe_instances_omit_total_count {
+            payload.as_object_mut().unwrap().remove("TotalCount");
+        } else if let Some(ref total_override) = f.describe_instances_total_count_override {
+            payload["TotalCount"] = total_override.clone();
+        }
+    }
+    ok(payload)
 }
 
 fn check_image_instance_match(f: &FakeAliyun, params: &Params) -> Option<Response> {
@@ -467,6 +492,9 @@ fn handle_run_instances(f: &mut FakeAliyun, params: &Params, hooks: &mut PostHoo
     if let Some(cb) = f.on_run_instance.clone() {
         hooks.run_instance = Some((id.clone(), params.clone(), cb));
     }
+    if f.omit_run_instance_ids {
+        return ok(json!({ "RequestId": "req-run-1" }));
+    }
     ok(json!({ "InstanceIdSets": { "InstanceIdSet": [id] }, "RequestId": "req-run-1" }))
 }
 
@@ -614,6 +642,18 @@ fn handle_instance_ops(
             ok(json!({ "RequestId": "req-tag-1" }))
         }
         "DeleteInstance" | "DeleteInstances" => {
+            if let Some((st, code, msg)) = f.delete_instance_error.clone() {
+                if let Some(cb) = f.on_delete_error.clone() {
+                    for id in parse_instance_ids_param(params) {
+                        hooks.delete_error.push((id, cb.clone()));
+                    }
+                }
+                return err(
+                    StatusCode::from_u16(st).unwrap_or(StatusCode::BAD_REQUEST),
+                    &code,
+                    &msg,
+                );
+            }
             if f.fail_delete {
                 return err(
                     StatusCode::INTERNAL_SERVER_ERROR,

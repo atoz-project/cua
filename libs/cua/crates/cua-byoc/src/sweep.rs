@@ -132,11 +132,25 @@ pub struct SweepOpts<'a> {
     pub forget_missing: bool,
 }
 
+fn account_matches(rec: &Resource, conn: &Connection) -> bool {
+    match rec
+        .extra
+        .get(model::RESOURCE_ACCOUNT)
+        .map(String::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(rec_account) => !conn.account.trim().is_empty() && conn.account.trim() == rec_account,
+        None => true,
+    }
+}
+
 /// Whether the cloud, asked through `conn`, can answer for `rec`: the
-/// record is from the connection's region (and zone). A record from
+/// record is from the connection's account, region (and zone). A record from
 /// anywhere else is only unverified when it is not listed.
 pub fn in_scope(rec: &Resource, conn: &Connection) -> bool {
-    !rec.region.is_empty()
+    account_matches(rec, conn)
+        && !rec.region.is_empty()
         && rec.region == conn.region
         && (rec.zone.is_empty() || conn.zone.is_empty() || rec.zone == conn.zone)
 }
@@ -294,6 +308,13 @@ pub async fn sweep_provider(
                     }
                 }
                 Err(e) => {
+                    if let Some(rec) = records
+                        .iter()
+                        .find(|rec| rec.id.is_empty() && rec.same_identity(r))
+                    {
+                        let updated = crate::provider::merge_refreshed_record(rec, r.clone());
+                        let _ = store.record(updated);
+                    }
                     item.action = "failed".into();
                     item.reason = format!("{}: {e}", v.reason);
                     store.audit(audit::of_resource(
@@ -308,53 +329,85 @@ pub async fn sweep_provider(
         }
         out.push(item);
     }
-    // Records whose resource is gone from the cloud.
+    // Records whose resource is not in the verified ownership listing.
+    enum MissingOutcome {
+        Gone(&'static str),
+        Keep {
+            state: Option<String>,
+            reason: String,
+        },
+    }
     for rec in records
         .iter()
         .filter(|r| r.resource_type != model::RELAY_MACHINE)
     {
-        if rec.id.is_empty() && t.saturating_sub(rec.created) < GRACE_SECS {
+        if rec.id.is_empty() && rec.state != "failed" && t.saturating_sub(rec.created) < GRACE_SECS
+        {
             continue;
         }
         if listed.iter().any(|r| rec.same_identity(r)) {
             continue;
         }
-        // Not in the listing. Gone or no longer Cua-owned only if the cloud,
-        // asked where the record says it lives, says so; otherwise it is
-        // simply not seen and stays recorded.
+        // Not in the listing. Confirmed gone only when the cloud, asked in the
+        // record's bound account and region, proves absence. Ownership changes
+        // on live instances/sandboxes and inconclusive/unscoped lookups stay
+        // tracked so nothing is falsely marked gone.
         let scoped = swept.iter().any(|c| in_scope(rec, c));
-        let gone_reason = if rec.id.is_empty() {
-            Some("no longer in the cloud")
+        let outcome = if rec.id.is_empty() {
+            if scoped {
+                MissingOutcome::Gone("no longer in the cloud")
+            } else {
+                let reason = if !account_matches(rec, conn) {
+                    "recorded in a different account than this connection: not checked, left alone"
+                        .to_string()
+                } else {
+                    format!(
+                        "recorded in {}, which did not answer (this connection is in {}): not checked, left alone",
+                        if rec.region.is_empty() {
+                            "an unknown region"
+                        } else {
+                            &rec.region
+                        },
+                        conn.region
+                    )
+                };
+                MissingOutcome::Keep {
+                    state: None,
+                    reason,
+                }
+            }
         } else if scoped {
             match provider.describe(conn_for(&rec.region), rec).await {
-                Ok(None) => Some("no longer in the cloud"),
-                Ok(Some((_, tags))) if !model::is_ours(&tags, &owner) => {
-                    Some("not Cua-owned in the cloud")
+                Ok(None) => MissingOutcome::Gone("no longer in the cloud"),
+                Ok(Some((_, tags))) if !model::is_ours(&tags, &owner) && is_shared(rec) => {
+                    MissingOutcome::Gone("not Cua-owned in the cloud")
                 }
-                Ok(Some(_)) | Err(_) => None,
+                Ok(Some((state, tags))) if !model::is_ours(&tags, &owner) => MissingOutcome::Keep {
+                    state: Some(state),
+                    reason: "still exists in the cloud, not Cua-owned: not deleted, record kept"
+                        .to_string(),
+                },
+                Ok(Some((state, _))) => MissingOutcome::Keep {
+                    state: Some(state),
+                    reason: "still exists in the cloud: its record is left alone".to_string(),
+                },
+                Err(e) => MissingOutcome::Keep {
+                    state: None,
+                    reason: format!(
+                        "could not verify in {}: {e}; its record is left alone",
+                        if rec.region.is_empty() {
+                            conn.region.as_str()
+                        } else {
+                            rec.region.as_str()
+                        }
+                    ),
+                },
             }
         } else {
-            None
-        };
-        let mut w = rec.wire(t);
-        if let Some(reason) = gone_reason
-            && forget_missing
-        {
-            if !dry_run {
-                let _ = store.forget(rec);
-            }
-            w.state = "gone".into();
-            out.push(CloudSweepItem {
-                resource: w,
-                action: if dry_run {
-                    "forget".into()
-                } else {
-                    "forgotten".into()
-                },
-                reason: reason.into(),
-            });
-        } else if !rec.id.is_empty() {
-            let reason = if !scoped {
+            let reason = if !account_matches(rec, conn) {
+                "recorded in a different account than this connection: not checked, left alone"
+                    .to_string()
+            } else {
                 format!(
                     "recorded in {}, which did not answer (this connection is in {}): not checked, left alone",
                     if rec.region.is_empty() {
@@ -364,15 +417,54 @@ pub async fn sweep_provider(
                     },
                     conn.region
                 )
-            } else {
-                "not seen in the cloud: its record is left alone".to_string()
             };
-            tracing::debug!(resource = %rec.id, "{reason}");
-            out.push(CloudSweepItem {
-                resource: w,
-                action: "keep".into(),
+            MissingOutcome::Keep {
+                state: None,
                 reason,
-            });
+            }
+        };
+        let mut w = rec.wire(t);
+        match outcome {
+            MissingOutcome::Gone(reason) if forget_missing => {
+                if !dry_run {
+                    let _ = store.forget(rec);
+                }
+                w.state = "gone".into();
+                out.push(CloudSweepItem {
+                    resource: w,
+                    action: if dry_run {
+                        "forget".into()
+                    } else {
+                        "forgotten".into()
+                    },
+                    reason: reason.into(),
+                });
+            }
+            MissingOutcome::Gone(_) => {
+                if !rec.id.is_empty() {
+                    let reason = "not seen in the cloud: its record is left alone".to_string();
+                    tracing::debug!(resource = %rec.id, "{reason}");
+                    out.push(CloudSweepItem {
+                        resource: w,
+                        action: "keep".into(),
+                        reason,
+                    });
+                }
+            }
+            MissingOutcome::Keep { state, reason } => {
+                if let Some(s) = state {
+                    w.state = s;
+                }
+                tracing::debug!(
+                    resource = %if rec.id.is_empty() { &rec.name } else { &rec.id },
+                    "{reason}"
+                );
+                out.push(CloudSweepItem {
+                    resource: w,
+                    action: "keep".into(),
+                    reason,
+                });
+            }
         }
     }
     Ok(out)
@@ -483,15 +575,61 @@ pub(crate) async fn live_resources(
             continue;
         }
         if rec.id.is_empty() {
-            if t.saturating_sub(rec.created) < GRACE_SECS {
+            if !account_matches(&rec, conn) {
                 out.push(Live {
                     resource: rec,
-                    unverified: None,
+                    unverified: Some("recorded in a different account than this connection".into()),
                 });
+                continue;
+            }
+            if rec.region.is_empty() {
+                out.push(Live {
+                    resource: rec,
+                    unverified: Some(format!(
+                        "recorded in an unknown region, outside this connection's {}",
+                        conn.region
+                    )),
+                });
+                continue;
+            }
+            if in_scope(&rec, conn) {
+                if rec.state != "failed" && t.saturating_sub(rec.created) < GRACE_SECS {
+                    out.push(Live {
+                        resource: rec,
+                        unverified: None,
+                    });
+                }
+                continue;
+            }
+            let mut there = conn.clone();
+            there.region = rec.region.clone();
+            there.zone = String::new();
+            match p.list_owned(&there, &owner).await {
+                Ok(rows) if rows.iter().any(|r| rec.same_identity(r)) => out.push(Live {
+                    resource: rec,
+                    unverified: None,
+                }),
+                Ok(_) => {
+                    if rec.state != "failed" && t.saturating_sub(rec.created) < GRACE_SECS {
+                        out.push(Live {
+                            resource: rec,
+                            unverified: None,
+                        });
+                    }
+                }
+                Err(e) => out.push(Live {
+                    resource: rec,
+                    unverified: Some(format!(
+                        "recorded in {}, could not be checked: {e}",
+                        there.region
+                    )),
+                }),
             }
             continue;
         }
-        let unverified = if rec.region.is_empty() && !in_scope(&rec, conn) {
+        let unverified = if !account_matches(&rec, conn) {
+            Some("recorded in a different account than this connection".into())
+        } else if rec.region.is_empty() && !in_scope(&rec, conn) {
             Some(format!(
                 "recorded in an unknown region, outside this connection's {}",
                 conn.region
@@ -504,6 +642,10 @@ pub(crate) async fn live_resources(
             }
             match p.describe(&there, &rec).await {
                 Ok(Some((_, tags))) if model::is_ours(&tags, &owner) => None,
+                Ok(Some((state, _))) if !is_shared(&rec) => Some(format!(
+                    "recorded in {}, still exists as {state} with changed ownership tags",
+                    there.region
+                )),
                 Ok(_) => continue,
                 Err(e) => Some(format!(
                     "recorded in {}, could not be checked: {e}",
