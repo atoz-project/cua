@@ -398,13 +398,6 @@ pub trait CloudApi: Send + Sync + 'static {
         Ok(PendingVerification::UseListing)
     }
 
-    /// Consumes whether a failed create named `name` was explicitly refused
-    /// before or without allocating a cloud resource.
-    #[doc(hidden)]
-    fn take_unallocated_create(&self, _name: &str) -> bool {
-        false
-    }
-
     /// What it supplies to the elastic pool, how it bills, where and its
     /// limits (`provider-contract.md`). Default: nothing (one sandbox per
     /// machine only).

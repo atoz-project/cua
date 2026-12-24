@@ -24,7 +24,7 @@ pub mod sizing;
 pub mod vpc;
 pub mod zones;
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -86,7 +86,6 @@ pub struct AliyunEcs {
     aliyun_config: Option<PathBuf>,
     net_locks: NetLocks,
     poll: Duration,
-    unallocated_creates: Mutex<VecDeque<String>>,
 }
 
 impl Default for AliyunEcs {
@@ -120,7 +119,6 @@ impl AliyunEcs {
             aliyun_config: auth::default_aliyun_config_path(),
             net_locks: NetLocks::new(),
             poll: Duration::from_secs(2),
-            unallocated_creates: Mutex::new(VecDeque::new()),
         }
     }
 
@@ -145,30 +143,20 @@ impl AliyunEcs {
             aliyun_config,
             net_locks: NetLocks::new(),
             poll: Duration::from_secs(2),
-            unallocated_creates: Mutex::new(VecDeque::new()),
         }
     }
 
-    fn mark_unallocated_create(&self, name: &str) {
-        if name.trim().is_empty() {
-            return;
+    async fn cleanup_failed_provision_network(
+        &self,
+        conn: &Connection,
+        owner: &str,
+        made_vsw: Option<&Resource>,
+        made: &[Resource],
+    ) {
+        if let Some(vsw) = made_vsw {
+            let _ = net::delete_part_owned(self, conn, vsw, Some(owner)).await;
         }
-        let mut q = self.unallocated_creates.lock().unwrap();
-        q.retain(|x| x != name);
-        q.push_back(name.to_string());
-        while q.len() > 64 {
-            q.pop_front();
-        }
-    }
-
-    fn clear_unallocated_create(&self, name: &str) {
-        if name.trim().is_empty() {
-            return;
-        }
-        self.unallocated_creates
-            .lock()
-            .unwrap()
-            .retain(|x| x != name);
+        net::rollback_made(self, conn, made).await;
     }
 
     /// Overrides the polling interval for state waits and dependency retries (for fast tests).
@@ -759,16 +747,22 @@ impl CloudApi for AliyunEcs {
                     {
                         Ok((status, body)) if status.is_success() => {
                             let ApiBody::Json(v) = body else {
-                                if let Some(ref vsw) = made_vsw {
-                                    let _ = net::delete_part_owned(
-                                        self,
+                                if !crate::provider::in_managed_provision() {
+                                    self.cleanup_missing_id_instance(
                                         &effective_conn,
-                                        vsw,
-                                        Some(&owner),
+                                        &verified_account,
+                                        spec,
+                                        &owner,
                                     )
                                     .await;
                                 }
-                                net::rollback_made(self, &effective_conn, &net.made).await;
+                                self.cleanup_failed_provision_network(
+                                    &effective_conn,
+                                    &owner,
+                                    made_vsw.as_ref(),
+                                    &net.made,
+                                )
+                                .await;
                                 return Err(cloud_err(
                                     "aliyun-ecs",
                                     "RunInstances",
@@ -782,16 +776,22 @@ impl CloudApi for AliyunEcs {
                                 .map(str::trim)
                                 .filter(|s| !s.is_empty())
                             else {
-                                if let Some(ref vsw) = made_vsw {
-                                    let _ = net::delete_part_owned(
-                                        self,
+                                if !crate::provider::in_managed_provision() {
+                                    self.cleanup_missing_id_instance(
                                         &effective_conn,
-                                        vsw,
-                                        Some(&owner),
+                                        &verified_account,
+                                        spec,
+                                        &owner,
                                     )
                                     .await;
                                 }
-                                net::rollback_made(self, &effective_conn, &net.made).await;
+                                self.cleanup_failed_provision_network(
+                                    &effective_conn,
+                                    &owner,
+                                    made_vsw.as_ref(),
+                                    &net.made,
+                                )
+                                .await;
                                 return Err(cloud_err(
                                     "aliyun-ecs",
                                     "RunInstances",
@@ -852,33 +852,36 @@ impl CloudApi for AliyunEcs {
                                 ApiBody::Text(_) => String::new(),
                             };
                             let err = map_api_error("RunInstances", ECS_API_VERSION, status, &body);
-                            if let Some(ref vsw) = made_vsw {
-                                let _ = net::delete_part_owned(
-                                    self,
-                                    &effective_conn,
-                                    vsw,
-                                    Some(&owner),
-                                )
-                                .await;
-                            }
                             if is_zone_capacity_error(&code) {
+                                if let Some(ref vsw) = made_vsw {
+                                    let _ = net::delete_part_owned(
+                                        self,
+                                        &effective_conn,
+                                        vsw,
+                                        Some(&owner),
+                                    )
+                                    .await;
+                                }
                                 tried.push(format!("{} ({vswitch_id}): {err}", cand.zone_id));
                                 continue;
                             }
-                            net::rollback_made(self, &effective_conn, &net.made).await;
+                            self.cleanup_failed_provision_network(
+                                &effective_conn,
+                                &owner,
+                                made_vsw.as_ref(),
+                                &net.made,
+                            )
+                            .await;
                             return Err(err);
                         }
                         Err(e) => {
-                            if let Some(ref vsw) = made_vsw {
-                                let _ = net::delete_part_owned(
-                                    self,
-                                    &effective_conn,
-                                    vsw,
-                                    Some(&owner),
-                                )
-                                .await;
-                            }
-                            net::rollback_made(self, &effective_conn, &net.made).await;
+                            self.cleanup_failed_provision_network(
+                                &effective_conn,
+                                &owner,
+                                made_vsw.as_ref(),
+                                &net.made,
+                            )
+                            .await;
                             return Err(e);
                         }
                     }
@@ -895,9 +898,7 @@ impl CloudApi for AliyunEcs {
         }
         .await;
         if outcome.is_err() && !allocation_uncertain {
-            self.mark_unallocated_create(&spec.name);
-        } else {
-            self.clear_unallocated_create(&spec.name);
+            crate::provider::mark_provision_unallocated(true);
         }
         outcome
     }
@@ -942,13 +943,6 @@ impl CloudApi for AliyunEcs {
         owner: &str,
     ) -> Result<PendingVerification> {
         self.verify_pending_resource(conn, r, owner).await
-    }
-
-    fn take_unallocated_create(&self, name: &str) -> bool {
-        let mut q = self.unallocated_creates.lock().unwrap();
-        let before = q.len();
-        q.retain(|x| x != name);
-        q.len() != before
     }
 
     async fn boot_log(&self, conn: &Connection, r: &Resource) -> Result<Option<String>> {

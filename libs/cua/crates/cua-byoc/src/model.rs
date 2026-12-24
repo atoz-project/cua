@@ -628,13 +628,15 @@ impl Resource {
 
     /// Whether `self` and `other` refer to the same cloud resource: same
     /// provider and type, and the same cloud id (or, while one is pending,
-    /// the same name without conflicting region, account, or machine id).
+    /// the same name — and for Aliyun ECS instances, matching bound origin
+    /// region/account and stable creation machine ID so renames still replace
+    /// the pending record while unlabeled instances never collide with it).
     pub fn same_identity(&self, other: &Self) -> bool {
         self.provider == other.provider
             && self.resource_type == other.resource_type
             && if !self.id.is_empty() && !other.id.is_empty() {
                 self.id == other.id
-            } else {
+            } else if self.provider == "aliyun-ecs" && self.resource_type == "instance" {
                 let region_ok = self.region.trim().is_empty()
                     || other.region.trim().is_empty()
                     || self.region.trim() == other.region.trim();
@@ -642,16 +644,19 @@ impl Resource {
                     (Some(a), Some(b)) => a == b,
                     _ => true,
                 };
-                let machine_ok = match (self.machine_id(), other.machine_id()) {
+                if !region_ok || !account_ok {
+                    return false;
+                }
+                match (self.machine_id(), other.machine_id()) {
+                    // For Aliyun ECS instances, `cua-machine` is the immutable
+                    // creation identity: matching machine IDs still refer to the
+                    // same pending instance even if the cloud InstanceName changed.
                     (Some(a), Some(b)) => a == b,
-                    (None, None) => true,
+                    (None, None) => !self.name.is_empty() && self.name == other.name,
                     (Some(_), None) | (None, Some(_)) => false,
-                };
-                !self.name.is_empty()
-                    && self.name == other.name
-                    && region_ok
-                    && account_ok
-                    && machine_ok
+                }
+            } else {
+                !self.name.is_empty() && self.name == other.name
             }
     }
 

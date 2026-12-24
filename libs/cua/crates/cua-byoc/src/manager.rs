@@ -549,6 +549,10 @@ impl CloudManager for Clouds {
             .map(|c| c.effective_relay_mode())
     }
 
+    fn register_sandbox_state_dir(&self, dir: &Path) {
+        self.store.register_sandbox_state_dir(dir);
+    }
+
     async fn status(&self, provider: Option<&str>) -> Result<CloudStatusReport> {
         if let Some(n) = provider {
             self.api(n)?;

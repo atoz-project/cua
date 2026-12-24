@@ -102,6 +102,13 @@ fn aliyun_concrete_origin_conflict(
             cloud.region.trim()
         ));
     }
+    if let (Some(rec_machine), Some(cloud_machine)) = (rec.machine_id(), cloud.machine_id())
+        && rec_machine != cloud_machine
+    {
+        return Some(format!(
+            "recorded machine ID {rec_machine} conflicts with cloud tag {cloud_machine}: not deleted, record kept"
+        ));
+    }
     None
 }
 
@@ -153,14 +160,23 @@ pub(crate) async fn evaluate_pending(
             }
         }
         Ok(PendingVerification::Absent) => {
-            if is_aliyun_instance(rec) && !rec.is_unallocated_create() && in_rollback {
-                let msg =
-                    "create allocation is uncertain; empty rollback listing cannot confirm absence"
-                        .to_string();
-                PendingDisposition::Keep {
-                    state: None,
-                    reason: format!("{msg}: left alone"),
-                    unverified: Some(msg),
+            if is_aliyun_instance(rec) {
+                if rec.is_unallocated_create() {
+                    PendingDisposition::ConfirmedAbsent
+                } else if in_rollback || now_ts.saturating_sub(rec.created) < GRACE_SECS {
+                    let msg = if in_rollback {
+                        "create allocation is uncertain; empty rollback listing cannot confirm absence"
+                    } else {
+                        "create allocation is uncertain and within grace period"
+                    }
+                    .to_string();
+                    PendingDisposition::Keep {
+                        state: None,
+                        reason: format!("{msg}: left alone"),
+                        unverified: Some(msg),
+                    }
+                } else {
+                    PendingDisposition::ConfirmedAbsent
                 }
             } else if !rec.is_failed_create() && now_ts.saturating_sub(rec.created) < GRACE_SECS {
                 PendingDisposition::InGrace
@@ -466,6 +482,22 @@ pub async fn sweep_provider(
         }
     }
 
+    let mut unresolved_pending_by_region: BTreeMap<String, String> = BTreeMap::new();
+    for (idx, disp) in &pending_dispositions {
+        if matches!(
+            disp,
+            PendingDisposition::Keep { .. } | PendingDisposition::InGrace
+        ) && !unique_pending_claim.values().any(|&c| c == *idx)
+        {
+            let rec = &records[*idx];
+            if !rec.region.trim().is_empty() {
+                unresolved_pending_by_region
+                    .entry(rec.region.trim().to_string())
+                    .or_insert_with(|| rec.name.clone());
+            }
+        }
+    }
+
     let decide = |r: &Resource, instances_left: bool| -> (Verdict, Option<&Resource>) {
         if is_aliyun_instance(r) {
             if let Some(exact) = exact_record(&records, r) {
@@ -500,6 +532,18 @@ pub async fn sweep_provider(
                         reason: format!(
                             "ambiguous match with pending record {}: not deleted",
                             p.name
+                        ),
+                    },
+                    None,
+                );
+            }
+            if !all && let Some(pending_name) = unresolved_pending_by_region.get(r.region.trim()) {
+                return (
+                    Verdict {
+                        delete: false,
+                        reason: format!(
+                            "unresolved pending record {pending_name} in {}: not deleted as orphan",
+                            r.region.trim()
                         ),
                     },
                     None,

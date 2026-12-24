@@ -49,9 +49,15 @@ struct State {
     /// treating unknown IDs as deleted.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     confirmed_deleted: Vec<ConfirmedDeletion>,
+    /// Non-default sandbox state directories observed by `SandboxesBuilder`,
+    /// so confirmed deletions referenced by local sandbox files in custom
+    /// `state_dir` locations remain pinned until cleaned up.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    sandbox_state_dirs: Vec<PathBuf>,
 }
 
 const MAX_CONFIRMED_DELETED: usize = 256;
+const MAX_SANDBOX_STATE_DIRS: usize = 16;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 struct ConfirmedDeletion {
@@ -170,6 +176,7 @@ pub struct Store {
     audit: AuditLog,
     usage: crate::usage::UsageLog,
     account_spend: Mutex<Option<std::sync::Arc<dyn AccountSpend>>>,
+    sandbox_state_dirs: Mutex<Vec<PathBuf>>,
 }
 
 impl Store {
@@ -181,6 +188,26 @@ impl Store {
             audit: AuditLog::new(home),
             usage: crate::usage::UsageLog::new(home),
             account_spend: Mutex::new(None),
+            sandbox_state_dirs: Mutex::new(Vec::new()),
+        }
+    }
+
+    /// Registers a non-default sandbox `state_dir` observed when `Sandboxes`
+    /// is constructed, persisted lazily on the next state write so standalone
+    /// `Store::new(home)` instances can still pin active sandbox confirmations.
+    pub(crate) fn register_sandbox_state_dir(&self, dir: &Path) {
+        if dir.as_os_str().is_empty() {
+            return;
+        }
+        if self.home().is_some_and(|h| h.join("sandboxes") == dir) {
+            return;
+        }
+        let mut dirs = self.sandbox_state_dirs.lock().expect("sandbox state dirs");
+        dirs.retain(|d| d != dir);
+        dirs.push(dir.to_path_buf());
+        if dirs.len() > MAX_SANDBOX_STATE_DIRS {
+            let drop_count = dirs.len() - MAX_SANDBOX_STATE_DIRS;
+            dirs.drain(..drop_count);
         }
     }
 
@@ -378,6 +405,26 @@ impl Store {
     fn update<T>(&self, f: impl FnOnce(&mut State) -> T) -> std::io::Result<T> {
         let _g = self.lock.lock().expect("cloud state lock");
         let mut s = self.read()?;
+        let mem_dirs = self
+            .sandbox_state_dirs
+            .lock()
+            .expect("sandbox state dirs")
+            .clone();
+        let default_dir = self.home().map(|h| h.join("sandboxes"));
+        for d in &mem_dirs {
+            if default_dir.as_deref() == Some(d.as_path()) {
+                continue;
+            }
+            s.sandbox_state_dirs.retain(|x| x != d);
+            s.sandbox_state_dirs.push(d.clone());
+        }
+        s.sandbox_state_dirs.retain(|d| {
+            default_dir.as_deref() != Some(d.as_path()) && (mem_dirs.contains(d) || d.exists())
+        });
+        if s.sandbox_state_dirs.len() > MAX_SANDBOX_STATE_DIRS {
+            let drop_count = s.sandbox_state_dirs.len() - MAX_SANDBOX_STATE_DIRS;
+            s.sandbox_state_dirs.drain(..drop_count);
+        }
         let out = f(&mut s);
         self.write(&s)?;
         Ok(out)
@@ -479,23 +526,44 @@ impl Store {
         Ok(())
     }
 
-    fn referenced_sandbox_targets(&self) -> std::collections::BTreeSet<(String, String)> {
+    fn referenced_sandbox_targets(
+        &self,
+        persisted_dirs: &[PathBuf],
+    ) -> std::collections::BTreeSet<(String, String)> {
         let mut out = std::collections::BTreeSet::new();
-        let Some(home) = self.home() else {
-            return out;
-        };
-        let state_store = cua_sandbox_core::state::StateStore::new(home.join("sandboxes"));
-        for s in state_store.list_all() {
-            let cua_sandbox_core::state::SandboxState::Local(l) = s else {
-                continue;
-            };
-            if let (Some(provider), Some(id)) = (
-                l.extra.get("contrib_provider").and_then(|v| v.as_str()),
-                l.extra.get("contrib_id").and_then(|v| v.as_str()),
-            ) && !provider.is_empty()
-                && !id.is_empty()
-            {
-                out.insert((provider.to_string(), id.to_string()));
+        let mut dirs: Vec<PathBuf> = Vec::new();
+        if let Some(home) = self.home() {
+            dirs.push(home.join("sandboxes"));
+        }
+        for d in persisted_dirs {
+            if !dirs.contains(d) {
+                dirs.push(d.clone());
+            }
+        }
+        for d in self
+            .sandbox_state_dirs
+            .lock()
+            .expect("sandbox state dirs")
+            .iter()
+        {
+            if !dirs.contains(d) {
+                dirs.push(d.clone());
+            }
+        }
+        for dir in dirs {
+            let state_store = cua_sandbox_core::state::StateStore::new(dir);
+            for s in state_store.list_all() {
+                let cua_sandbox_core::state::SandboxState::Local(l) = s else {
+                    continue;
+                };
+                if let (Some(provider), Some(id)) = (
+                    l.extra.get("contrib_provider").and_then(|v| v.as_str()),
+                    l.extra.get("contrib_id").and_then(|v| v.as_str()),
+                ) && !provider.is_empty()
+                    && !id.is_empty()
+                {
+                    out.insert((provider.to_string(), id.to_string()));
+                }
             }
         }
         out
@@ -532,8 +600,8 @@ impl Store {
             account: account.to_string(),
             confirmed_at: crate::model::now(),
         };
-        let pinned = self.referenced_sandbox_targets();
         self.update(|s| {
+            let pinned = self.referenced_sandbox_targets(&s.sandbox_state_dirs);
             s.confirmed_deleted.retain(|d| {
                 !(d.provider == entry.provider
                     && (d.resource_type.is_empty() || d.resource_type == entry.resource_type)

@@ -89,7 +89,15 @@ struct ForbiddenDeleteFixture {
 
 impl ForbiddenDeleteFixture {
     async fn start() -> Self {
+        Self::start_with_state_dir(|h| h.join("sandboxes"), false).await
+    }
+
+    async fn start_with_state_dir(
+        state_dir_for: impl FnOnce(&std::path::Path) -> std::path::PathBuf,
+        state_dir_after_install: bool,
+    ) -> Self {
         let home = tempfile::tempdir().unwrap();
+        let state_dir = state_dir_for(home.path());
         let relay = Arc::new(FakeRelay::start().await);
         relay.add_account("acct-tok", "user-1", Some("ada@example.com"));
         let relay_access = RelayAccess::new(
@@ -128,13 +136,24 @@ impl ForbiddenDeleteFixture {
             }));
         }
 
-        let sbx = cua_byoc::install_with(
-            Sandboxes::builder().state_dir(home.path().join("sandboxes")),
-            home.path(),
-            vec![api.clone()],
-            relay_access,
-        )
-        .build();
+        let sbx = if state_dir_after_install {
+            cua_byoc::install_with(
+                Sandboxes::builder(),
+                home.path(),
+                vec![api.clone()],
+                relay_access,
+            )
+            .state_dir(state_dir)
+            .build()
+        } else {
+            cua_byoc::install_with(
+                Sandboxes::builder().state_dir(state_dir),
+                home.path(),
+                vec![api.clone()],
+                relay_access,
+            )
+            .build()
+        };
         let clouds = sbx.clouds().unwrap();
         clouds
             .connect_with(&ConnectRequest {
@@ -2726,8 +2745,18 @@ async fn empty_id_pending_preserves_tracking_when_owner_tag_lost_and_writes_fail
             "{mode}"
         );
 
-        // Once the instance truly disappears in the cloud, manual sweep converges to 0 records.
+        // Once the instance truly disappears in the cloud, an uncertain empty-ID record
+        // stays protected during grace, and converges to 0 records once past grace.
         fix.s.lock().unwrap().instances.remove(&id);
+        for mut r in store
+            .resources()
+            .unwrap()
+            .into_iter()
+            .filter(|r| r.resource_type == "instance")
+        {
+            r.created = 1;
+            store.record(r).unwrap();
+        }
         let converged = fix
             .clouds()
             .sweep(Some("aliyun-ecs"), false, false)
@@ -3292,8 +3321,18 @@ async fn r3_pending_empty_id_evidence_ambiguity_convergence_and_cloud_state() {
                     1
                 );
                 assert_eq!(fix.s.lock().unwrap().instances.len(), 1);
-                // Converges once the cloud actually releases the instance.
+                // Once the cloud actually releases the instance, an uncertain empty-ID
+                // record stays protected during grace and converges once aged past grace.
                 fix.s.lock().unwrap().instances.remove(&id);
+                for mut r in store
+                    .resources()
+                    .unwrap()
+                    .into_iter()
+                    .filter(|r| r.resource_type == "instance")
+                {
+                    r.created = 1;
+                    store.record(r).unwrap();
+                }
                 let converged = fix
                     .clouds()
                     .sweep(Some("aliyun-ecs"), false, false)
@@ -3738,5 +3777,466 @@ async fn r3_confirmed_deletion_scope_isolation_eviction_and_direct_api_idempoten
         let f = fix.s.lock().unwrap();
         assert!(f.count_calls("GetCallerIdentity") >= 1);
         assert!(!f.instances.contains_key(&rec.id));
+    }
+}
+
+#[tokio::test]
+async fn r4_concrete_region_and_machine_conflicts_consistent_across_all_entry_points() {
+    use cua_sandbox_core::Provider as _;
+
+    let _env_lock = ENV_LOCK.lock().await;
+    let _env = EnvGuard::clear();
+
+    for case in [
+        "region-ok",
+        "region-switched",
+        "region-actual-gone",
+        "region-conflict",
+        "machine-exact-ok",
+        "machine-direct",
+        "machine-manual",
+        "machine-auto",
+        "machine-disconnect",
+    ] {
+        let fix = ForbiddenDeleteFixture::start().await;
+        let store = Arc::new(cua_byoc::Store::new(fix.home.path()));
+        let sb = fix.sbx.create(windows_options(case)).await.unwrap();
+        let id = sb.provider_details()["id"].clone();
+        let mut rec = store
+            .resources()
+            .unwrap()
+            .into_iter()
+            .find(|r| r.id == id)
+            .unwrap();
+        if case == "region-conflict" {
+            rec.region = "cn-beijing".into();
+        }
+        if case == "region-switched" || case == "region-actual-gone" {
+            let mut c = store.connection("aliyun-ecs").unwrap().unwrap();
+            c.region = "cn-beijing".into();
+            store.connect(c).unwrap();
+        }
+        rec.expires = 1;
+        store.record(rec).unwrap();
+        {
+            let mut f = fix.s.lock().unwrap();
+            f.forbidden_actions.remove("ecs:DeleteInstance");
+            f.calls.clear();
+            if case.starts_with("machine-") && case != "machine-exact-ok" {
+                f.instances
+                    .get_mut(&id)
+                    .unwrap()
+                    .tags
+                    .insert("cua-machine".into(), "new-machine".into());
+            }
+            if case == "region-actual-gone" {
+                f.instances.remove(&id);
+            }
+        }
+        let provider = cua_byoc::CloudSandboxes::new(
+            fix.api.clone(),
+            store.clone(),
+            RelayAccess::new(
+                fix._relay.url.clone(),
+                Arc::new(cua_host::relay::StaticToken("fixture".into())),
+            ),
+        );
+        let outcome = match case {
+            "machine-manual" | "machine-auto" => {
+                let s = if case == "machine-auto" {
+                    fix.clouds().auto_sweep().await.unwrap()
+                } else {
+                    fix.clouds()
+                        .sweep(Some("aliyun-ecs"), false, false)
+                        .await
+                        .unwrap()
+                };
+                s.resources
+                    .iter()
+                    .find(|x| x.resource.id == id)
+                    .map(|r| r.action.clone())
+                    .unwrap_or_else(|| "no-row".into())
+            }
+            "machine-disconnect" => {
+                if fix.clouds().disconnect("aliyun-ecs", true).await.is_ok() {
+                    "ok".into()
+                } else {
+                    "err".into()
+                }
+            }
+            _ => {
+                if provider.delete(&id).await.is_ok() {
+                    "ok".into()
+                } else {
+                    "err".into()
+                }
+            }
+        };
+        let tracked = store.resources().unwrap().iter().any(|r| r.id == id);
+        let state: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(store.path()).unwrap()).unwrap();
+        let confirmed = state["confirmed_deleted"]
+            .as_array()
+            .is_some_and(|xs| xs.iter().any(|r| r["id"] == id));
+        let f = fix.s.lock().unwrap();
+
+        match case {
+            "region-ok" | "region-switched" | "machine-exact-ok" => {
+                assert_eq!(outcome, "ok", "{case}");
+                assert_eq!(f.count_calls("DeleteInstance"), 1, "{case}");
+                assert!(!f.instances.contains_key(&id), "{case}");
+                assert!(!tracked, "{case}");
+                assert!(confirmed, "{case}");
+            }
+            "region-actual-gone" => {
+                assert_eq!(outcome, "ok", "{case}");
+                assert_eq!(f.count_calls("DeleteInstance"), 0, "{case}");
+                assert!(!f.instances.contains_key(&id), "{case}");
+                assert!(!tracked, "{case}");
+                assert!(confirmed, "{case}");
+            }
+            "region-conflict" | "machine-direct" | "machine-disconnect" => {
+                assert_eq!(outcome, "err", "{case}");
+                assert_eq!(f.count_calls("DeleteInstance"), 0, "{case}");
+                assert!(f.instances.contains_key(&id), "{case}");
+                assert!(tracked, "{case}");
+                assert!(!confirmed, "{case}");
+            }
+            "machine-manual" | "machine-auto" => {
+                assert_eq!(outcome, "keep", "{case}");
+                assert_eq!(f.count_calls("DeleteInstance"), 0, "{case}");
+                assert!(f.instances.contains_key(&id), "{case}");
+                assert!(tracked, "{case}");
+                assert!(!confirmed, "{case}");
+            }
+            _ => unreachable!(),
+        }
+    }
+}
+
+#[tokio::test]
+async fn r4_uncertain_vs_refused_create_tag_mutations_rename_held_and_direct_missing() {
+    let _env_lock = ENV_LOCK.lock().await;
+    let _env = EnvGuard::clear();
+
+    // 1. Uncertain empty-ID creates (`fresh-empty`, `fresh-empty-disconnect`, `after-visible`,
+    // `tags-removed`, `tag-owner-only`, `tag-replaced`, `tag-replaced-disc`, `rename-held`)
+    // vs explicitly refused creates (`refused-empty`, `refused-other`, `refused-other-aged`).
+    for case in [
+        "fresh-empty",
+        "fresh-empty-disconnect",
+        "after-visible",
+        "tags-removed",
+        "tag-owner-only",
+        "tag-replaced",
+        "tag-replaced-disc",
+        "refused-empty",
+        "refused-other",
+        "refused-other-aged",
+        "rename-held",
+    ] {
+        let fix = ForbiddenDeleteFixture::start().await;
+        let refused = case.starts_with("refused");
+        {
+            let mut f = fix.s.lock().unwrap();
+            if case != "rename-held" {
+                f.forbidden_actions.remove("ecs:DeleteInstance");
+            }
+            if refused {
+                f.run_instances_error = Some((
+                    400,
+                    "InvalidInstanceChargeType".into(),
+                    "fixture refusal".into(),
+                ));
+                if case.starts_with("refused-other") {
+                    f.seed_instance(FakeInstance {
+                        instance_id: "i-unrelated".into(),
+                        instance_name: "other".into(),
+                        region_id: "cn-hangzhou".into(),
+                        status: "Running".into(),
+                        ..Default::default()
+                    });
+                }
+            } else {
+                f.omit_run_instance_ids = true;
+                if case.starts_with("fresh-empty") || case == "after-visible" {
+                    f.describe_instances_response =
+                        Some(json!({"TotalCount": 0, "Instances": {"Instance": []}}));
+                } else {
+                    f.describe_instances_omit_total_count = true;
+                }
+            }
+        }
+        assert!(fix.sbx.create(windows_options(case)).await.is_err());
+        let store = cua_byoc::Store::new(fix.home.path());
+        let before: Vec<_> = store
+            .resources()
+            .unwrap()
+            .into_iter()
+            .filter(|r| r.resource_type == "instance")
+            .collect();
+        if refused {
+            assert_eq!(
+                before.len(),
+                0,
+                "{case}: explicitly refused create must not leave a pending record"
+            );
+        } else {
+            assert_eq!(
+                before.len(),
+                1,
+                "{case}: uncertain create must retain record"
+            );
+        }
+        {
+            let mut f = fix.s.lock().unwrap();
+            if !refused {
+                assert_eq!(f.instances.len(), 1, "{case}");
+            }
+            f.describe_instances_omit_total_count = false;
+            if case == "after-visible" {
+                f.describe_instances_response = None;
+            }
+            if case.starts_with("tag") || case == "rename-held" {
+                let inst = f.instances.values_mut().next().unwrap();
+                inst.instance_name = "renamed-instance".into();
+                if case.starts_with("tag") {
+                    if case != "tag-owner-only" {
+                        inst.tags.remove("cua-owner");
+                    }
+                    if case == "tags-removed" || case == "tag-owner-only" {
+                        inst.tags.remove("cua-machine");
+                    } else {
+                        inst.tags.insert("cua-machine".into(), "new-value".into());
+                    }
+                }
+            }
+        }
+
+        let mut actions = Vec::new();
+        let mut disc = None;
+        if !case.ends_with("disc") && !case.ends_with("disconnect") {
+            for _ in 0..if case == "rename-held" { 2 } else { 1 } {
+                let sweep = fix
+                    .clouds()
+                    .sweep(Some("aliyun-ecs"), false, false)
+                    .await
+                    .unwrap();
+                actions.push(
+                    sweep
+                        .resources
+                        .into_iter()
+                        .filter(|r| r.resource.resource_type == "instance")
+                        .map(|row| format!("{}/{}", row.action, row.resource.state))
+                        .collect::<Vec<_>>(),
+                );
+            }
+        }
+        if case.ends_with("disc") || case.ends_with("disconnect") || refused {
+            disc = Some(fix.clouds().disconnect("aliyun-ecs", false).await.is_ok());
+        }
+        let tracked: Vec<_> = cua_byoc::Store::new(fix.home.path())
+            .resources()
+            .unwrap()
+            .into_iter()
+            .filter(|r| r.resource_type == "instance")
+            .collect();
+        let f = fix.s.lock().unwrap();
+
+        match case {
+            "fresh-empty" | "tags-removed" | "tag-replaced" => {
+                assert_eq!(actions, vec![vec!["keep/failed".to_string()]], "{case}");
+                assert_eq!(tracked.len(), 1, "{case}");
+                assert_eq!(f.instances.len(), 1, "{case}");
+                assert_eq!(f.count_calls("DeleteInstance"), 0, "{case}");
+            }
+            "fresh-empty-disconnect" | "tag-replaced-disc" => {
+                assert_eq!(disc, Some(false), "{case}: disconnect must be refused");
+                assert_eq!(tracked.len(), 1, "{case}");
+                assert_eq!(f.instances.len(), 1, "{case}");
+            }
+            "after-visible" => {
+                assert_eq!(actions, vec![vec!["deleted/running".to_string()]], "{case}");
+                assert_eq!(tracked.len(), 0, "{case}");
+                assert_eq!(f.instances.len(), 0, "{case}");
+                assert_eq!(f.count_calls("DeleteInstance"), 1, "{case}");
+            }
+            "tag-owner-only" => {
+                assert!(
+                    actions[0].iter().all(|a| a.starts_with("keep/")),
+                    "{case}: must not delete unverified instance as orphan: {actions:?}"
+                );
+                assert_eq!(f.count_calls("DeleteInstance"), 0, "{case}");
+                assert_eq!(f.instances.len(), 1, "{case}");
+                assert_eq!(tracked.len(), 1, "{case}");
+            }
+            "rename-held" => {
+                assert_eq!(
+                    actions,
+                    vec![
+                        vec!["keep/stopped".to_string()],
+                        vec!["keep/stopped".to_string()]
+                    ],
+                    "{case}: reopened and second sweep must show one stopped instance"
+                );
+                assert_eq!(tracked.len(), 1, "{case}: must replace pending in-place");
+                assert!(
+                    !tracked[0].id.is_empty(),
+                    "{case}: bound concrete ID must replace empty-ID pending record"
+                );
+                assert_eq!(f.instances.len(), 1, "{case}");
+                assert_eq!(f.count_calls("DeleteInstance"), 1, "{case}");
+            }
+            "refused-empty" | "refused-other" | "refused-other-aged" => {
+                assert_eq!(
+                    disc,
+                    Some(true),
+                    "{case}: refused create must allow disconnect"
+                );
+                assert_eq!(tracked.len(), 0, "{case}");
+                assert_eq!(f.count_calls("DeleteInstance"), 0, "{case}");
+            }
+            _ => unreachable!(),
+        }
+    }
+
+    // 2. Direct Rust CloudApi::provision with missing InstanceId cleans up the uniquely
+    // verified instance without broadening deletion (`direct-missing`).
+    {
+        let fix = ForbiddenDeleteFixture::start().await;
+        {
+            let mut f = fix.s.lock().unwrap();
+            f.on_run_instance = None;
+            f.omit_run_instance_ids = true;
+            f.forbidden_actions.remove("ecs:DeleteInstance");
+            f.calls.clear();
+        }
+        let c = fix
+            .api
+            .resolve(&Target {
+                provider: "aliyun-ecs".into(),
+                region: Some("cn-hangzhou".into()),
+                ..Default::default()
+            })
+            .unwrap();
+        let spec = model::ProvisionSpec {
+            name: "cua-aliyun-ecs-direct-missing".into(),
+            family: "windows".into(),
+            image: "windows".into(),
+            kind: "vm".into(),
+            machine_type: "ecs.e-c1m2.xlarge".into(),
+            disk_gb: 100,
+            user_data: "[powershell]\nWrite-Host ok\n".into(),
+            tags: model::tags(&fix.owner, "direct-missing", "cloud-direct-missing", 0),
+            ttl_secs: 3600,
+            arch: "amd64".into(),
+            runtime: "native".into(),
+            ..Default::default()
+        };
+        assert!(fix.api.provision(&c, &spec).await.is_err());
+        let f = fix.s.lock().unwrap();
+        assert_eq!(
+            f.count_calls("DeleteInstance"),
+            1,
+            "direct CloudApi::provision must delete uniquely verified missing-ID instance"
+        );
+        assert!(f.instances.is_empty(), "leaked instance must be reclaimed");
+    }
+}
+
+#[tokio::test]
+async fn r4_same_account_capacity_pinning_default_custom_and_unreferenced() {
+    use cua_sandbox_core::Provider as _;
+
+    let _env_lock = ENV_LOCK.lock().await;
+    let _env = EnvGuard::clear();
+
+    for case in [
+        "pin-default",
+        "pin-custom-in-home",
+        "pin-custom-external",
+        "pin-none",
+    ] {
+        let external_dir = tempfile::tempdir().unwrap();
+        let ext_path = external_dir.path().join("custom-sandboxes");
+        let fix = match case {
+            "pin-custom-in-home" => {
+                ForbiddenDeleteFixture::start_with_state_dir(|h| h.join("alternative-state"), false)
+                    .await
+            }
+            "pin-custom-external" => {
+                ForbiddenDeleteFixture::start_with_state_dir(move |_| ext_path, true).await
+            }
+            _ => ForbiddenDeleteFixture::start().await,
+        };
+        let store = Arc::new(cua_byoc::Store::new(fix.home.path()));
+        fix.s
+            .lock()
+            .unwrap()
+            .forbidden_actions
+            .remove("ecs:DeleteInstance");
+        let sb = fix.sbx.create(windows_options(case)).await.unwrap();
+        let id = sb.provider_details()["id"].clone();
+        let provider = cua_byoc::CloudSandboxes::new(
+            fix.api.clone(),
+            store.clone(),
+            RelayAccess::new(
+                fix._relay.url.clone(),
+                Arc::new(cua_host::relay::StaticToken("fixture".into())),
+            ),
+        );
+        if case == "pin-none" {
+            fix.sbx.delete(case).await.unwrap();
+        } else {
+            provider.delete(&id).await.unwrap();
+        }
+        assert!(provider.delete(&id).await.is_ok(), "{case}: early retry");
+
+        // Fill same-provider/same-account capacity (255 prior entries -> 256 total).
+        let mut state: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(store.path()).unwrap()).unwrap();
+        let entries = state["confirmed_deleted"].as_array_mut().unwrap();
+        assert_eq!(entries.len(), 1, "{case}");
+        let mut other = entries[0].clone();
+        for i in 0..255 {
+            other["id"] = json!(format!("i-fake-prior-{i}"));
+            entries.push(other.clone());
+        }
+        std::fs::write(store.path(), serde_json::to_vec(&state).unwrap()).unwrap();
+        assert!(provider.delete(&id).await.is_ok(), "{case}: at capacity");
+
+        // Push beyond the 256 per-provider unpinned cap with real same-account deletions.
+        let next = fix
+            .sbx
+            .create(windows_options("another-instance"))
+            .await
+            .unwrap();
+        provider
+            .delete(&next.provider_details()["id"])
+            .await
+            .unwrap();
+        fix.sbx.delete("another-instance").await.unwrap();
+        let third = fix
+            .sbx
+            .create(windows_options("third-instance"))
+            .await
+            .unwrap();
+        provider
+            .delete(&third.provider_details()["id"])
+            .await
+            .unwrap();
+
+        if case == "pin-none" {
+            assert!(
+                provider.delete(&id).await.is_err(),
+                "unreferenced ID evicted at capacity must refuse rather than allow unknown IDs"
+            );
+        } else {
+            assert!(
+                provider.delete(&id).await.is_ok(),
+                "{case}: sandbox still present in state_dir must stay pinned past capacity"
+            );
+            fix.sbx.delete(case).await.unwrap();
+        }
     }
 }

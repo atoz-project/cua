@@ -167,20 +167,14 @@ impl AliyunEcs {
         Ok(actual.to_string())
     }
 
-    pub(super) async fn describe_instance_raw(
+    pub(super) async fn describe_instance_in_region(
         &self,
         conn: &Connection,
-        r: &Resource,
+        id: &str,
+        region: &str,
     ) -> Result<Option<InstanceDescription>> {
-        if r.id.trim().is_empty() || r.resource_type != "instance" {
-            return Err(Error::InvalidArgument(format!(
-                "aliyun-ecs: DescribeInstances requires one non-empty instance ID, got {} {:?}",
-                r.resource_type, r.id
-            )));
-        }
-        let region = require_instance_region(r)?;
         let profile_hint = self.profile_hint(conn);
-        let ids_json = serde_json::to_string(&[&r.id]).unwrap_or_default();
+        let ids_json = serde_json::to_string(&[id]).unwrap_or_default();
         let v = self
             .call_ok(
                 &self.ecs_endpoint(region),
@@ -198,25 +192,22 @@ impl AliyunEcs {
         // An exact ID lookup fits on one page. An empty page alone cannot prove absence.
         if total != rows.len() as u64 {
             return Err(Error::Cloud(format!(
-                "aliyun-ecs: DescribeInstances for {} expected TotalCount to match {} rows",
-                r.id,
+                "aliyun-ecs: DescribeInstances for {id} expected TotalCount to match {} rows",
                 rows.len()
             )));
         }
         let inst = match rows {
             [] => return Ok(None),
-            [inst] if inst["InstanceId"].as_str() == Some(r.id.as_str()) => inst,
+            [inst] if inst["InstanceId"].as_str() == Some(id) => inst,
             [inst] => {
                 return Err(Error::Cloud(format!(
-                    "aliyun-ecs: DescribeInstances for {} returned instance {:?}",
-                    r.id,
+                    "aliyun-ecs: DescribeInstances for {id} returned instance {:?}",
                     inst["InstanceId"].as_str().unwrap_or_default()
                 )));
             }
             _ => {
                 return Err(Error::Cloud(format!(
-                    "aliyun-ecs: DescribeInstances for {} returned {} instances",
-                    r.id,
+                    "aliyun-ecs: DescribeInstances for {id} returned {} instances",
                     rows.len()
                 )));
             }
@@ -238,6 +229,21 @@ impl AliyunEcs {
             cloud_image_id,
             stopped_mode,
         }))
+    }
+
+    pub(super) async fn describe_instance_raw(
+        &self,
+        conn: &Connection,
+        r: &Resource,
+    ) -> Result<Option<InstanceDescription>> {
+        if r.id.trim().is_empty() || r.resource_type != "instance" {
+            return Err(Error::InvalidArgument(format!(
+                "aliyun-ecs: DescribeInstances requires one non-empty instance ID, got {} {:?}",
+                r.resource_type, r.id
+            )));
+        }
+        let region = require_instance_region(r)?;
+        self.describe_instance_in_region(conn, &r.id, region).await
     }
 
     fn refuse_unowned(verb: &str, r: &Resource, owner: &str) -> Error {
@@ -287,6 +293,22 @@ impl AliyunEcs {
         };
         if !model::is_ours(&described.tags, owner) {
             return Err(Self::refuse_unowned(verb, r, owner));
+        }
+        if let Some(expected_machine) = r.machine_id() {
+            let actual_machine = described
+                .tags
+                .get(tag::MACHINE)
+                .map(String::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            if let Some(actual) = actual_machine
+                && actual != expected_machine
+            {
+                return Err(Error::Cloud(format!(
+                    "aliyun-ecs: refusing to {verb} instance {} (recorded machine ID {expected_machine} conflicts with cloud tag {actual})",
+                    r.id
+                )));
+            }
         }
         Ok(Some(described))
     }
@@ -634,6 +656,18 @@ impl AliyunEcs {
                 .inspect_owned_instance(conn, r, owner, "delete")
                 .await?
             else {
+                let conn_region = conn.region.trim();
+                if !conn_region.is_empty()
+                    && conn_region != region
+                    && let Some(other) = self
+                        .describe_instance_in_region(conn, &r.id, conn_region)
+                        .await?
+                {
+                    return Err(Error::Cloud(format!(
+                        "aliyun-ecs: instance {} is recorded in {region}, but exists in connection region {conn_region} as {}; refusing to confirm absence or delete",
+                        r.id, other.state
+                    )));
+                }
                 // Without a bound origin account on the record, an empty lookup in
                 // the active account cannot prove the instance does not still run
                 // in another account.
@@ -1081,19 +1115,54 @@ impl AliyunEcs {
                     .await?;
                 let all_in_region =
                     Self::parse_unique_instances(&all_raw, region, &verified_account)?;
-                let has_unaccounted = all_in_region.iter().any(|inst| match inst.machine_id() {
-                    None => true,
-                    Some(m) => expected_machine.as_deref() == Some(m),
-                });
-                if has_unaccounted {
+                // Mutable tags (like a replaced `cua-machine`) cannot prove that a
+                // live instance in the origin region is unrelated to an uncertain
+                // missing-ID create.
+                if !all_in_region.is_empty() {
                     return Ok(PendingVerification::Ambiguous(format!(
-                        "filtered name/machine queries missed in {region}, but unverified instance(s) still exist"
+                        "filtered name/machine queries missed in {region}, but {} instance(s) still exist",
+                        all_in_region.len()
                     )));
                 }
             }
             Ok(PendingVerification::Absent)
         })
         .await
+    }
+
+    /// Best-effort cleanup when a direct [`CloudApi::provision`] call (without
+    /// [`crate::CloudSandboxes`] rollback) receives a 2xx `RunInstances` reply
+    /// missing its `InstanceId`. Reuses [`Self::verify_pending_resource`] so
+    /// deletion is strictly restricted to one uniquely verified owned instance.
+    pub(super) async fn cleanup_missing_id_instance(
+        &self,
+        conn: &Connection,
+        verified_account: &str,
+        spec: &model::ProvisionSpec,
+        owner: &str,
+    ) {
+        let mut bound_conn = conn.clone();
+        if bound_conn.account.trim().is_empty() {
+            bound_conn.account = verified_account.to_string();
+        }
+        let mut probe = Resource {
+            provider: "aliyun-ecs".into(),
+            resource_type: "instance".into(),
+            name: spec.name.clone(),
+            region: bound_conn.region.clone(),
+            machine: spec.tags.get(tag::MACHINE).cloned().unwrap_or_default(),
+            tags: spec.tags.clone(),
+            ..Default::default()
+        };
+        probe
+            .extra
+            .insert(model::RESOURCE_ACCOUNT.into(), verified_account.to_string());
+        if let Ok(PendingVerification::Owned(found)) = self
+            .verify_pending_resource(&bound_conn, &probe, owner)
+            .await
+        {
+            let _ = self.delete_resource(&bound_conn, &found, owner).await;
+        }
     }
 
     pub(crate) async fn fetch_boot_log(

@@ -640,6 +640,33 @@ async fn a_throttled_call_is_retried_a_few_times_then_gives_up() {
     assert_eq!(s.lock().unwrap().calls.len(), 4);
 }
 
+async fn connect_gcp_fixture() -> (tempfile::TempDir, Arc<cua_byoc::Store>, cua_byoc::Clouds, S) {
+    use cua_sandbox_core::byoc::CloudManager as _;
+    let (gcp, s) = start().await;
+    let dir = tempfile::tempdir().unwrap();
+    let store = Arc::new(cua_byoc::Store::new(dir.path()));
+    let clouds = cua_byoc::Clouds::new(
+        dir.path(),
+        vec![Arc::new(gcp) as Arc<dyn CloudApi>],
+        store.clone(),
+    );
+    clouds
+        .connect(
+            &Target {
+                provider: "gcp".into(),
+                project: Some("p".into()),
+                profile: Some("ada@example.com".into()),
+                zone: Some("us-central1-a".into()),
+                ..Default::default()
+            },
+            false,
+            None,
+        )
+        .await
+        .unwrap();
+    (dir, store, clouds, s)
+}
+
 #[tokio::test]
 async fn gcp_sweep_and_disconnect_preserve_zone_and_baseline_ownership_semantics() {
     use cua_sandbox_core::byoc::CloudManager as _;
@@ -647,28 +674,7 @@ async fn gcp_sweep_and_disconnect_preserve_zone_and_baseline_ownership_semantics
     // 1. Same-zone expired instance deletes; same-region different-zone expired instance
     // stays kept (never falsely reported deleted via another zone's 404).
     for (name, cross_zone) in [("gcp-same-zone", false), ("gcp-other-zone", true)] {
-        let (gcp, s) = start().await;
-        let dir = tempfile::tempdir().unwrap();
-        let store = Arc::new(cua_byoc::Store::new(dir.path()));
-        let clouds = cua_byoc::Clouds::new(
-            dir.path(),
-            vec![Arc::new(gcp) as Arc<dyn CloudApi>],
-            store.clone(),
-        );
-        clouds
-            .connect(
-                &Target {
-                    provider: "gcp".into(),
-                    project: Some("p".into()),
-                    profile: Some("ada@example.com".into()),
-                    zone: Some("us-central1-a".into()),
-                    ..Default::default()
-                },
-                false,
-                None,
-            )
-            .await
-            .unwrap();
+        let (_dir, store, clouds, s) = connect_gcp_fixture().await;
         let mut c = store.connection("gcp").unwrap().unwrap();
         let id = "cua-lifecycle";
         let labels = model::tags(&store.owner_id().unwrap(), "sandbox-a", "machine-a", 1);
@@ -731,30 +737,9 @@ async fn gcp_sweep_and_disconnect_preserve_zone_and_baseline_ownership_semantics
         }
     }
 
-    // 2. Ownership-tag loss on GCP preserves #46 baseline behavior (forgot & allows disconnect).
+    // 2. Ownership-tag loss on GCP preserves #46 baseline behavior (forgets & allows disconnect).
     {
-        let (gcp, s) = start().await;
-        let dir = tempfile::tempdir().unwrap();
-        let store = Arc::new(cua_byoc::Store::new(dir.path()));
-        let clouds = cua_byoc::Clouds::new(
-            dir.path(),
-            vec![Arc::new(gcp) as Arc<dyn CloudApi>],
-            store.clone(),
-        );
-        clouds
-            .connect(
-                &Target {
-                    provider: "gcp".into(),
-                    project: Some("p".into()),
-                    profile: Some("ada@example.com".into()),
-                    zone: Some("us-central1-a".into()),
-                    ..Default::default()
-                },
-                false,
-                None,
-            )
-            .await
-            .unwrap();
+        let (_dir, store, clouds, s) = connect_gcp_fixture().await;
         let c = store.connection("gcp").unwrap().unwrap();
         let id = "cua-lifecycle";
         let mut labels = model::tags(&store.owner_id().unwrap(), "sandbox-a", "machine-a", 1);
@@ -795,28 +780,7 @@ async fn gcp_sweep_and_disconnect_preserve_zone_and_baseline_ownership_semantics
 
     // 3. Cross-region disconnect describe preserves recorded zone (never strips to /zones//).
     {
-        let (gcp, s) = start().await;
-        let dir = tempfile::tempdir().unwrap();
-        let store = Arc::new(cua_byoc::Store::new(dir.path()));
-        let clouds = cua_byoc::Clouds::new(
-            dir.path(),
-            vec![Arc::new(gcp) as Arc<dyn CloudApi>],
-            store.clone(),
-        );
-        clouds
-            .connect(
-                &Target {
-                    provider: "gcp".into(),
-                    project: Some("p".into()),
-                    profile: Some("ada@example.com".into()),
-                    zone: Some("us-central1-a".into()),
-                    ..Default::default()
-                },
-                false,
-                None,
-            )
-            .await
-            .unwrap();
+        let (_dir, store, clouds, s) = connect_gcp_fixture().await;
         store
             .record(Resource {
                 provider: "gcp".into(),
@@ -842,6 +806,64 @@ async fn gcp_sweep_and_disconnect_preserve_zone_and_baseline_ownership_semantics
                 .iter()
                 .any(|c| c.contains("/zones/europe-west4-a/instances/cua-gcp-eu")),
             "expected cross-region GCP describe in recorded zone europe-west4-a: {calls:?}"
+        );
+    }
+
+    // 4. GCP creation grace semantics under auto_sweep match #46 even when the cloud row
+    // lacks or differs on `cua-machine` (`gcp-still-creating`, `gcp-new-no-machine`, `gcp-new-other-machine`).
+    for case in [
+        "gcp-still-creating",
+        "gcp-new-no-machine",
+        "gcp-new-other-machine",
+    ] {
+        let (_dir, store, clouds, s) = connect_gcp_fixture().await;
+        let c = store.connection("gcp").unwrap().unwrap();
+        let id = "cua-lifecycle";
+        let mut labels = model::tags(&store.owner_id().unwrap(), "sandbox-a", "machine-a", 0);
+        if case == "gcp-new-no-machine" {
+            labels.remove("cua-machine");
+        } else if case == "gcp-new-other-machine" {
+            labels.insert("cua-machine".into(), "machine-b".into());
+        }
+        store
+            .record(Resource {
+                provider: "gcp".into(),
+                resource_type: "instance".into(),
+                name: id.into(),
+                machine: "machine-a".into(),
+                region: c.region.clone(),
+                zone: "us-central1-a".into(),
+                state: "pending".into(),
+                created: model::now(),
+                expires: 0,
+                ..Default::default()
+            })
+            .unwrap();
+        {
+            let mut f = s.lock().unwrap();
+            f.calls.clear();
+            f.instances.insert(
+                id.into(),
+                json!({"name": id, "status": "RUNNING", "labels": labels}),
+            );
+        }
+        let report = clouds.auto_sweep().await.unwrap();
+        let row = report
+            .resources
+            .iter()
+            .find(|i| i.resource.id == id)
+            .unwrap_or_else(|| panic!("{case}: missing row in {report:?}"));
+        assert_eq!(row.action, "keep", "{case}: {row:?}");
+        assert_eq!(row.reason, "being created", "{case}: {row:?}");
+        let f = s.lock().unwrap();
+        assert!(
+            f.instances.contains_key(id),
+            "{case}: in-flight GCP create must not be deleted"
+        );
+        assert_eq!(
+            f.calls.iter().filter(|c| c.starts_with("DELETE ")).count(),
+            0,
+            "{case}: expected 0 DELETE calls"
         );
     }
 }

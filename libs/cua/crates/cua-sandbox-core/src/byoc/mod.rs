@@ -601,6 +601,11 @@ pub trait CloudManager: Send + Sync + 'static {
         None
     }
 
+    /// Internal wiring from [`crate::SandboxesBuilder::build`] so BYOC state
+    /// can observe a custom sandbox `state_dir` without widening external APIs.
+    #[doc(hidden)]
+    fn register_sandbox_state_dir(&self, _dir: &std::path::Path) {}
+
     /// `cloud_test`: creates nothing.
     async fn test(&self, target: &CloudTarget) -> Result<CloudTestReport>;
 

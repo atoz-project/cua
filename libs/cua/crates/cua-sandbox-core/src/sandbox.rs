@@ -715,6 +715,10 @@ impl SandboxesBuilder {
 
     /// Builds.
     pub fn build(self) -> Sandboxes {
+        let state = self.state_dir.map(StateStore::new).unwrap_or_default();
+        if let Some(ref clouds) = self.clouds {
+            clouds.register_sandbox_state_dir(state.dir());
+        }
         Sandboxes {
             inner: Arc::new(Inner {
                 // External runtime providers sit in front of the local
@@ -724,7 +728,7 @@ impl SandboxesBuilder {
                 }),
                 providers: self.providers,
                 clouds: self.clouds,
-                state: self.state_dir.map(StateStore::new).unwrap_or_default(),
+                state,
                 http: HttpClient::new(),
             }),
         }

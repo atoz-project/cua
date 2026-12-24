@@ -10,7 +10,28 @@
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
+
+tokio::task_local! {
+    /// Per-call signal scoped around [`CloudApi::provision`] inside
+    /// [`CloudSandboxes::create`] so providers attach allocation certainty
+    /// directly to this create call without global name-keyed state, and know
+    /// whether a Store-backed rollback will run next.
+    static PROVISION_UNALLOCATED: AtomicBool;
+}
+
+/// Whether the current [`CloudApi::provision`] call runs inside
+/// [`CloudSandboxes::create`] (which performs crash-safe Store-backed rollback).
+pub(crate) fn in_managed_provision() -> bool {
+    PROVISION_UNALLOCATED.try_with(|_| ()).is_ok()
+}
+
+/// Records on the current [`CloudSandboxes::create`] call whether provisioning
+/// failed explicitly before or without allocating a cloud resource.
+pub(crate) fn mark_provision_unallocated(unallocated: bool) {
+    let _ = PROVISION_UNALLOCATED.try_with(|flag| flag.store(unallocated, Ordering::Relaxed));
+}
 
 use async_trait::async_trait;
 use cua_sandbox_core::byoc::DETAIL_RELAY_MACHINE;
@@ -227,13 +248,7 @@ impl CloudSandboxes {
         {
             return false;
         }
-        let mut scoped = conn.clone();
-        if !rec.region.is_empty() && rec.region != conn.region {
-            scoped.region = rec.region.clone();
-            scoped.zone = rec.zone.clone();
-        } else if !rec.zone.is_empty() && rec.zone != conn.zone {
-            scoped.zone = rec.zone.clone();
-        }
+        let scoped = crate::sweep::scoped_connection(conn, rec);
         let listed = match self.api.list_owned(&scoped, owner).await {
             Ok(listed) => listed,
             Err(e) => {
@@ -246,6 +261,11 @@ impl CloudSandboxes {
         }) else {
             return false;
         };
+        if let (Some(rec_m), Some(fresh_m)) = (rec.machine_id(), fresh.machine_id())
+            && rec_m != fresh_m
+        {
+            return false;
+        }
         let updated = merge_refreshed_record(rec, fresh);
         if let Err(e) = self.store.record(updated) {
             tracing::warn!(resource = %rec.id, "could not save refreshed resource: {e}");
@@ -894,7 +914,14 @@ impl cua_sandbox_core::Provider for CloudSandboxes {
                 provision.command = spec.command.clone();
             }
         }
-        let made = match self.api.provision(&conn, &provision).await {
+        let (provision_res, unallocated) = PROVISION_UNALLOCATED
+            .scope(AtomicBool::new(false), async {
+                let res = self.api.provision(&conn, &provision).await;
+                let unalloc = PROVISION_UNALLOCATED.with(|f| f.load(Ordering::Relaxed));
+                (res, unalloc)
+            })
+            .await;
+        let made = match provision_res {
             Ok(m) => m,
             Err(e) => {
                 self.store.audit(audit::of_resource(
@@ -904,7 +931,7 @@ impl cua_sandbox_core::Provider for CloudSandboxes {
                     "failed",
                     &e.to_string(),
                 ));
-                if self.api.take_unallocated_create(&rec.name) {
+                if unallocated {
                     rec.extra.insert(
                         model::CREATE_ALLOCATION.into(),
                         model::ALLOCATION_UNALLOCATED.into(),
