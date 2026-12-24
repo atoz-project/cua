@@ -5783,3 +5783,86 @@ fn conflicting_expired_config_rejection_preserves_prior_armed_identity_and_expir
         assert_eq!(sys.override_calls.load(Ordering::Relaxed), 0);
     }
 }
+
+#[test]
+fn adopting_live_spacesd_from_ineligible_claimed_strips_ttl_ownership_on_handed_off() {
+    use cua_bootstrap::engine::run_expire_check;
+    use cua_bootstrap::platform::{TtlScheduleStatus, WIN_SHUTDOWN_BLOCKED_1190_ERR};
+
+    const BOOT_A: &str = "11111111111111111111111111111111";
+
+    let cfg = sample_config();
+    let ud = cfg.user_data().unwrap();
+    let ready = ScriptedSessions::always_ready();
+    let clock = TestClock::new(NOW + 5);
+    let expired_clock = TestClock::new(cfg.expires);
+
+    for takeover_reason in [None, Some("bogus_reason")] {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = setup_paths(dir.path());
+        std::fs::create_dir_all(&paths.state_dir).unwrap();
+        std::fs::create_dir_all(&paths.spacesd_data_dir).unwrap();
+        std::fs::write(paths.machine_id_file(), &cfg.machine_id).unwrap();
+        std::fs::write(&paths.expires_file, format!("{}\n", cfg.expires)).unwrap();
+        write_state_atomic(
+            &paths.state_file(),
+            &BootstrapState {
+                machine_id: cfg.machine_id.clone(),
+                config_sha256: cfg.fingerprint(),
+                expires: cfg.expires,
+                provider: cfg.provider.clone(),
+                phase: BootstrapPhase::Claimed,
+                owner_entrypoint: Entrypoint::Early,
+                owner_pid: 502,
+                session_id: None,
+                session_user: None,
+                session_sid: None,
+                spacesd_pid: None,
+                spacesd_identity: None,
+                ttl_scheduled: true,
+                ttl_shutdown_owned: true,
+                ttl_shutdown_boot_id: Some(BOOT_A.into()),
+                takeover_reason: takeover_reason.map(str::to_string),
+                rejection_reason: None,
+                updated_at: NOW,
+            },
+        )
+        .unwrap();
+
+        let sys = TtlOwnershipSys::new(
+            850,
+            &paths,
+            &cfg.machine_id,
+            TtlScheduleStatus::Scheduled,
+            Some(BOOT_A),
+        );
+        let live = sys.inner.make_live_proc(9301, &cfg.machine_id);
+        sys.inner.live_spacesd.lock().unwrap().push(live);
+
+        let out = run_vminit(&ud, &paths, &ready, &sys, &clock, &fast_budgets())
+            .expect("valid live spacesd adoption should succeed into HandedOff");
+        assert_eq!(
+            out,
+            BootstrapOutcome::Reused {
+                session_id: 1,
+                spacesd_pid: 9301,
+            }
+        );
+        assert_eq!(sys.inner.start_task_calls.load(Ordering::Relaxed), 0);
+
+        let st = read_state(&paths.state_file()).unwrap().unwrap();
+        assert_eq!(st.phase, BootstrapPhase::HandedOff);
+        assert!(!st.ttl_shutdown_owned);
+        assert_eq!(st.ttl_shutdown_boot_id, None);
+
+        let err = run_expire_check(&paths, &sys, &expired_clock).unwrap_err();
+        assert_eq!(err, WIN_SHUTDOWN_BLOCKED_1190_ERR);
+        assert_eq!(sys.override_calls.load(Ordering::Relaxed), 0);
+        let log = std::fs::read_to_string(&paths.log_file).unwrap_or_default();
+        assert!(
+            log.contains("event=ttl_shutdown_override_refused")
+                && log.contains("reason=ttl_countdown_not_owned"),
+            "{log}"
+        );
+    }
+}
