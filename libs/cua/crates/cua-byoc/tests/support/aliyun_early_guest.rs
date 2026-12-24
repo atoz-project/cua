@@ -4,7 +4,8 @@
 //! Hermetic guest fixture for Alibaba Cloud ECS early Windows (`ecs-v1`)
 //! IMDSv2 bootstrap integration tests.
 
-use std::collections::BTreeMap;
+use std::cell::{Cell, RefCell};
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::{Read as _, Write as _};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, TcpStream};
 use std::path::Path;
@@ -16,7 +17,7 @@ use std::time::Duration;
 use base64::Engine as _;
 use cua_bootstrap::engine::{
     BootstrapBudgets, BootstrapError, BootstrapOutcome, LaunchBudgets, SystemClock, SystemOps,
-    run_early, run_launch_spacesd_with_budgets,
+    run_early, run_launch_spacesd_with_budgets, run_vminit,
 };
 use cua_bootstrap::imds::{Adapter, AliyunImdsClient};
 use cua_bootstrap::ops::{BootstrapPaths, LiveSpacesdProcess, ProcessIdentity, SpacesdInvocation};
@@ -35,7 +36,19 @@ const GUEST_SYSTEM_SID: &str = "S-1-5-18";
 const IMDS_TEST_TOKEN: &str = "imds-v2-session-tok-test";
 const MAX_HTTP_HEAD_BYTES: usize = 8 * 1024;
 const COORDINATOR_PID: u32 = 4100;
+pub const EARLY_COORDINATOR_PID: u32 = 4101;
+pub const VMINIT_COORDINATOR_PID: u32 = 4102;
 const LAUNCHER_TASK_PID: u32 = 4200;
+
+thread_local! {
+    static THREAD_COORDINATOR_PID: Cell<u32> = const { Cell::new(COORDINATOR_PID) };
+    static THREAD_ACTIVE_TASK_SID: RefCell<Option<String>> = const { RefCell::new(None) };
+}
+
+pub enum ImdsMode {
+    UserData(Option<String>),
+    TokenHttpStatus(u16),
+}
 
 pub type EarlyOutcome = std::result::Result<BootstrapOutcome, BootstrapError>;
 
@@ -103,6 +116,13 @@ pub struct LoopbackImdsServer {
 
 impl LoopbackImdsServer {
     pub fn start(user_data: Option<String>) -> Self {
+        Self::start_with_mode(ImdsMode::UserData(user_data), None)
+    }
+
+    pub fn start_with_mode(
+        mode: ImdsMode,
+        on_userdata_served: Option<Arc<dyn Fn() + Send + Sync>>,
+    ) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback IMDS");
         let addr = listener.local_addr().unwrap();
         let seen = Arc::new(Mutex::new(Vec::<String>::new()));
@@ -133,11 +153,19 @@ impl LoopbackImdsServer {
                         if first.starts_with("PUT /latest/api/token HTTP/1.1")
                             && has_header(&head, "X-aliyun-ecs-metadata-token-ttl-seconds", "60")
                         {
-                            http_response(200, "OK", IMDS_TEST_TOKEN)
+                            match mode {
+                                ImdsMode::UserData(_) => http_response(200, "OK", IMDS_TEST_TOKEN),
+                                ImdsMode::TokenHttpStatus(code) => {
+                                    http_response(code, "Unavailable", "")
+                                }
+                            }
                         } else if first.starts_with("GET /latest/user-data HTTP/1.1") {
                             if !has_header(&head, "X-aliyun-ecs-metadata-token", IMDS_TEST_TOKEN) {
                                 http_response(401, "Unauthorized", "")
-                            } else if let Some(ref body) = user_data {
+                            } else if let ImdsMode::UserData(Some(ref body)) = mode {
+                                if let Some(cb) = &on_userdata_served {
+                                    cb();
+                                }
                                 http_response(200, "OK", body)
                             } else {
                                 http_response(404, "Not Found", "Not Found")
@@ -353,11 +381,35 @@ struct RegisteredSpacesdTask {
     session: VerifiedSession,
 }
 
-struct ActivePrincipalGuard<'a>(&'a Mutex<Option<String>>);
+struct ActivePrincipalGuard;
 
-impl Drop for ActivePrincipalGuard<'_> {
+impl ActivePrincipalGuard {
+    fn enter(sid: String) -> Self {
+        THREAD_ACTIVE_TASK_SID.with(|slot| *slot.borrow_mut() = Some(sid));
+        Self
+    }
+}
+
+impl Drop for ActivePrincipalGuard {
     fn drop(&mut self) {
-        *self.0.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        THREAD_ACTIVE_TASK_SID.with(|slot| *slot.borrow_mut() = None);
+    }
+}
+
+struct CoordinatorPidGuard<'a> {
+    guest: &'a EarlyGuestHarness,
+    pid: u32,
+    prev: u32,
+}
+
+impl Drop for CoordinatorPidGuard<'_> {
+    fn drop(&mut self) {
+        THREAD_COORDINATOR_PID.set(self.prev);
+        self.guest
+            .exited_pids
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(self.pid);
     }
 }
 
@@ -365,11 +417,14 @@ pub struct EarlyGuestHarness {
     pub paths: BootstrapPaths,
     desktop: GuestDesktopMode,
     relay_hook: Option<StaticRelayHook>,
+    register_task_delay: Duration,
     registered_task: Mutex<Option<RegisteredSpacesdTask>>,
-    active_task_sid: Mutex<Option<String>>,
+    exited_pids: Mutex<BTreeSet<u32>>,
     live_spacesd: Mutex<Vec<LiveSpacesdProcess>>,
     pub spawn_count: AtomicU32,
     pub register_task_calls: AtomicU32,
+    pub relay_connect_calls: AtomicU32,
+    pub ttl_shutdown_delays: Mutex<Vec<u64>>,
     pub launcher_errors: Mutex<Vec<String>>,
     pub staged_env_token: Mutex<Option<String>>,
     next_pid: AtomicU32,
@@ -388,14 +443,36 @@ impl EarlyGuestHarness {
             paths,
             desktop,
             relay_hook,
+            register_task_delay: Duration::ZERO,
             registered_task: Mutex::new(None),
-            active_task_sid: Mutex::new(None),
+            exited_pids: Mutex::new(BTreeSet::new()),
             live_spacesd: Mutex::new(Vec::new()),
             spawn_count: AtomicU32::new(0),
             register_task_calls: AtomicU32::new(0),
+            relay_connect_calls: AtomicU32::new(0),
+            ttl_shutdown_delays: Mutex::new(Vec::new()),
             launcher_errors: Mutex::new(Vec::new()),
             staged_env_token: Mutex::new(None),
             next_pid: AtomicU32::new(9100),
+        }
+    }
+
+    pub fn with_register_task_delay(mut self, delay: Duration) -> Self {
+        self.register_task_delay = delay;
+        self
+    }
+
+    pub fn live_spacesd_count(&self) -> usize {
+        self.live_spacesd.lock().unwrap().len()
+    }
+
+    fn enter_coordinator_pid(&self, pid: u32) -> CoordinatorPidGuard<'_> {
+        self.exited_pids.lock().unwrap().remove(&pid);
+        let prev = THREAD_COORDINATOR_PID.replace(pid);
+        CoordinatorPidGuard {
+            guest: self,
+            pid,
+            prev,
         }
     }
 }
@@ -464,25 +541,22 @@ impl SessionProbe for EarlyGuestHarness {
 
 impl SystemOps for EarlyGuestHarness {
     fn current_pid(&self) -> u32 {
-        if self.active_task_sid.lock().unwrap().is_some() {
+        if THREAD_ACTIVE_TASK_SID.with(|slot| slot.borrow().is_some()) {
             LAUNCHER_TASK_PID
         } else {
-            COORDINATOR_PID
+            THREAD_COORDINATOR_PID.get()
         }
     }
 
     fn current_user_sid(&self) -> std::result::Result<String, String> {
         // Session 0 runs as SYSTEM; interactive task launch runs as the registered principal.
-        Ok(self
-            .active_task_sid
-            .lock()
-            .unwrap()
-            .clone()
+        Ok(THREAD_ACTIVE_TASK_SID
+            .with(|slot| slot.borrow().clone())
             .unwrap_or_else(|| GUEST_SYSTEM_SID.into()))
     }
 
-    fn is_pid_alive(&self, _pid: u32) -> bool {
-        true
+    fn is_pid_alive(&self, pid: u32) -> bool {
+        !self.exited_pids.lock().unwrap().contains(&pid)
     }
 
     fn list_live_spacesd_processes(&self) -> Vec<LiveSpacesdProcess> {
@@ -526,6 +600,9 @@ impl SystemOps for EarlyGuestHarness {
         {
             return Err("task_principal_account_sid_mismatch".into());
         }
+        if !self.register_task_delay.is_zero() {
+            std::thread::sleep(self.register_task_delay);
+        }
         *self.registered_task.lock().unwrap() = Some(RegisteredSpacesdTask {
             paths: paths.clone(),
             session: session.clone(),
@@ -541,8 +618,7 @@ impl SystemOps for EarlyGuestHarness {
             .unwrap()
             .clone()
             .ok_or("spacesd_task_not_registered")?;
-        *self.active_task_sid.lock().unwrap() = Some(reg.session.user_sid.clone());
-        let _principal_guard = ActivePrincipalGuard(&self.active_task_sid);
+        let _principal_guard = ActivePrincipalGuard::enter(reg.session.user_sid.clone());
 
         if let Err(err) = run_launch_spacesd_with_budgets(
             &reg.paths,
@@ -598,6 +674,7 @@ impl SystemOps for EarlyGuestHarness {
         *self.staged_env_token.lock().unwrap() = Some(env_tok.to_string());
 
         if let Some(hook) = &self.relay_hook {
+            self.relay_connect_calls.fetch_add(1, Ordering::Relaxed);
             connect_loopback_relay(relay_url, &machine_id, relay_tok)?;
             if !hook.relay.static_machine_online(&machine_id) {
                 return Err("relay_connect_missed_target_relay".into());
@@ -627,7 +704,8 @@ impl SystemOps for EarlyGuestHarness {
         Ok(identity)
     }
 
-    fn schedule_ttl_shutdown(&self, _delay_secs: u64) -> std::result::Result<(), String> {
+    fn schedule_ttl_shutdown(&self, delay_secs: u64) -> std::result::Result<(), String> {
+        self.ttl_shutdown_delays.lock().unwrap().push(delay_secs);
         Ok(())
     }
 
@@ -640,11 +718,14 @@ impl SystemOps for EarlyGuestHarness {
     }
 }
 
-pub fn run_early_over_imds(
+pub fn run_early_over_imds_with_mode(
     guest: &EarlyGuestHarness,
-    user_data: Option<String>,
+    pid: u32,
+    mode: ImdsMode,
+    on_userdata_served: Option<Arc<dyn Fn() + Send + Sync>>,
 ) -> (EarlyOutcome, Vec<String>) {
-    let imds_server = LoopbackImdsServer::start(user_data);
+    let _pid_guard = guest.enter_coordinator_pid(pid);
+    let imds_server = LoopbackImdsServer::start_with_mode(mode, on_userdata_served);
     let mut imds = AliyunImdsClient::new(imds_server.addr(), Duration::from_secs(2));
     let out = run_early(
         Adapter::AliyunEcs,
@@ -656,6 +737,98 @@ pub fn run_early_over_imds(
         &fast_early_budgets(),
     );
     (out, imds_server.requests())
+}
+
+pub fn run_early_over_imds(
+    guest: &EarlyGuestHarness,
+    user_data: Option<String>,
+) -> (EarlyOutcome, Vec<String>) {
+    run_early_over_imds_with_mode(guest, COORDINATOR_PID, ImdsMode::UserData(user_data), None)
+}
+
+pub fn run_vminit_with_pid(guest: &EarlyGuestHarness, pid: u32, user_data: &str) -> EarlyOutcome {
+    let _pid_guard = guest.enter_coordinator_pid(pid);
+    run_vminit(
+        user_data,
+        &guest.paths,
+        guest,
+        guest,
+        &SystemClock::new(),
+        &fast_early_budgets(),
+    )
+}
+
+pub struct ScopedGuestRun<T: Send + 'static> {
+    fake: Arc<Mutex<FakeAliyun>>,
+    closed: Arc<AtomicBool>,
+    handles: Arc<Mutex<Vec<JoinHandle<T>>>>,
+    pub guest: Arc<EarlyGuestHarness>,
+    _guest_root: tempfile::TempDir,
+}
+
+impl<T: Send + 'static> ScopedGuestRun<T> {
+    pub fn spawn_on_run_instance<F>(
+        fake: &Arc<Mutex<FakeAliyun>>,
+        guest_root: tempfile::TempDir,
+        guest: Arc<EarlyGuestHarness>,
+        runner: F,
+    ) -> Self
+    where
+        F: Fn(Arc<EarlyGuestHarness>, String, BTreeMap<String, String>) -> T
+            + Send
+            + Sync
+            + 'static,
+    {
+        let closed = Arc::new(AtomicBool::new(false));
+        let handles: Arc<Mutex<Vec<JoinHandle<T>>>> = Arc::new(Mutex::new(Vec::new()));
+        let runner = Arc::new(runner);
+        let (closed_bg, handles_bg, guest_bg) = (
+            Arc::clone(&closed),
+            Arc::clone(&handles),
+            Arc::clone(&guest),
+        );
+
+        fake.lock().unwrap().on_run_instance = Some(Arc::new(move |id, params| {
+            let mut hs = handles_bg.lock().unwrap();
+            if closed_bg.load(Ordering::Acquire) {
+                return;
+            }
+            let id = id.to_owned();
+            let params = params.clone();
+            let guest_inner = Arc::clone(&guest_bg);
+            let runner_inner = Arc::clone(&runner);
+            hs.push(std::thread::spawn(move || {
+                runner_inner(guest_inner, id, params)
+            }));
+        }));
+
+        Self {
+            fake: Arc::clone(fake),
+            closed,
+            handles,
+            guest,
+            _guest_root: guest_root,
+        }
+    }
+
+    pub fn join_single(&self) -> T {
+        let mut hs = std::mem::take(&mut *self.handles.lock().unwrap());
+        assert_eq!(hs.len(), 1, "expected exactly one guest run thread");
+        hs.pop().unwrap().join().expect("guest thread panicked")
+    }
+}
+
+impl<T: Send + 'static> Drop for ScopedGuestRun<T> {
+    fn drop(&mut self) {
+        if let Ok(mut fake) = self.fake.lock() {
+            fake.on_run_instance = None;
+        }
+        self.closed.store(true, Ordering::Release);
+        let handles = std::mem::take(&mut *self.handles.lock().unwrap_or_else(|e| e.into_inner()));
+        for handle in handles {
+            let _ = handle.join();
+        }
+    }
 }
 
 pub async fn run_early_over_imds_blocking(
