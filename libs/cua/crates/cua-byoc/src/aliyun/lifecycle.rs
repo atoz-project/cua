@@ -212,6 +212,12 @@ impl AliyunEcs {
                 )));
             }
         };
+        let row_region = inst["RegionId"].as_str().map(str::trim).unwrap_or_default();
+        if !row_region.is_empty() && row_region != region {
+            return Err(Error::Cloud(format!(
+                "aliyun-ecs: DescribeInstances for {id} in {region} returned instance in contradictory region {row_region}"
+            )));
+        }
         let cloud_image_id = inst["ImageId"]
             .as_str()
             .map(str::trim)
@@ -400,6 +406,27 @@ impl AliyunEcs {
         )))
     }
 
+    async fn verify_absent_in_conn_region(
+        &self,
+        conn: &Connection,
+        id: &str,
+        rec_region: &str,
+    ) -> Result<()> {
+        let conn_region = conn.region.trim();
+        if !conn_region.is_empty()
+            && conn_region != rec_region
+            && let Some(other) = self
+                .describe_instance_in_region(conn, id, conn_region)
+                .await?
+        {
+            return Err(Error::Cloud(format!(
+                "aliyun-ecs: instance {id} is recorded in {rec_region}, but exists in connection region {conn_region} as {}; refusing to confirm absence or delete",
+                other.state
+            )));
+        }
+        Ok(())
+    }
+
     pub(crate) async fn describe_resource(
         &self,
         conn: &Connection,
@@ -410,10 +437,16 @@ impl AliyunEcs {
             if net::is_network_type(&r.resource_type) {
                 return net::describe_part(self, conn, r).await;
             }
-            Ok(self
-                .describe_instance_raw(conn, r)
+            let region = require_instance_region(r)?;
+            if let Some(described) = self
+                .describe_instance_in_region(conn, &r.id, region)
                 .await?
-                .map(|described| (described.state, described.tags)))
+            {
+                return Ok(Some((described.state, described.tags)));
+            }
+            self.verify_absent_in_conn_region(conn, &r.id, region)
+                .await?;
+            Ok(None)
         })
         .await
     }
@@ -656,18 +689,8 @@ impl AliyunEcs {
                 .inspect_owned_instance(conn, r, owner, "delete")
                 .await?
             else {
-                let conn_region = conn.region.trim();
-                if !conn_region.is_empty()
-                    && conn_region != region
-                    && let Some(other) = self
-                        .describe_instance_in_region(conn, &r.id, conn_region)
-                        .await?
-                {
-                    return Err(Error::Cloud(format!(
-                        "aliyun-ecs: instance {} is recorded in {region}, but exists in connection region {conn_region} as {}; refusing to confirm absence or delete",
-                        r.id, other.state
-                    )));
-                }
+                self.verify_absent_in_conn_region(conn, &r.id, region)
+                    .await?;
                 // Without a bound origin account on the record, an empty lookup in
                 // the active account cannot prove the instance does not still run
                 // in another account.
@@ -755,6 +778,12 @@ impl AliyunEcs {
                 "aliyun-ecs: DescribeInstances returned a missing or duplicate InstanceId".into(),
             ));
         }
+        let row_region = inst["RegionId"].as_str().map(str::trim).unwrap_or_default();
+        if !row_region.is_empty() && row_region != default_region {
+            return Err(Error::Cloud(format!(
+                "aliyun-ecs: DescribeInstances in {default_region} returned {id} with contradictory RegionId {row_region}"
+            )));
+        }
         let tags = net::tags_of(inst);
         let st = state_of(inst["Status"].as_str().unwrap_or(""));
         let mut r = Resource {
@@ -765,10 +794,11 @@ impl AliyunEcs {
                 .as_str()
                 .unwrap_or_default()
                 .to_string(),
-            region: inst["RegionId"]
-                .as_str()
-                .unwrap_or(default_region)
-                .to_string(),
+            region: if row_region.is_empty() {
+                default_region.to_string()
+            } else {
+                row_region.to_string()
+            },
             zone: inst["ZoneId"].as_str().unwrap_or_default().to_string(),
             machine: tags.get(tag::MACHINE).cloned().unwrap_or_default(),
             state: st,
@@ -1058,7 +1088,11 @@ impl AliyunEcs {
                         }
                     }
                 } else if cand.name == expected_name {
-                    exact_matches.push(cand);
+                    if cand.machine_id().is_some() {
+                        other_machine_name_matches.push(cand);
+                    } else {
+                        exact_matches.push(cand);
+                    }
                 } else {
                     return Ok(PendingVerification::Ambiguous(format!(
                         "DescribeInstances returned {} which could not be reconciled with pending record {expected_name}",
@@ -1141,6 +1175,17 @@ impl AliyunEcs {
         spec: &model::ProvisionSpec,
         owner: &str,
     ) {
+        let machine = spec
+            .tags
+            .get(tag::MACHINE)
+            .map(String::as_str)
+            .map(str::trim)
+            .unwrap_or_default();
+        if machine.is_empty() {
+            // Without a stable creation machine ID, mutable InstanceName alone
+            // cannot safely identify which instance belongs to this call.
+            return;
+        }
         let mut bound_conn = conn.clone();
         if bound_conn.account.trim().is_empty() {
             bound_conn.account = verified_account.to_string();
@@ -1150,7 +1195,7 @@ impl AliyunEcs {
             resource_type: "instance".into(),
             name: spec.name.clone(),
             region: bound_conn.region.clone(),
-            machine: spec.tags.get(tag::MACHINE).cloned().unwrap_or_default(),
+            machine: machine.to_string(),
             tags: spec.tags.clone(),
             ..Default::default()
         };

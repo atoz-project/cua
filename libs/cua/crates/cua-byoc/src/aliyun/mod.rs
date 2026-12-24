@@ -746,36 +746,16 @@ impl CloudApi for AliyunEcs {
                         .await
                     {
                         Ok((status, body)) if status.is_success() => {
-                            let ApiBody::Json(v) = body else {
-                                if !crate::provider::in_managed_provision() {
-                                    self.cleanup_missing_id_instance(
-                                        &effective_conn,
-                                        &verified_account,
-                                        spec,
-                                        &owner,
-                                    )
-                                    .await;
-                                }
-                                self.cleanup_failed_provision_network(
-                                    &effective_conn,
-                                    &owner,
-                                    made_vsw.as_ref(),
-                                    &net.made,
-                                )
-                                .await;
-                                return Err(cloud_err(
-                                    "aliyun-ecs",
-                                    "RunInstances",
-                                    "unexpected non-JSON response",
-                                ));
+                            let inst_id = match &body {
+                                ApiBody::Json(v) => v["InstanceIdSets"]["InstanceIdSet"]
+                                    .as_array()
+                                    .and_then(|a| a.first())
+                                    .and_then(|x| x.as_str())
+                                    .map(str::trim)
+                                    .filter(|s| !s.is_empty()),
+                                ApiBody::Text(_) => None,
                             };
-                            let Some(inst_id) = v["InstanceIdSets"]["InstanceIdSet"]
-                                .as_array()
-                                .and_then(|a| a.first())
-                                .and_then(|x| x.as_str())
-                                .map(str::trim)
-                                .filter(|s| !s.is_empty())
-                            else {
+                            let Some(inst_id) = inst_id else {
                                 if !crate::provider::in_managed_provision() {
                                     self.cleanup_missing_id_instance(
                                         &effective_conn,
@@ -844,7 +824,9 @@ impl CloudApi for AliyunEcs {
                             return Ok(out);
                         }
                         Ok((status, body)) => {
-                            if status.is_client_error() {
+                            if status.is_client_error()
+                                || crate::api::retryable_status(status.as_u16(), false)
+                            {
                                 *uncertain_ref = false;
                             }
                             let code = match &body {
@@ -875,6 +857,15 @@ impl CloudApi for AliyunEcs {
                             return Err(err);
                         }
                         Err(e) => {
+                            if !crate::provider::in_managed_provision() {
+                                self.cleanup_missing_id_instance(
+                                    &effective_conn,
+                                    &verified_account,
+                                    spec,
+                                    &owner,
+                                )
+                                .await;
+                            }
                             self.cleanup_failed_provision_network(
                                 &effective_conn,
                                 &owner,

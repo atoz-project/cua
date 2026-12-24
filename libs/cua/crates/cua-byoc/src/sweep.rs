@@ -621,12 +621,17 @@ pub async fn sweep_provider(
                         "ok",
                         &v.reason,
                     ));
-                    // Its relay machine goes too (removed right after this,
-                    // with the other relay machines left behind).
+                    // Its relay machine goes too, but never from an unverified
+                    // Aliyun cloud tag alone and never while another tracked
+                    // resource still references the same relay machine.
                     let machine = matched_rec
                         .map(|x| x.machine.clone())
                         .filter(|m| !m.is_empty())
-                        .or_else(|| r.tags.get(model::tag::MACHINE).cloned())
+                        .or_else(|| {
+                            (!is_aliyun_instance(r))
+                                .then(|| r.tags.get(model::tag::MACHINE).cloned())
+                                .flatten()
+                        })
                         .filter(|m| !m.is_empty());
                     if let Some(rec) = matched_rec {
                         let _ = store.forget(rec);
@@ -640,7 +645,9 @@ pub async fn sweep_provider(
                             let _ = store.forget(rec);
                         }
                     }
-                    if let Some(m) = machine {
+                    if let Some(m) = machine
+                        && !store.is_machine_in_use(&r.provider, &m)
+                    {
                         crate::relay::ConnectionRelay::cleanup_deleted_machine(
                             conn,
                             store,
@@ -667,7 +674,13 @@ pub async fn sweep_provider(
                     if let Some(rec) = matched_rec {
                         let updated = crate::provider::merge_refreshed_record(rec, fresh);
                         item.resource = updated.wire(t);
-                        store.record(updated).map_err(cua_sandbox_core::Error::Io)?;
+                        if rec.id.is_empty() {
+                            store
+                                .upgrade_pending(rec, updated)
+                                .map_err(cua_sandbox_core::Error::Io)?;
+                        } else {
+                            store.record(updated).map_err(cua_sandbox_core::Error::Io)?;
+                        }
                     } else {
                         item.resource = fresh.wire(t);
                     }
@@ -675,7 +688,7 @@ pub async fn sweep_provider(
                 Err(e) => {
                     if let Some(rec) = matched_rec.filter(|rec| rec.id.is_empty()) {
                         let updated = crate::provider::merge_refreshed_record(rec, r.clone());
-                        let _ = store.record(updated);
+                        let _ = store.upgrade_pending(rec, updated);
                     }
                     item.action = "failed".into();
                     item.reason = format!("{}: {e}", v.reason);
@@ -732,7 +745,11 @@ pub async fn sweep_provider(
                 reason,
             }
         } else if swept.iter().any(|c| in_scope(rec, c)) {
-            let target_conn = scoped_connection(conn_for(&rec.region, &rec.zone), rec);
+            let target_conn = if is_aliyun_instance(rec) {
+                conn.clone()
+            } else {
+                scoped_connection(conn_for(&rec.region, &rec.zone), rec)
+            };
             match provider.describe(&target_conn, rec).await {
                 Ok(None) => MissingOutcome::ConfirmedAbsent,
                 Ok(Some((state, tags))) if !model::is_ours(&tags, &owner) => {
@@ -815,6 +832,19 @@ pub async fn sweep_provider(
             }
             MissingOutcome::Keep { state, reason } => {
                 if let Some(s) = state {
+                    if !dry_run
+                        && is_aliyun_instance(rec)
+                        && !s.trim().is_empty()
+                        && rec.cloud_state() != s
+                    {
+                        let mut updated = rec.clone();
+                        if updated.is_failed_create() {
+                            updated.extra.insert(model::CLOUD_STATE.into(), s.clone());
+                        } else {
+                            updated.state = s.clone();
+                        }
+                        let _ = store.record(updated);
+                    }
                     w.state = s;
                 }
                 tracing::debug!(
@@ -954,17 +984,29 @@ pub(crate) async fn live_resources(
         let unverified = if let Some(why) = unverified_scope_reason(&rec, conn) {
             Some(why)
         } else {
-            let there = scoped_connection(conn, &rec);
+            let there = if is_aliyun_instance(&rec) {
+                conn.clone()
+            } else {
+                scoped_connection(conn, &rec)
+            };
             match p.describe(&there, &rec).await {
                 Ok(Some((_, tags))) if model::is_ours(&tags, &owner) => None,
                 Ok(Some((state, _))) if is_aliyun_instance(&rec) => Some(format!(
                     "recorded in {}, still exists as {state} with changed ownership tags",
-                    there.region
+                    if rec.region.is_empty() {
+                        there.region.as_str()
+                    } else {
+                        rec.region.as_str()
+                    }
                 )),
                 Ok(_) => continue,
                 Err(e) => Some(format!(
                     "recorded in {}, could not be checked: {e}",
-                    there.region
+                    if rec.region.is_empty() {
+                        there.region.as_str()
+                    } else {
+                        rec.region.as_str()
+                    }
                 )),
             }
         };

@@ -497,6 +497,14 @@ fn handle_run_instances(f: &mut FakeAliyun, params: &Params, hooks: &mut PostHoo
     if let Some(cb) = f.on_run_instance.clone() {
         hooks.run_instance = Some((id.clone(), params.clone(), cb));
     }
+    if let Some(ref raw) = f.run_instances_ok_raw_body {
+        return (
+            StatusCode::OK,
+            [(axum::http::header::CONTENT_TYPE, "application/json")],
+            raw.clone(),
+        )
+            .into_response();
+    }
     if f.omit_run_instance_ids {
         return ok(json!({ "RequestId": "req-run-1" }));
     }

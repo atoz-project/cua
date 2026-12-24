@@ -609,6 +609,26 @@ impl Resource {
         self.extra.insert(FAILED_CREATE.into(), "true".into());
     }
 
+    /// Transitions this record into failed-create cleanup intent while keeping
+    /// any known observed cloud state separate for `status`, `sweep`, and
+    /// running-instance counts.
+    pub(crate) fn set_failed_create(&mut self, observed_cloud_state: Option<&str>) {
+        self.mark_failed_create();
+        if let Some(s) = observed_cloud_state
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && *s != "failed")
+        {
+            self.extra.insert(CLOUD_STATE.into(), s.to_string());
+        } else if !self.id.is_empty()
+            && !self.state.trim().is_empty()
+            && self.state != "failed"
+            && !self.extra.contains_key(CLOUD_STATE)
+        {
+            self.extra.insert(CLOUD_STATE.into(), self.state.clone());
+        }
+        self.state = "failed".into();
+    }
+
     /// Whether a failed empty-ID create was explicitly refused without
     /// allocating a cloud instance.
     pub(crate) fn is_unallocated_create(&self) -> bool {
@@ -647,14 +667,12 @@ impl Resource {
                 if !region_ok || !account_ok {
                     return false;
                 }
-                match (self.machine_id(), other.machine_id()) {
-                    // For Aliyun ECS instances, `cua-machine` is the immutable
-                    // creation identity: matching machine IDs still refer to the
-                    // same pending instance even if the cloud InstanceName changed.
+                let machine_ok = match (self.machine_id(), other.machine_id()) {
                     (Some(a), Some(b)) => a == b,
-                    (None, None) => !self.name.is_empty() && self.name == other.name,
+                    (None, None) => true,
                     (Some(_), None) | (None, Some(_)) => false,
-                }
+                };
+                !self.name.is_empty() && self.name == other.name && machine_ok
             } else {
                 !self.name.is_empty() && self.name == other.name
             }

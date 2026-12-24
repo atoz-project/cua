@@ -6285,3 +6285,133 @@ async fn dynamic_instance_selection_chunks_repeat_list_by_10_paginates_next_toke
     }
     sb2.delete().await.unwrap();
 }
+
+#[tokio::test]
+async fn r5_direct_provision_missing_id_identity_region_and_malformed_body() {
+    let _env_lock = ENV_LOCK.lock().await;
+    let _env = EnvGuard::set(None, None);
+
+    for case in [
+        "direct-old-name",
+        "direct-both",
+        "direct-unique",
+        "direct-region-row",
+        "direct-well-formed",
+        "direct-blank",
+        "direct-nonobject",
+        "direct-garbled",
+    ] {
+        let (api, s, store) = start(None).await;
+        store.save("LTAI_TEST_AK:secret123").unwrap();
+        let c = conn(&api);
+        let machine = if matches!(case, "direct-old-name" | "direct-both") {
+            ""
+        } else {
+            "cloud-r5-direct"
+        };
+        let spec = ProvisionSpec {
+            name: format!("cua-{case}"),
+            family: "linux".into(),
+            image: HERMETIC_LINUX_IMAGE.into(),
+            kind: "container".into(),
+            machine_type: "ecs.e-c1m2.large".into(),
+            disk_gb: 40,
+            user_data: "#cloud-config\n".into(),
+            tags: model::tags("owner1", "box", machine, 0),
+            ttl_secs: 3600,
+            arch: "amd64".into(),
+            runtime: "docker".into(),
+            ..Default::default()
+        };
+        {
+            let mut f = s.lock().unwrap();
+            f.omit_run_instance_ids = true;
+            f.forbidden_actions.remove("ecs:DeleteInstance");
+            f.run_instances_ok_raw_body = match case {
+                "direct-blank" => Some(String::new()),
+                "direct-nonobject" => Some("[]".into()),
+                "direct-garbled" => Some("{broken".into()),
+                _ => None,
+            };
+            if case == "direct-region-row" {
+                let weak = Arc::downgrade(&s);
+                f.on_run_instance = Some(Arc::new(move |id, _| {
+                    let s = weak.upgrade().unwrap();
+                    let mut f = s.lock().unwrap();
+                    let inst = f.instances[id].clone();
+                    let tags: Vec<_> = inst
+                        .tags
+                        .iter()
+                        .map(|(k, v)| json!({ "TagKey": k, "TagValue": v }))
+                        .collect();
+                    let other = if inst.region_id == "cn-beijing" {
+                        "cn-hangzhou"
+                    } else {
+                        "cn-beijing"
+                    };
+                    let item = json!({
+                        "InstanceId": id,
+                        "InstanceName": inst.instance_name,
+                        "Status": "Running",
+                        "RegionId": other,
+                        "Tags": { "Tag": tags },
+                    });
+                    f.describe_instances_response =
+                        Some(json!({ "TotalCount": 1, "Instances": { "Instance": [item] } }));
+                }));
+            }
+            if matches!(case, "direct-old-name" | "direct-both" | "direct-unique") {
+                f.seed_instance(FakeInstance {
+                    instance_id: "i-older".into(),
+                    instance_name: spec.name.clone(),
+                    region_id: c.region.clone(),
+                    status: "Running".into(),
+                    tags: model::tags("owner1", "old", "old-machine", 0),
+                    ..Default::default()
+                });
+                if case != "direct-both" {
+                    let weak = Arc::downgrade(&s);
+                    f.on_run_instance = Some(Arc::new(move |id, _| {
+                        let s = weak.upgrade().unwrap();
+                        let mut f = s.lock().unwrap();
+                        f.instances.get_mut(id).unwrap().instance_name =
+                            "changed-after-create".into();
+                    }));
+                }
+            }
+        }
+        assert!(api.provision(&c, &spec).await.is_err(), "{case}");
+        let f = s.lock().unwrap();
+        let old_left = f.instances.contains_key("i-older");
+        let new_left = f.instances.keys().any(|id| id != "i-older");
+        match case {
+            "direct-old-name" | "direct-both" => {
+                assert!(old_left, "{case}: older instance must not be deleted");
+                assert_eq!(f.count_calls("DeleteInstance"), 0, "{case}");
+            }
+            "direct-region-row" => {
+                assert!(
+                    new_left,
+                    "{case}: contradictory RegionId row must not delete"
+                );
+                assert_eq!(f.count_calls("DeleteInstance"), 0, "{case}");
+            }
+            "direct-unique" => {
+                assert!(old_left, "{case}: older instance must stay");
+                assert!(
+                    !new_left,
+                    "{case}: uniquely verified new instance must be deleted"
+                );
+                assert_eq!(f.count_calls("DeleteInstance"), 1, "{case}");
+            }
+            "direct-well-formed" | "direct-blank" | "direct-nonobject" | "direct-garbled" => {
+                assert!(
+                    !new_left,
+                    "{case}: missing-ID / malformed 2xx instance must be cleaned up"
+                );
+                assert_eq!(f.count_calls("DeleteInstance"), 1, "{case}");
+            }
+            _ => unreachable!(),
+        }
+    }
+}

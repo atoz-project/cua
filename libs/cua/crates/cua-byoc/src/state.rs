@@ -50,14 +50,15 @@ struct State {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     confirmed_deleted: Vec<ConfirmedDeletion>,
     /// Non-default sandbox state directories observed by `SandboxesBuilder`,
-    /// so confirmed deletions referenced by local sandbox files in custom
-    /// `state_dir` locations remain pinned until cleaned up.
+    /// stored as UTF-8 strings so confirmed deletions referenced by local
+    /// sandbox files in custom `state_dir` locations remain pinned until
+    /// cleaned up (non-UTF-8 Unix paths stay in-process without panicking).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    sandbox_state_dirs: Vec<PathBuf>,
+    sandbox_state_dirs: Vec<String>,
 }
 
 const MAX_CONFIRMED_DELETED: usize = 256;
-const MAX_SANDBOX_STATE_DIRS: usize = 16;
+const MAX_EMPTY_STATE_DIRS: usize = 16;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 struct ConfirmedDeletion {
@@ -93,6 +94,12 @@ pub struct Links {
     /// `state.json`'s `spent`.
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     spent: std::collections::BTreeMap<String, Spent>,
+    /// `state.json`'s `confirmed_deleted`, restored if an older writer drops it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    confirmed_deleted: Vec<ConfirmedDeletion>,
+    /// `state.json`'s `sandbox_state_dirs`, restored if an older writer drops it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    sandbox_state_dirs: Vec<String>,
 }
 
 /// One link's keys an older cua does not know, plus what identifies the
@@ -199,16 +206,36 @@ impl Store {
         if dir.as_os_str().is_empty() {
             return;
         }
-        if self.home().is_some_and(|h| h.join("sandboxes") == dir) {
+        let abs = if dir.is_absolute() {
+            dir.to_path_buf()
+        } else {
+            std::env::current_dir()
+                .map(|cwd| cwd.join(dir))
+                .unwrap_or_else(|_| dir.to_path_buf())
+        };
+        if self.home().is_some_and(|h| h.join("sandboxes") == abs) {
             return;
         }
         let mut dirs = self.sandbox_state_dirs.lock().expect("sandbox state dirs");
-        dirs.retain(|d| d != dir);
-        dirs.push(dir.to_path_buf());
-        if dirs.len() > MAX_SANDBOX_STATE_DIRS {
-            let drop_count = dirs.len() - MAX_SANDBOX_STATE_DIRS;
-            dirs.drain(..drop_count);
+        dirs.retain(|d| d != &abs);
+        dirs.push(abs);
+        // Never evict directories that currently contain active contrib sandboxes.
+        let mut empty_seen = 0usize;
+        let mut keep = vec![false; dirs.len()];
+        for (idx, d) in dirs.iter().enumerate().rev() {
+            if dir_has_contrib_sandboxes(d) {
+                keep[idx] = true;
+            } else if empty_seen < MAX_EMPTY_STATE_DIRS {
+                empty_seen += 1;
+                keep[idx] = true;
+            }
         }
+        let mut idx = 0;
+        dirs.retain(|_| {
+            let k = keep[idx];
+            idx += 1;
+            k
+        });
     }
 
     /// Shares this home's spend on linked clouds with the account through
@@ -362,6 +389,12 @@ impl Store {
         if s.spent.is_empty() {
             s.spent = links.spent;
         }
+        if s.confirmed_deleted.is_empty() {
+            s.confirmed_deleted = links.confirmed_deleted;
+        }
+        if s.sandbox_state_dirs.is_empty() {
+            s.sandbox_state_dirs = links.sandbox_state_dirs;
+        }
     }
 
     /// Writes `links.json` for `s` (removed when nothing in `s` needs it).
@@ -373,6 +406,8 @@ impl Store {
                 .filter_map(|c| Link::of(c).map(|l| (c.provider.clone(), l)))
                 .collect(),
             spent: s.spent.clone(),
+            confirmed_deleted: s.confirmed_deleted.clone(),
+            sandbox_state_dirs: s.sandbox_state_dirs.clone(),
         };
         let path = self.links_path();
         if links == Links::default() {
@@ -411,20 +446,41 @@ impl Store {
             .expect("sandbox state dirs")
             .clone();
         let default_dir = self.home().map(|h| h.join("sandboxes"));
+        let mut mem_utf8: Vec<String> = Vec::new();
         for d in &mem_dirs {
             if default_dir.as_deref() == Some(d.as_path()) {
                 continue;
             }
-            s.sandbox_state_dirs.retain(|x| x != d);
-            s.sandbox_state_dirs.push(d.clone());
+            if let Some(u) = d.to_str() {
+                let u = u.to_string();
+                s.sandbox_state_dirs.retain(|x| x != &u);
+                s.sandbox_state_dirs.push(u.clone());
+                mem_utf8.push(u);
+            }
         }
-        s.sandbox_state_dirs.retain(|d| {
-            default_dir.as_deref() != Some(d.as_path()) && (mem_dirs.contains(d) || d.exists())
+        // Keep all directories that currently hold active contrib sandbox files,
+        // and bound only empty/inactive directories so active sandboxes are never
+        // evicted when many other directories are opened.
+        let mut empty_seen = 0usize;
+        let mut keep = vec![false; s.sandbox_state_dirs.len()];
+        for (idx, raw) in s.sandbox_state_dirs.iter().enumerate().rev() {
+            let p = Path::new(raw);
+            if default_dir.as_deref() == Some(p) {
+                continue;
+            }
+            if dir_has_contrib_sandboxes(p) {
+                keep[idx] = true;
+            } else if (mem_utf8.contains(raw) || p.exists()) && empty_seen < MAX_EMPTY_STATE_DIRS {
+                empty_seen += 1;
+                keep[idx] = true;
+            }
+        }
+        let mut idx = 0;
+        s.sandbox_state_dirs.retain(|_| {
+            let k = keep[idx];
+            idx += 1;
+            k
         });
-        if s.sandbox_state_dirs.len() > MAX_SANDBOX_STATE_DIRS {
-            let drop_count = s.sandbox_state_dirs.len() - MAX_SANDBOX_STATE_DIRS;
-            s.sandbox_state_dirs.drain(..drop_count);
-        }
         let out = f(&mut s);
         self.write(&s)?;
         Ok(out)
@@ -526,9 +582,60 @@ impl Store {
         Ok(())
     }
 
+    /// Atomically replaces a uniquely verified empty-ID `pending` record with
+    /// its bound concrete-ID `updated` record (even if the cloud InstanceName
+    /// changed), without loosening ordinary `Store::record` identity matching.
+    pub(crate) fn upgrade_pending(
+        &self,
+        pending: &Resource,
+        mut updated: Resource,
+    ) -> std::io::Result<()> {
+        let provider = updated.provider.clone();
+        self.update(|s| {
+            let matches_pending = |x: &Resource| x.id.is_empty() && x.same_identity(pending);
+            let started_by = s
+                .resources
+                .iter()
+                .filter(|x| matches_pending(x) || (!x.id.is_empty() && x.same_identity(&updated)))
+                .find_map(|x| x.extra.get(crate::model::STARTED_BY).cloned());
+            if !updated.extra.contains_key(crate::model::STARTED_BY)
+                && let Some(who) = started_by
+            {
+                updated.extra.insert(crate::model::STARTED_BY.into(), who);
+            }
+            if !updated.id.is_empty() {
+                s.confirmed_deleted.retain(|d| {
+                    !(d.provider == updated.provider
+                        && (d.resource_type.is_empty() || d.resource_type == updated.resource_type)
+                        && d.id == updated.id)
+                });
+            }
+            s.resources.retain(|x| {
+                !(matches_pending(x) || (!x.id.is_empty() && x.same_identity(&updated)))
+            });
+            s.resources.push(updated);
+        })?;
+        self.share_spend(&provider);
+        Ok(())
+    }
+
+    /// Whether any remaining local cloud resource record for `provider`
+    /// (concrete or pending) still references relay `machine`.
+    pub(crate) fn is_machine_in_use(&self, provider: &str, machine: &str) -> bool {
+        let machine = machine.trim();
+        if machine.is_empty() {
+            return false;
+        }
+        self.resources().unwrap_or_default().iter().any(|r| {
+            r.provider == provider
+                && r.resource_type != crate::model::RELAY_MACHINE
+                && r.machine_id() == Some(machine)
+        })
+    }
+
     fn referenced_sandbox_targets(
         &self,
-        persisted_dirs: &[PathBuf],
+        persisted_dirs: &[String],
     ) -> std::collections::BTreeSet<(String, String)> {
         let mut out = std::collections::BTreeSet::new();
         let mut dirs: Vec<PathBuf> = Vec::new();
@@ -536,8 +643,9 @@ impl Store {
             dirs.push(home.join("sandboxes"));
         }
         for d in persisted_dirs {
-            if !dirs.contains(d) {
-                dirs.push(d.clone());
+            let p = PathBuf::from(d);
+            if !dirs.contains(&p) {
+                dirs.push(p);
             }
         }
         for d in self
@@ -551,20 +659,7 @@ impl Store {
             }
         }
         for dir in dirs {
-            let state_store = cua_sandbox_core::state::StateStore::new(dir);
-            for s in state_store.list_all() {
-                let cua_sandbox_core::state::SandboxState::Local(l) = s else {
-                    continue;
-                };
-                if let (Some(provider), Some(id)) = (
-                    l.extra.get("contrib_provider").and_then(|v| v.as_str()),
-                    l.extra.get("contrib_id").and_then(|v| v.as_str()),
-                ) && !provider.is_empty()
-                    && !id.is_empty()
-                {
-                    out.insert((provider.to_string(), id.to_string()));
-                }
-            }
+            collect_contrib_targets(&dir, &mut out);
         }
         out
     }
@@ -745,6 +840,29 @@ impl Store {
 }
 
 /// Writes `bytes` to `path` (0600) through a temporary file and a rename.
+fn collect_contrib_targets(dir: &Path, out: &mut std::collections::BTreeSet<(String, String)>) {
+    let state_store = cua_sandbox_core::state::StateStore::new(dir);
+    for s in state_store.list_all() {
+        let cua_sandbox_core::state::SandboxState::Local(l) = s else {
+            continue;
+        };
+        if let (Some(provider), Some(id)) = (
+            l.extra.get("contrib_provider").and_then(|v| v.as_str()),
+            l.extra.get("contrib_id").and_then(|v| v.as_str()),
+        ) && !provider.is_empty()
+            && !id.is_empty()
+        {
+            out.insert((provider.to_string(), id.to_string()));
+        }
+    }
+}
+
+fn dir_has_contrib_sandboxes(dir: &Path) -> bool {
+    let mut found = std::collections::BTreeSet::new();
+    collect_contrib_targets(dir, &mut found);
+    !found.is_empty()
+}
+
 fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     let dir = path.parent().expect("state dir");
     std::fs::create_dir_all(dir)?;
