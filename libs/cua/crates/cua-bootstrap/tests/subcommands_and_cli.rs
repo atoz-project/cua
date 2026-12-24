@@ -446,6 +446,26 @@ fn seed_expire_state(
     ttl_shutdown_owned: bool,
     ttl_shutdown_boot_id: Option<&str>,
 ) {
+    seed_expire_state_with_takeover(
+        paths,
+        phase,
+        expires,
+        ttl_scheduled,
+        ttl_shutdown_owned,
+        ttl_shutdown_boot_id,
+        None,
+    );
+}
+
+fn seed_expire_state_with_takeover(
+    paths: &BootstrapPaths,
+    phase: BootstrapPhase,
+    expires: u64,
+    ttl_scheduled: bool,
+    ttl_shutdown_owned: bool,
+    ttl_shutdown_boot_id: Option<&str>,
+    takeover_reason: Option<&str>,
+) {
     std::fs::create_dir_all(&paths.state_dir).unwrap();
     write_state_atomic(
         &paths.state_file(),
@@ -465,7 +485,7 @@ fn seed_expire_state(
             ttl_scheduled,
             ttl_shutdown_owned,
             ttl_shutdown_boot_id: ttl_shutdown_boot_id.map(str::to_string),
-            takeover_reason: None,
+            takeover_reason: takeover_reason.map(str::to_string),
             rejection_reason: (phase == BootstrapPhase::Rejected).then(|| "prior_err".into()),
             updated_at: NOW,
         },
@@ -480,18 +500,29 @@ fn expire_check_overrides_1190_for_verified_expired_project_owned_countdown() {
     let deadline = NOW + 60;
     let at_deadline = FixedClock::new(deadline);
 
-    // 1. HandedOff, Staged, and post-arm Rejected states with ttl_scheduled + ttl_shutdown_owned
-    //    + matching current boot_id and expires all invoke the narrowed grace override after 1190.
-    for phase in [
-        BootstrapPhase::HandedOff,
-        BootstrapPhase::Staged,
-        BootstrapPhase::Rejected,
+    // 1. HandedOff, Staged, post-arm Rejected, and valid takeover-chain Claimed states with
+    //    ttl_scheduled + ttl_shutdown_owned + matching current boot_id and expires all invoke
+    //    the narrowed grace override after 1190.
+    for (phase, takeover_reason) in [
+        (BootstrapPhase::HandedOff, None),
+        (BootstrapPhase::Staged, None),
+        (BootstrapPhase::Rejected, None),
+        (BootstrapPhase::Claimed, Some("takeover_after_staged")),
+        (BootstrapPhase::Claimed, Some("takeover_after_claimed")),
     ] {
         let dir = tempfile::tempdir().unwrap();
         let paths = BootstrapPaths::under_root(dir.path());
         std::fs::create_dir_all(paths.expires_file.parent().unwrap()).unwrap();
         std::fs::write(&paths.expires_file, format!("{deadline}\n")).unwrap();
-        seed_expire_state(&paths, phase, deadline, true, true, Some(TEST_BOOT_ID));
+        seed_expire_state_with_takeover(
+            &paths,
+            phase,
+            deadline,
+            true,
+            true,
+            Some(TEST_BOOT_ID),
+            takeover_reason,
+        );
 
         let sys = RecordingSys::new();
         *sys.shutdown_now_result.lock().unwrap() = Err(WIN_SHUTDOWN_BLOCKED_1190_ERR.into());
@@ -593,6 +624,8 @@ fn expire_check_refuses_1190_override_when_countdown_ownership_is_unproven() {
         CurrentBootIdUnavailable,
         RebootedBootIdMismatch,
         PhaseClaimed,
+        PhaseClaimedBogusTakeoverReason,
+        PhaseClaimedNonTakeoverReason,
         IncompleteIdentity,
     }
 
@@ -609,6 +642,14 @@ fn expire_check_refuses_1190_override_when_countdown_ownership_is_unproven() {
         ),
         (DenyCase::RebootedBootIdMismatch, "ttl_boot_id_mismatch"),
         (DenyCase::PhaseClaimed, "phase_not_eligible"),
+        (
+            DenyCase::PhaseClaimedBogusTakeoverReason,
+            "phase_not_eligible",
+        ),
+        (
+            DenyCase::PhaseClaimedNonTakeoverReason,
+            "phase_not_eligible",
+        ),
         (DenyCase::IncompleteIdentity, "state_identity_incomplete"),
     ] {
         let dir = tempfile::tempdir().unwrap();
@@ -693,6 +734,28 @@ fn expire_check_refuses_1190_override_when_countdown_ownership_is_unproven() {
                     true,
                     true,
                     Some(TEST_BOOT_ID),
+                );
+            }
+            DenyCase::PhaseClaimedBogusTakeoverReason => {
+                seed_expire_state_with_takeover(
+                    &paths,
+                    BootstrapPhase::Claimed,
+                    deadline,
+                    true,
+                    true,
+                    Some(TEST_BOOT_ID),
+                    Some("bogus_reason"),
+                );
+            }
+            DenyCase::PhaseClaimedNonTakeoverReason => {
+                seed_expire_state_with_takeover(
+                    &paths,
+                    BootstrapPhase::Claimed,
+                    deadline,
+                    true,
+                    true,
+                    Some(TEST_BOOT_ID),
+                    Some("crash_after_spacesd_start"),
                 );
             }
             DenyCase::IncompleteIdentity => {

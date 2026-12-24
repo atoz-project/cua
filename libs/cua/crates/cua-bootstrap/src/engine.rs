@@ -517,6 +517,21 @@ fn resolve_ttl_shutdown_ownership(
     }
 }
 
+fn is_phase_eligible_for_ttl_override(state: &BootstrapState) -> bool {
+    match state.phase {
+        BootstrapPhase::Staged | BootstrapPhase::HandedOff | BootstrapPhase::Rejected => true,
+        // Normal initial `Claimed` (and forged `Claimed` lacking a valid
+        // coordinator takeover reason) never arms a TTL countdown and stays
+        // ineligible. Only a `Claimed` state written along a valid takeover
+        // chain (`takeover_after_staged`, or repeated `takeover_after_claimed`
+        // inheriting already-confirmed ownership) may retain eligibility.
+        BootstrapPhase::Claimed => matches!(
+            state.takeover_reason.as_deref(),
+            Some("takeover_after_staged" | "takeover_after_claimed")
+        ),
+    }
+}
+
 fn verify_owned_ttl_countdown(
     paths: &BootstrapPaths,
     expires: u64,
@@ -538,10 +553,7 @@ fn verify_owned_ttl_countdown(
         Err(StateError::Corrupt) => return OwnedTtlCountdown::NotConfirmed("state_corrupt"),
         Err(StateError::Io(_)) => return OwnedTtlCountdown::NotConfirmed("state_unreadable"),
     };
-    if !matches!(
-        state.phase,
-        BootstrapPhase::Staged | BootstrapPhase::HandedOff | BootstrapPhase::Rejected
-    ) {
+    if !is_phase_eligible_for_ttl_override(&state) {
         return OwnedTtlCountdown::NotConfirmed("phase_not_eligible");
     }
     if state.machine_id.is_empty() || state.config_sha256.is_empty() || state.provider.is_empty() {
@@ -2177,6 +2189,10 @@ fn check_pre_write_conflicts(
     reconciled.spacesd_identity = Some(verified_proc.identity.clone());
     reconciled.takeover_reason = Some("crash_after_spacesd_start".into());
     reconciled.updated_at = ctx.clock.now_unix();
+    if existing_state.is_some_and(|prev| !is_phase_eligible_for_ttl_override(prev)) {
+        reconciled.ttl_shutdown_owned = false;
+        reconciled.ttl_shutdown_boot_id = None;
+    }
 
     persist_owned_permanent_rejection(
         ctx,
@@ -2302,8 +2318,10 @@ fn coordinate_handoff(
         }
 
         ttl_already_scheduled = prev.ttl_scheduled;
-        ttl_shutdown_owned = prev.ttl_shutdown_owned;
-        ttl_shutdown_boot_id = prev.ttl_shutdown_boot_id.clone();
+        if is_phase_eligible_for_ttl_override(prev) {
+            ttl_shutdown_owned = prev.ttl_shutdown_owned;
+            ttl_shutdown_boot_id = prev.ttl_shutdown_boot_id.clone();
+        }
 
         match prev.phase {
             BootstrapPhase::HandedOff => {
@@ -2938,23 +2956,33 @@ fn write_rejection_state(
         }
     };
 
-    let preserve_ttl = prev.as_ref().filter(|s| s.ttl_scheduled);
+    // Preserve coherent prior TTL-armed identity + expires + TTL ownership
+    // together so a conflicting expired payload can never mix its own
+    // machine_id/config_sha256/expires with the prior run's TTL evidence.
+    let preserve_ttl = prev.as_ref().filter(|s| {
+        s.ttl_scheduled
+            && is_phase_eligible_for_ttl_override(s)
+            && s.expires > 0
+            && !s.machine_id.is_empty()
+            && !s.config_sha256.is_empty()
+            && !s.provider.is_empty()
+    });
     let state = BootstrapState {
-        machine_id: cfg
-            .map(|c| c.machine_id.clone())
-            .or_else(|| preserve_ttl.map(|s| s.machine_id.clone()))
+        machine_id: preserve_ttl
+            .map(|s| s.machine_id.clone())
+            .or_else(|| cfg.map(|c| c.machine_id.clone()))
             .unwrap_or_default(),
-        config_sha256: cfg
-            .map(Config::fingerprint)
-            .or_else(|| preserve_ttl.map(|s| s.config_sha256.clone()))
+        config_sha256: preserve_ttl
+            .map(|s| s.config_sha256.clone())
+            .or_else(|| cfg.map(Config::fingerprint))
             .unwrap_or_default(),
-        expires: cfg
-            .map(|c| c.expires)
-            .or_else(|| preserve_ttl.map(|s| s.expires))
+        expires: preserve_ttl
+            .map(|s| s.expires)
+            .or_else(|| cfg.map(|c| c.expires))
             .unwrap_or(0),
-        provider: cfg
-            .map(|c| c.provider.clone())
-            .or_else(|| preserve_ttl.map(|s| s.provider.clone()))
+        provider: preserve_ttl
+            .map(|s| s.provider.clone())
+            .or_else(|| cfg.map(|c| c.provider.clone()))
             .unwrap_or_default(),
         phase: BootstrapPhase::Rejected,
         owner_entrypoint: ctx.entry,
