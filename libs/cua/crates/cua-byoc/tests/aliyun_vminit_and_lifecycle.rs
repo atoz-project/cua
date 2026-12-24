@@ -1062,18 +1062,26 @@ async fn delete_instance_forbidden_sweeps_expired_orphan_and_enforces_cloud_back
     );
 }
 
+fn windows_options(name: &str) -> CreateOptions {
+    let mut opts = CreateOptions::new(ProviderKind::Contrib, "windows");
+    opts.contrib = Some("aliyun-ecs".into());
+    opts.name = Some(name.into());
+    opts.os = "windows".into();
+    opts.disk_gb = Some(100);
+    opts.ready_timeout = Duration::from_secs(10);
+    opts
+}
+
 #[tokio::test]
 async fn delete_after_region_switch_refreshes_record_in_instance_region() {
     let _env_lock = ENV_LOCK.lock().await;
     let _env = EnvGuard::clear();
     let fix = ForbiddenDeleteFixture::start().await;
-    let mut opts = CreateOptions::new(ProviderKind::Contrib, "windows");
-    opts.contrib = Some("aliyun-ecs".into());
-    opts.name = Some("win11-region-switch".into());
-    opts.os = "windows".into();
-    opts.disk_gb = Some(100);
-    opts.ready_timeout = Duration::from_secs(10);
-    let sb = fix.sbx.create(opts).await.unwrap();
+    let sb = fix
+        .sbx
+        .create(windows_options("win11-region-switch"))
+        .await
+        .unwrap();
     let inst_id = sb.provider_details()["id"].clone();
 
     let clouds = fix.clouds();
@@ -1127,13 +1135,11 @@ async fn terminated_instance_remains_in_sweep_and_blocks_disconnect_until_exact_
         f.forbidden_actions.remove("ecs:DeleteInstance");
         f.delete_instance_without_removal = true;
     }
-    let mut opts = CreateOptions::new(ProviderKind::Contrib, "windows");
-    opts.contrib = Some("aliyun-ecs".into());
-    opts.name = Some("win11-terminated-visible".into());
-    opts.os = "windows".into();
-    opts.disk_gb = Some(100);
-    opts.ready_timeout = Duration::from_secs(10);
-    let sb = fix.sbx.create(opts).await.unwrap();
+    let sb = fix
+        .sbx
+        .create(windows_options("win11-terminated-visible"))
+        .await
+        .unwrap();
     let inst_id = sb.provider_details()["id"].clone();
     fix.s
         .lock()
@@ -1170,6 +1176,136 @@ async fn terminated_instance_remains_in_sweep_and_blocks_disconnect_until_exact_
     clouds.disconnect("aliyun-ecs", true).await.unwrap();
     assert!(store.connection("aliyun-ecs").unwrap().is_none());
     assert!(!store.resources().unwrap().iter().any(|r| r.id == inst_id));
+}
+
+#[tokio::test]
+async fn delete_instance_retains_record_until_empty_response_has_consistent_count() {
+    let _env_lock = ENV_LOCK.lock().await;
+    let _env = EnvGuard::clear();
+    let fix = ForbiddenDeleteFixture::start().await;
+    let name = "exact-count";
+    let sb = fix.sbx.create(windows_options(name)).await.unwrap();
+    let id = sb.provider_details()["id"].clone();
+    let store = cua_byoc::Store::new(fix.home.path());
+    let recorded = || store.resources().unwrap().iter().any(|row| row.id == id);
+    assert!(recorded());
+    {
+        let mut f = fix.s.lock().unwrap();
+        f.forbidden_actions.remove("ecs:DeleteInstance");
+        f.describe_instances_response = Some(json!({"Instances": {"Instance": []}}));
+    }
+
+    let err = fix.sbx.delete(name).await.unwrap_err();
+    assert!(
+        matches!(&err, Error::Cloud(msg) if msg.contains("TotalCount")),
+        "{err:?}"
+    );
+    assert_eq!(fix.s.lock().unwrap().count_calls("DeleteInstance"), 0);
+    assert!(recorded());
+
+    // Let ownership verification succeed. Change only the reply after DeleteInstance.
+    {
+        let mut f = fix.s.lock().unwrap();
+        f.describe_instances_response = None;
+        let state = Arc::downgrade(&fix.s);
+        f.on_power = Some(Arc::new(move |_, _| {
+            let state = state.upgrade().unwrap();
+            state.lock().unwrap().describe_instances_response =
+                Some(json!({"TotalCount": 1, "Instances": {"Instance": []}}));
+        }));
+    }
+    let err = fix.sbx.delete(name).await.unwrap_err();
+    assert!(
+        matches!(&err, Error::Cloud(msg) if msg.contains("TotalCount")),
+        "{err:?}"
+    );
+    assert_eq!(fix.s.lock().unwrap().count_calls("DeleteInstance"), 1);
+    assert!(recorded());
+
+    fix.s.lock().unwrap().describe_instances_response = None;
+    fix.sbx.delete(name).await.unwrap();
+    assert_eq!(fix.s.lock().unwrap().count_calls("DeleteInstance"), 1);
+    assert!(!recorded());
+}
+
+#[tokio::test]
+async fn delete_instance_without_record_rejects_an_incomplete_ownership_listing() {
+    let _env_lock = ENV_LOCK.lock().await;
+    let _env = EnvGuard::clear();
+    let fix = ForbiddenDeleteFixture::start().await;
+    let name = "missing-record";
+    let sb = fix.sbx.create(windows_options(name)).await.unwrap();
+    let id = sb.provider_details()["id"].clone();
+    let store = cua_byoc::Store::new(fix.home.path());
+    let instance = store
+        .resources()
+        .unwrap()
+        .into_iter()
+        .find(|r| r.id == id)
+        .unwrap();
+    store.forget(&instance).unwrap();
+
+    for response in [
+        json!({"Instances": {"Instance": []}}),
+        json!({"TotalCount": 0.5, "Instances": {"Instance": []}}),
+        json!({"TotalCount": 1, "Instances": {"Instance": []}}),
+        json!({"TotalCount": 0, "Instances": {}}),
+        json!({"TotalCount": 1, "Instances": {"Instance": [{}]}}),
+        json!({"TotalCount": 1, "Instances": {"Instance": [{"InstanceId": " "}]}}),
+        json!({"TotalCount": 2, "Instances": {"Instance": [
+            {"InstanceId": "i-other"}, {"InstanceId": "i-other"}
+        ]}}),
+    ] {
+        fix.s.lock().unwrap().describe_instances_response = Some(response);
+        let err = fix.sbx.delete(name).await.unwrap_err();
+        assert!(matches!(err, Error::Cloud(_)), "{err:?}");
+        let f = fix.s.lock().unwrap();
+        assert!(f.instances.contains_key(&id));
+        assert_eq!(f.count_calls("DeleteInstance"), 0);
+    }
+    {
+        let mut f = fix.s.lock().unwrap();
+        f.describe_instances_response = None;
+        f.forbidden_actions.remove("ecs:DeleteInstance");
+    }
+    fix.sbx.delete(name).await.unwrap();
+    assert_eq!(fix.s.lock().unwrap().count_calls("DeleteInstance"), 1);
+}
+
+#[tokio::test]
+async fn describe_instances_validates_the_whole_ownership_listing_across_pages() {
+    let _env_lock = ENV_LOCK.lock().await;
+    let _env = EnvGuard::clear();
+    let fix = ForbiddenDeleteFixture::start().await;
+    {
+        let mut f = fix.s.lock().unwrap();
+        f.calls.clear();
+        for n in 0..51 {
+            f.seed_instance(FakeInstance {
+                instance_id: format!("i-page-{n}"),
+                region_id: "cn-hangzhou".into(),
+                status: "Running".into(),
+                tags: BTreeMap::from([
+                    ("cua-managed".into(), "true".into()),
+                    ("cua-owner".into(), fix.owner_tag.clone()),
+                ]),
+                ..Default::default()
+            });
+        }
+    }
+    let listed = fix
+        .api
+        .list_owned(&conn(&fix.api), &fix.owner)
+        .await
+        .unwrap();
+    assert_eq!(
+        listed
+            .iter()
+            .filter(|r| r.resource_type == "instance")
+            .count(),
+        51
+    );
+    assert_eq!(fix.s.lock().unwrap().count_calls("DescribeInstances"), 2);
 }
 
 #[tokio::test]
@@ -1298,18 +1434,30 @@ async fn describe_instances_rejects_malformed_multiple_and_mismatched_rows() {
         region: "cn-hangzhou".into(),
         ..Default::default()
     };
+    let empty =
+        |total: serde_json::Value| json!({ "TotalCount": total, "Instances": { "Instance": [] } });
     let cases = [
-        ("missing array", json!({ "Instances": {} })),
+        ("missing array", json!({ "TotalCount": 0, "Instances": {} })),
+        ("missing count", json!({ "Instances": { "Instance": [] } })),
+        ("null count", empty(json!(null))),
+        ("string count", empty(json!("0"))),
+        ("negative count", empty(json!(-1))),
+        ("fractional count", empty(json!(0.5))),
+        ("missing row", empty(json!(1))),
+        (
+            "unexpected row",
+            json!({ "TotalCount": 0, "Instances": { "Instance": [{ "InstanceId": "i-exact" }] } }),
+        ),
         (
             "multiple rows",
-            json!({ "Instances": { "Instance": [
+            json!({ "TotalCount": 2, "Instances": { "Instance": [
                 { "InstanceId": "i-exact" },
                 { "InstanceId": "i-exact" }
             ] } }),
         ),
         (
             "mismatched ID",
-            json!({ "Instances": { "Instance": [{ "InstanceId": "i-other" }] } }),
+            json!({ "TotalCount": 1, "Instances": { "Instance": [{ "InstanceId": "i-other" }] } }),
         ),
     ];
     for (case, response) in cases {
@@ -1318,7 +1466,7 @@ async fn describe_instances_rejects_malformed_multiple_and_mismatched_rows() {
             .api
             .describe(&conn(&fix.api), &resource)
             .await
-            .unwrap_err();
+            .expect_err(case);
         assert!(matches!(err, Error::Cloud(_)), "{case}: {err:?}");
     }
 }
