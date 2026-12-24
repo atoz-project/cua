@@ -37,6 +37,140 @@ pub const WIN_STATUS_PROCESS_IS_TERMINATING: i32 = 0xC000_010A_u32 as i32;
 /// immediate shutdown.
 pub const WIN_ERROR_SHUTDOWN_IS_SCHEDULED: i32 = 1190;
 
+/// Win32 `ERROR_SHUTDOWN_IN_PROGRESS` (1115): a system shutdown is already
+/// actively in progress.
+pub const WIN_ERROR_SHUTDOWN_IN_PROGRESS: u32 = 1115;
+
+/// Win32 `ERROR_ACCESS_DENIED` (5).
+pub const WIN_ERROR_ACCESS_DENIED: u32 = 5;
+
+/// Win32 `ERROR_PRIVILEGE_NOT_HELD` (1314).
+pub const WIN_ERROR_PRIVILEGE_NOT_HELD: u32 = 1314;
+
+/// Win32 `ERROR_NOT_ALL_ASSIGNED` (1300): returned via `GetLastError` after
+/// `AdjustTokenPrivileges` when a requested privilege is not present on the token.
+pub const WIN_ERROR_NOT_ALL_ASSIGNED: u32 = 1300;
+
+/// Stable error code returned by `shutdown_now()` when `shutdown.exe /s /t 0 /f`
+/// fails with `ERROR_SHUTDOWN_IS_SCHEDULED` (`1190`).
+pub const WIN_SHUTDOWN_BLOCKED_1190_ERR: &str = "shutdown_now_blocked_by_scheduled_shutdown_1190";
+
+/// Shutdown reason comment attached to Cua TTL poweroff requests.
+pub const WIN_TTL_SHUTDOWN_MESSAGE: &str = "cua: sandbox TTL reached";
+
+/// `dwGracePeriod` passed to `InitiateShutdownW` with `SHUTDOWN_GRACE_OVERRIDE`
+/// (Microsoft's API contract requires `0` whenever `SHUTDOWN_GRACE_OVERRIDE` is set).
+pub const WIN_INITIATE_SHUTDOWN_GRACE_PERIOD_SECS: u32 = 0;
+
+/// Win32 `SHUTDOWN_FORCE_OTHERS` (`0x0000_0001`): forcefully log off other sessions.
+pub const WIN_SHUTDOWN_FORCE_OTHERS: u32 = 0x0000_0001;
+
+/// Win32 `SHUTDOWN_FORCE_SELF` (`0x0000_0002`): forcefully log off originating session.
+pub const WIN_SHUTDOWN_FORCE_SELF: u32 = 0x0000_0002;
+
+/// Win32 `SHUTDOWN_RESTART` (`0x0000_0004`): forbidden for TTL expiry (never reboot).
+pub const WIN_SHUTDOWN_RESTART: u32 = 0x0000_0004;
+
+/// Win32 `SHUTDOWN_POWEROFF` (`0x0000_0008`): shut down and power off.
+pub const WIN_SHUTDOWN_POWEROFF: u32 = 0x0000_0008;
+
+/// Win32 `SHUTDOWN_GRACE_OVERRIDE` (`0x0000_0020`): override a pending scheduled
+/// shutdown's grace period so the local computer shuts down immediately.
+pub const WIN_SHUTDOWN_GRACE_OVERRIDE: u32 = 0x0000_0020;
+
+/// Win32 `SHUTDOWN_RESTARTAPPS` (`0x0000_0080`): forbidden for TTL expiry.
+pub const WIN_SHUTDOWN_RESTARTAPPS: u32 = 0x0000_0080;
+
+/// Win32 `SHUTDOWN_HYBRID` (`0x0000_0200`): forbidden for TTL expiry.
+pub const WIN_SHUTDOWN_HYBRID: u32 = 0x0000_0200;
+
+/// Win32 `SHUTDOWN_RESTART_BOOTOPTIONS` (`0x0000_0400`): forbidden for TTL expiry.
+pub const WIN_SHUTDOWN_RESTART_BOOTOPTIONS: u32 = 0x0000_0400;
+
+/// Win32 `SHUTDOWN_SOFT_REBOOT` (`0x0000_0800`): forbidden for TTL expiry.
+pub const WIN_SHUTDOWN_SOFT_REBOOT: u32 = 0x0000_0800;
+
+/// Narrowed `InitiateShutdownW` flags for verified expired project-owned TTL
+/// countdown override: immediate forced poweroff, overriding pending grace
+/// period, with ZERO reboot or hybrid-shutdown bits.
+pub const WIN_INITIATE_SHUTDOWN_OVERRIDE_FLAGS: u32 = WIN_SHUTDOWN_POWEROFF
+    | WIN_SHUTDOWN_FORCE_OTHERS
+    | WIN_SHUTDOWN_FORCE_SELF
+    | WIN_SHUTDOWN_GRACE_OVERRIDE;
+
+/// Win32 `SHTDN_REASON_MAJOR_APPLICATION` (`0x0004_0000`).
+pub const WIN_SHTDN_REASON_MAJOR_APPLICATION: u32 = 0x0004_0000;
+
+/// Win32 `SHTDN_REASON_MINOR_OTHER` (`0x0000_0000`).
+pub const WIN_SHTDN_REASON_MINOR_OTHER: u32 = 0x0000_0000;
+
+/// Win32 `SHTDN_REASON_FLAG_PLANNED` (`0x8000_0000`).
+pub const WIN_SHTDN_REASON_FLAG_PLANNED: u32 = 0x8000_0000;
+
+/// Planned application shutdown reason passed to `InitiateShutdownW`.
+pub const WIN_INITIATE_SHUTDOWN_REASON: u32 = WIN_SHTDN_REASON_MAJOR_APPLICATION
+    | WIN_SHTDN_REASON_MINOR_OTHER
+    | WIN_SHTDN_REASON_FLAG_PLANNED;
+
+/// Outcome of arming the monotonic OS TTL countdown (`shutdown.exe /s /t <delay> /f`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TtlScheduleStatus {
+    /// This invocation created the pending OS shutdown countdown (`exit 0`).
+    Scheduled,
+    /// A shutdown countdown was already pending (`ERROR_SHUTDOWN_IS_SCHEDULED`,
+    /// `1190`). Tolerated for crash-recovery idempotency, but NOT treated as a
+    /// proven project-owned countdown for grace-period override.
+    AlreadyScheduled,
+}
+
+/// Failure enabling `SeShutdownPrivilege` on the current process token.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WinPrivilegeEnableError {
+    /// `AdjustTokenPrivileges` returned `TRUE` with `GetLastError() == ERROR_NOT_ALL_ASSIGNED` (1300).
+    NotAllAssigned,
+    /// `AdjustTokenPrivileges` failed with another Win32 error code.
+    Win32(u32),
+}
+
+/// Thin Win32 syscall boundary for narrowed local `InitiateShutdownW` grace
+/// override (`platform/win.rs` supplies the native implementation).
+pub trait WinLocalShutdownApi {
+    type Token;
+    type Luid: Copy;
+    type PrevState;
+
+    /// Opens the current process token with `TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY`.
+    fn open_current_process_token(&self) -> Result<Self::Token, u32>;
+
+    /// Resolves the local `SeShutdownPrivilege` LUID (`lpSystemName = NULL`).
+    fn lookup_local_shutdown_luid(&self) -> Result<Self::Luid, u32>;
+
+    /// Enables `SeShutdownPrivilege` and captures its `PreviousState`.
+    /// Returns `Ok(Some(prev))` when the privilege changed and must be restored,
+    /// or `Ok(None)` when it was already enabled (`PreviousState.PrivilegeCount == 0`).
+    fn enable_privilege(
+        &self,
+        token: &Self::Token,
+        luid: Self::Luid,
+    ) -> Result<Option<Self::PrevState>, WinPrivilegeEnableError>;
+
+    /// Invokes `InitiateShutdownW(NULL, message, grace_period_secs, flags, reason)`
+    /// strictly against the local machine and returns the raw Win32 status code.
+    fn initiate_local_shutdown(
+        &self,
+        message: &str,
+        grace_period_secs: u32,
+        flags: u32,
+        reason: u32,
+    ) -> u32;
+
+    /// Restores the exact `PreviousState` captured by `enable_privilege`.
+    fn restore_privilege(&self, token: &Self::Token, prev: &Self::PrevState) -> Result<(), u32>;
+
+    /// Closes the process token handle.
+    fn close_token(&self, token: Self::Token);
+}
+
 /// Result of querying a live Windows process's command line via
 /// `NtQueryInformationProcess(ProcessCommandLineInformation)`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -148,22 +282,142 @@ pub fn classify_win_cmdline_error_status(status: i32) -> WinCmdlineQuery {
     }
 }
 
+/// Formats the leading 16-byte `BootIdentifier` GUID from a raw
+/// `SYSTEM_BOOT_ENVIRONMENT_INFORMATION` buffer into a stable lowercase hex
+/// boot-session ID. Returns `None` if the buffer is too short or the GUID is
+/// all zeros (fail-closed).
+pub fn format_win_boot_identifier(raw_info: &[u8]) -> Option<String> {
+    let guid = raw_info.get(..16)?;
+    if guid.iter().all(|&b| b == 0) {
+        return None;
+    }
+    Some(hex::encode(guid))
+}
+
+/// Classifies the exit code of `shutdown.exe /s /t <delay> /f` when arming the
+/// monotonic OS TTL countdown backstop.
+///
+/// Only exit code `0` proves this invocation created the pending shutdown
+/// (`TtlScheduleStatus::Scheduled`). Exit code `1190` (`ERROR_SHUTDOWN_IS_SCHEDULED`)
+/// stays non-fatal for crash-recovery idempotency, but returns
+/// `TtlScheduleStatus::AlreadyScheduled` so a pre-existing external shutdown is
+/// never mistaken for a project-owned countdown.
+pub fn classify_win_schedule_ttl_exit(exit_code: i32) -> Result<TtlScheduleStatus, String> {
+    match exit_code {
+        0 => Ok(TtlScheduleStatus::Scheduled),
+        WIN_ERROR_SHUTDOWN_IS_SCHEDULED => Ok(TtlScheduleStatus::AlreadyScheduled),
+        code => Err(format!("shutdown_schedule_exit_{code}")),
+    }
+}
+
 /// Classifies the exit code of `shutdown.exe /s /t 0 /f` for immediate TTL expiry.
 ///
 /// Only exit code `0` confirms an immediate shutdown was accepted.
 /// `ERROR_SHUTDOWN_IS_SCHEDULED` (`1190`) means a prior scheduled shutdown blocked
-/// immediate execution and must NOT be reported as `Ok(())`. We intentionally do
-/// NOT invoke `shutdown.exe /a` unconditionally because Windows provides no
-/// ownership-checked abort primitive and cancelling a system-wide pending shutdown
-/// could abort another task's shutdown.
+/// immediate execution and must NOT be reported as `Ok(())`. We never invoke
+/// `shutdown.exe /a` (which cancels pending shutdowns without ownership checks).
 pub fn classify_win_shutdown_now_exit(exit_code: i32) -> Result<(), String> {
     match exit_code {
         0 => Ok(()),
-        WIN_ERROR_SHUTDOWN_IS_SCHEDULED => {
-            Err("shutdown_now_blocked_by_scheduled_shutdown_1190".into())
-        }
+        WIN_ERROR_SHUTDOWN_IS_SCHEDULED => Err(WIN_SHUTDOWN_BLOCKED_1190_ERR.into()),
         code => Err(format!("shutdown_now_exit_{code}")),
     }
+}
+
+/// Classifies the raw Win32 status code returned directly by `InitiateShutdownW`
+/// for the narrowed `SHUTDOWN_GRACE_OVERRIDE` path. Only `ERROR_SUCCESS` (`0`)
+/// is treated as success.
+pub fn classify_win_initiate_shutdown_override_result(win32_error: u32) -> Result<(), String> {
+    match win32_error {
+        0 => Ok(()),
+        code if code == WIN_ERROR_SHUTDOWN_IS_SCHEDULED as u32 => {
+            Err("shutdown_override_blocked_by_scheduled_shutdown_1190".into())
+        }
+        WIN_ERROR_SHUTDOWN_IN_PROGRESS => Err("shutdown_override_in_progress_1115".into()),
+        WIN_ERROR_PRIVILEGE_NOT_HELD => Err("shutdown_override_privilege_not_held_1314".into()),
+        WIN_ERROR_ACCESS_DENIED => Err("shutdown_override_access_denied_5".into()),
+        code => Err(format!("shutdown_override_win32_{code}")),
+    }
+}
+
+struct PrivilegeGuard<'a, A: WinLocalShutdownApi> {
+    api: &'a A,
+    token: Option<A::Token>,
+    prev_state: Option<A::PrevState>,
+}
+
+impl<A: WinLocalShutdownApi> Drop for PrivilegeGuard<'_, A> {
+    fn drop(&mut self) {
+        if let Some(token) = self.token.take() {
+            if let Some(prev) = self.prev_state.take() {
+                let _ = self.api.restore_privilege(&token, &prev);
+            }
+            self.api.close_token(token);
+        }
+    }
+}
+
+/// Executes the narrowed local `InitiateShutdownW` grace-period override:
+/// 1. Opens the current process token (`TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY`).
+/// 2. Looks up and enables local `SeShutdownPrivilege`, failing closed on
+///    `ERROR_NOT_ALL_ASSIGNED` (`1300`) or any Win32 error before invoking shutdown.
+/// 3. Calls `InitiateShutdownW` strictly against the local machine (`NULL`) with
+///    `dwGracePeriod = 0` and `SHUTDOWN_POWEROFF | SHUTDOWN_FORCE_OTHERS |
+///    SHUTDOWN_FORCE_SELF | SHUTDOWN_GRACE_OVERRIDE` (never `shutdown /a`, never reboot).
+/// 4. Unconditionally restores `SeShutdownPrivilege` to its exact previous state
+///    (when modified) and closes the token handle before returning.
+pub fn execute_win_grace_override_shutdown<A: WinLocalShutdownApi>(api: &A) -> Result<(), String> {
+    let token = api
+        .open_current_process_token()
+        .map_err(|code| format!("shutdown_override_open_token_failed_{code}"))?;
+    let mut guard = PrivilegeGuard {
+        api,
+        token: Some(token),
+        prev_state: None,
+    };
+
+    let luid = api
+        .lookup_local_shutdown_luid()
+        .map_err(|code| format!("shutdown_override_lookup_privilege_failed_{code}"))?;
+
+    let prev_state = {
+        let tok = guard.token.as_ref().expect("token handle active");
+        api.enable_privilege(tok, luid).map_err(|err| match err {
+            WinPrivilegeEnableError::NotAllAssigned => {
+                format!("shutdown_override_privilege_not_assigned_{WIN_ERROR_NOT_ALL_ASSIGNED}")
+            }
+            WinPrivilegeEnableError::Win32(code) => {
+                format!("shutdown_override_adjust_privilege_failed_{code}")
+            }
+        })?
+    };
+    guard.prev_state = prev_state;
+
+    let rc = api.initiate_local_shutdown(
+        WIN_TTL_SHUTDOWN_MESSAGE,
+        WIN_INITIATE_SHUTDOWN_GRACE_PERIOD_SECS,
+        WIN_INITIATE_SHUTDOWN_OVERRIDE_FLAGS,
+        WIN_INITIATE_SHUTDOWN_REASON,
+    );
+
+    // Explicitly restore privilege and close handle before classifying errors;
+    // `PrivilegeGuard::drop` remains as an unwind safety net.
+    let restore_err = if let Some(token) = guard.token.take() {
+        let err = match guard.prev_state.take() {
+            Some(prev) => api.restore_privilege(&token, &prev).err(),
+            None => None,
+        };
+        api.close_token(token);
+        err
+    } else {
+        None
+    };
+
+    classify_win_initiate_shutdown_override_result(rc)?;
+    if let Some(code) = restore_err {
+        return Err(format!("shutdown_override_restore_privilege_failed_{code}"));
+    }
+    Ok(())
 }
 
 /// Converts a Windows handle probe into a [`LiveSpacesdProcess`] candidate.

@@ -19,7 +19,8 @@
 //!   null stdio) so `launch-spacesd` exits immediately after handoff
 //! - Desktop policy registry writes (never privacy/consent or Winlogon) + `powercfg.exe`
 //! - Task Scheduler 2.0 XML registration & execution via native `schtasks.exe`
-//! - Native `tscon.exe` and `shutdown.exe` execution
+//! - Native `tscon.exe`, `shutdown.exe`, and narrowed local `InitiateShutdownW`
+//!   (`SHUTDOWN_GRACE_OVERRIDE` + 0s grace) execution
 
 use std::collections::BTreeSet;
 use std::ffi::{OsStr, OsString, c_void};
@@ -34,19 +35,22 @@ use std::time::Duration;
 
 use windows_sys::Win32::Foundation::{
     CloseHandle, ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS, ERROR_INSUFFICIENT_BUFFER,
-    ERROR_PRIVILEGE_NOT_HELD, ERROR_SUCCESS, FILETIME, HANDLE, INVALID_HANDLE_VALUE, LocalFree,
-    STILL_ACTIVE,
+    ERROR_NOT_ALL_ASSIGNED, ERROR_PRIVILEGE_NOT_HELD, ERROR_SHUTDOWN_IN_PROGRESS,
+    ERROR_SHUTDOWN_IS_SCHEDULED, ERROR_SUCCESS, FILETIME, GetLastError, HANDLE,
+    INVALID_HANDLE_VALUE, LUID, LocalFree, STILL_ACTIVE, SetLastError,
 };
 use windows_sys::Win32::Security::Authorization::{
     ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW, GetSecurityInfo,
     SDDL_REVISION_1, SE_FILE_OBJECT, SetSecurityInfo,
 };
 use windows_sys::Win32::Security::{
-    ACL, DACL_SECURITY_INFORMATION, GetSecurityDescriptorDacl, GetTokenInformation,
-    IsTokenRestricted, LookupAccountNameW, LookupAccountSidW, OWNER_SECURITY_INFORMATION,
-    PROTECTED_DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID, SECURITY_ATTRIBUTES,
-    SID_AND_ATTRIBUTES, SID_NAME_USE, SidTypeUser, TOKEN_ELEVATION_TYPE, TOKEN_GROUPS,
-    TOKEN_LINKED_TOKEN, TOKEN_QUERY, TOKEN_USER, TokenElevationType, TokenElevationTypeLimited,
+    ACL, AdjustTokenPrivileges, DACL_SECURITY_INFORMATION, GetSecurityDescriptorDacl,
+    GetTokenInformation, IsTokenRestricted, LUID_AND_ATTRIBUTES, LookupAccountNameW,
+    LookupAccountSidW, LookupPrivilegeValueW, OWNER_SECURITY_INFORMATION,
+    PROTECTED_DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID, SE_PRIVILEGE_ENABLED,
+    SE_SHUTDOWN_NAME, SECURITY_ATTRIBUTES, SID_AND_ATTRIBUTES, SID_NAME_USE, SidTypeUser,
+    TOKEN_ADJUST_PRIVILEGES, TOKEN_ELEVATION_TYPE, TOKEN_GROUPS, TOKEN_LINKED_TOKEN,
+    TOKEN_PRIVILEGES, TOKEN_QUERY, TOKEN_USER, TokenElevationType, TokenElevationTypeLimited,
     TokenGroups, TokenLinkedToken, TokenUser,
 };
 use windows_sys::Win32::Storage::FileSystem::{
@@ -66,6 +70,12 @@ use windows_sys::Win32::System::RemoteDesktop::{
     ProcessIdToSessionId, WTS_CURRENT_SERVER_HANDLE, WTS_SESSION_INFOW, WTSDomainName,
     WTSEnumerateSessionsW, WTSFreeMemory, WTSQuerySessionInformationW, WTSUserName,
 };
+use windows_sys::Win32::System::Shutdown::{
+    InitiateShutdownW, SHTDN_REASON_FLAG_PLANNED, SHTDN_REASON_MAJOR_APPLICATION,
+    SHTDN_REASON_MINOR_OTHER, SHUTDOWN_FORCE_OTHERS, SHUTDOWN_FORCE_SELF, SHUTDOWN_GRACE_OVERRIDE,
+    SHUTDOWN_HYBRID, SHUTDOWN_POWEROFF, SHUTDOWN_RESTART, SHUTDOWN_RESTART_BOOTOPTIONS,
+    SHUTDOWN_RESTARTAPPS, SHUTDOWN_SOFT_REBOOT,
+};
 use windows_sys::Win32::System::StationsAndDesktops::{
     CloseDesktop, DESKTOP_READOBJECTS, GetUserObjectInformationW, OpenInputDesktop, UOI_NAME,
 };
@@ -80,10 +90,17 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindow
 use crate::engine::SystemOps;
 use crate::ops::{BootstrapPaths, LiveSpacesdProcess, ProcessIdentity, SpacesdInvocation};
 use crate::platform::{
-    WIN_ERROR_SHUTDOWN_IS_SCHEDULED, WIN_STATUS_BUFFER_TOO_SMALL, WIN_STATUS_INFO_LENGTH_MISMATCH,
-    WinCmdlineQuery, WinSessionLookup, WinSpacesdProbe, classify_win_cmdline_error_status,
-    classify_win_pid_query_failure, classify_win_session_lookup, classify_win_shutdown_now_exit,
-    classify_win_spacesd_probe,
+    TtlScheduleStatus, WIN_ERROR_ACCESS_DENIED, WIN_ERROR_NOT_ALL_ASSIGNED,
+    WIN_ERROR_PRIVILEGE_NOT_HELD, WIN_ERROR_SHUTDOWN_IN_PROGRESS, WIN_ERROR_SHUTDOWN_IS_SCHEDULED,
+    WIN_SHTDN_REASON_FLAG_PLANNED, WIN_SHTDN_REASON_MAJOR_APPLICATION,
+    WIN_SHTDN_REASON_MINOR_OTHER, WIN_SHUTDOWN_FORCE_OTHERS, WIN_SHUTDOWN_FORCE_SELF,
+    WIN_SHUTDOWN_GRACE_OVERRIDE, WIN_SHUTDOWN_HYBRID, WIN_SHUTDOWN_POWEROFF, WIN_SHUTDOWN_RESTART,
+    WIN_SHUTDOWN_RESTART_BOOTOPTIONS, WIN_SHUTDOWN_RESTARTAPPS, WIN_SHUTDOWN_SOFT_REBOOT,
+    WIN_STATUS_BUFFER_TOO_SMALL, WIN_STATUS_INFO_LENGTH_MISMATCH, WIN_TTL_SHUTDOWN_MESSAGE,
+    WinCmdlineQuery, WinLocalShutdownApi, WinPrivilegeEnableError, WinSessionLookup,
+    WinSpacesdProbe, classify_win_cmdline_error_status, classify_win_pid_query_failure,
+    classify_win_schedule_ttl_exit, classify_win_session_lookup, classify_win_shutdown_now_exit,
+    classify_win_spacesd_probe, execute_win_grace_override_shutdown, format_win_boot_identifier,
 };
 use crate::session::{
     EXPECTED_SESSION_ACCOUNT, ExplorerCandidate, ForegroundDesktopInfo, LOCAL_ADMIN_SID,
@@ -97,12 +114,35 @@ use crate::tasks::{
     format_utc_iso8601, spacesd_task_xml, tscon_recover_task_xml,
 };
 
+// Compile-time cross-check ensuring every Win32 constant mirrored in
+// `platform/mod.rs` matches the exact Windows SDK (`windows-sys`) definition.
+const _: () = {
+    assert!(WIN_ERROR_SHUTDOWN_IS_SCHEDULED as u32 == ERROR_SHUTDOWN_IS_SCHEDULED);
+    assert!(WIN_ERROR_SHUTDOWN_IN_PROGRESS == ERROR_SHUTDOWN_IN_PROGRESS);
+    assert!(WIN_ERROR_ACCESS_DENIED == ERROR_ACCESS_DENIED);
+    assert!(WIN_ERROR_PRIVILEGE_NOT_HELD == ERROR_PRIVILEGE_NOT_HELD);
+    assert!(WIN_ERROR_NOT_ALL_ASSIGNED == ERROR_NOT_ALL_ASSIGNED);
+    assert!(WIN_SHUTDOWN_FORCE_OTHERS == SHUTDOWN_FORCE_OTHERS);
+    assert!(WIN_SHUTDOWN_FORCE_SELF == SHUTDOWN_FORCE_SELF);
+    assert!(WIN_SHUTDOWN_RESTART == SHUTDOWN_RESTART);
+    assert!(WIN_SHUTDOWN_POWEROFF == SHUTDOWN_POWEROFF);
+    assert!(WIN_SHUTDOWN_GRACE_OVERRIDE == SHUTDOWN_GRACE_OVERRIDE);
+    assert!(WIN_SHUTDOWN_RESTARTAPPS == SHUTDOWN_RESTARTAPPS);
+    assert!(WIN_SHUTDOWN_HYBRID == SHUTDOWN_HYBRID);
+    assert!(WIN_SHUTDOWN_RESTART_BOOTOPTIONS == SHUTDOWN_RESTART_BOOTOPTIONS);
+    assert!(WIN_SHUTDOWN_SOFT_REBOOT == SHUTDOWN_SOFT_REBOOT);
+    assert!(WIN_SHTDN_REASON_MAJOR_APPLICATION == SHTDN_REASON_MAJOR_APPLICATION);
+    assert!(WIN_SHTDN_REASON_MINOR_OTHER == SHTDN_REASON_MINOR_OTHER);
+    assert!(WIN_SHTDN_REASON_FLAG_PLANNED == SHTDN_REASON_FLAG_PLANNED);
+};
+
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
 const SE_GROUP_ENABLED: u32 = 0x0000_0004;
 const SE_GROUP_USE_FOR_DENY_ONLY: u32 = 0x0000_0010;
 const PROCESS_BASIC_INFORMATION_CLASS: u32 = 0;
 const PROCESS_COMMAND_LINE_INFORMATION: u32 = 60;
+const SYSTEM_BOOT_ENVIRONMENT_INFORMATION_CLASS: u32 = 90;
 
 /// Protected SDDL granting Full Access ONLY to `SYSTEM` (`SY`) and `Administrators` (`BA`).
 const SDDL_SYSTEM_ADMIN_ONLY: &str = "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)";
@@ -131,6 +171,13 @@ unsafe extern "system" {
         process_information_class: u32,
         process_information: *mut c_void,
         process_information_length: u32,
+        return_length: *mut u32,
+    ) -> i32;
+
+    fn NtQuerySystemInformation(
+        system_information_class: u32,
+        system_information: *mut c_void,
+        system_information_length: u32,
         return_length: *mut u32,
     ) -> i32;
 }
@@ -420,24 +467,17 @@ impl SystemOps for WindowsPlatform {
     }
 
     fn schedule_ttl_shutdown(&self, delay_secs: u64) -> Result<(), String> {
+        self.schedule_ttl_shutdown_checked(delay_secs).map(|_| ())
+    }
+
+    fn schedule_ttl_shutdown_checked(&self, delay_secs: u64) -> Result<TtlScheduleStatus, String> {
         let shutdown = system32_exe("shutdown.exe");
         let delay_str = delay_secs.to_string();
         let code = run_hidden(
             &shutdown,
-            &[
-                "/s",
-                "/t",
-                &delay_str,
-                "/f",
-                "/c",
-                "cua: sandbox TTL reached",
-            ],
+            &["/s", "/t", &delay_str, "/f", "/c", WIN_TTL_SHUTDOWN_MESSAGE],
         )?;
-        if code == 0 || code == WIN_ERROR_SHUTDOWN_IS_SCHEDULED {
-            Ok(())
-        } else {
-            Err(format!("shutdown_schedule_exit_{code}"))
-        }
+        classify_win_schedule_ttl_exit(code)
     }
 
     fn run_tscon(&self, session_id: u32) -> Result<(), String> {
@@ -455,9 +495,176 @@ impl SystemOps for WindowsPlatform {
         let shutdown = system32_exe("shutdown.exe");
         let code = run_hidden(
             &shutdown,
-            &["/s", "/t", "0", "/f", "/c", "cua: sandbox TTL reached"],
+            &["/s", "/t", "0", "/f", "/c", WIN_TTL_SHUTDOWN_MESSAGE],
         )?;
         classify_win_shutdown_now_exit(code)
+    }
+
+    fn shutdown_now_override_scheduled(&self) -> Result<(), String> {
+        execute_win_grace_override_shutdown(&RealWinLocalShutdownApi)
+    }
+
+    fn current_boot_id(&self) -> Option<String> {
+        query_current_boot_id()
+    }
+}
+
+fn query_current_boot_id() -> Option<String> {
+    // `SYSTEM_BOOT_ENVIRONMENT_INFORMATION` begins with the 16-byte kernel
+    // `BootIdentifier` GUID (fresh per boot, immune to NTP wall-clock jumps),
+    // followed by `FIRMWARE_TYPE` and `BootFlags` (32 bytes on x64).
+    let mut buf = vec![0u8; 32];
+    let mut needed: u32 = 0;
+    let status = unsafe {
+        NtQuerySystemInformation(
+            SYSTEM_BOOT_ENVIRONMENT_INFORMATION_CLASS,
+            buf.as_mut_ptr().cast(),
+            buf.len() as u32,
+            &mut needed,
+        )
+    };
+    if status == 0 {
+        return format_win_boot_identifier(&buf);
+    }
+    if (status == WIN_STATUS_INFO_LENGTH_MISMATCH || status == WIN_STATUS_BUFFER_TOO_SMALL)
+        && (16..=4096).contains(&needed)
+    {
+        buf.resize(needed as usize, 0);
+        let status2 = unsafe {
+            NtQuerySystemInformation(
+                SYSTEM_BOOT_ENVIRONMENT_INFORMATION_CLASS,
+                buf.as_mut_ptr().cast(),
+                buf.len() as u32,
+                &mut needed,
+            )
+        };
+        if status2 == 0 {
+            return format_win_boot_identifier(&buf);
+        }
+    }
+    None
+}
+
+struct RealWinLocalShutdownApi;
+
+impl WinLocalShutdownApi for RealWinLocalShutdownApi {
+    type Token = HANDLE;
+    type Luid = LUID;
+    type PrevState = TOKEN_PRIVILEGES;
+
+    fn open_current_process_token(&self) -> Result<Self::Token, u32> {
+        let mut token: HANDLE = null_mut();
+        // SAFETY: `GetCurrentProcess` returns a pseudo-handle; `token` is closed
+        // unconditionally by `close_token`.
+        let ok = unsafe {
+            OpenProcessToken(
+                GetCurrentProcess(),
+                TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY,
+                &mut token,
+            )
+        };
+        if ok == 0 || token.is_null() {
+            Err(unsafe { GetLastError() })
+        } else {
+            Ok(token)
+        }
+    }
+
+    fn lookup_local_shutdown_luid(&self) -> Result<Self::Luid, u32> {
+        let mut luid = LUID {
+            LowPart: 0,
+            HighPart: 0,
+        };
+        // SAFETY: `null()` scopes privilege lookup to the local computer only;
+        // `SE_SHUTDOWN_NAME` is a static NUL-terminated UTF-16 string.
+        let ok = unsafe { LookupPrivilegeValueW(null(), SE_SHUTDOWN_NAME, &mut luid) };
+        if ok == 0 {
+            Err(unsafe { GetLastError() })
+        } else {
+            Ok(luid)
+        }
+    }
+
+    fn enable_privilege(
+        &self,
+        token: &Self::Token,
+        luid: Self::Luid,
+    ) -> Result<Option<Self::PrevState>, WinPrivilegeEnableError> {
+        let new_state = TOKEN_PRIVILEGES {
+            PrivilegeCount: 1,
+            Privileges: [LUID_AND_ATTRIBUTES {
+                Luid: luid,
+                Attributes: SE_PRIVILEGE_ENABLED,
+            }],
+        };
+        let mut prev_state: TOKEN_PRIVILEGES = unsafe { std::mem::zeroed() };
+        let mut prev_len: u32 = 0;
+        // SAFETY: `token` has `TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY`; both
+        // `new_state` and `prev_state` hold 1 `LUID_AND_ATTRIBUTES` entry.
+        let (ok, err) = unsafe {
+            SetLastError(ERROR_SUCCESS);
+            let ok = AdjustTokenPrivileges(
+                *token,
+                0,
+                &new_state,
+                std::mem::size_of::<TOKEN_PRIVILEGES>() as u32,
+                &mut prev_state,
+                &mut prev_len,
+            );
+            let err = GetLastError();
+            (ok, err)
+        };
+        if ok == 0 {
+            return Err(WinPrivilegeEnableError::Win32(err));
+        }
+        if err == ERROR_NOT_ALL_ASSIGNED {
+            return Err(WinPrivilegeEnableError::NotAllAssigned);
+        }
+        if err != ERROR_SUCCESS {
+            return Err(WinPrivilegeEnableError::Win32(err));
+        }
+        match prev_state.PrivilegeCount {
+            0 => Ok(None),
+            1 => Ok(Some(prev_state)),
+            _ => Err(WinPrivilegeEnableError::Win32(ERROR_INSUFFICIENT_BUFFER)),
+        }
+    }
+
+    fn initiate_local_shutdown(
+        &self,
+        message: &str,
+        grace_period_secs: u32,
+        flags: u32,
+        reason: u32,
+    ) -> u32 {
+        let msg_w = to_wide(message);
+        // SAFETY: `null()` restricts shutdown strictly to the local computer
+        // (never an external device); `msg_w` is NUL-terminated UTF-16.
+        // `InitiateShutdownW` returns a Win32 error code directly (`0 == ERROR_SUCCESS`).
+        unsafe { InitiateShutdownW(null(), msg_w.as_ptr(), grace_period_secs, flags, reason) }
+    }
+
+    fn restore_privilege(&self, token: &Self::Token, prev: &Self::PrevState) -> Result<(), u32> {
+        // SAFETY: `prev` holds the single-entry `PreviousState` captured by
+        // `enable_privilege` on this same token handle.
+        let (ok, err) = unsafe {
+            SetLastError(ERROR_SUCCESS);
+            let ok = AdjustTokenPrivileges(*token, 0, prev, 0, null_mut(), null_mut());
+            let err = GetLastError();
+            (ok, err)
+        };
+        if ok == 0 || err != ERROR_SUCCESS {
+            Err(err)
+        } else {
+            Ok(())
+        }
+    }
+
+    fn close_token(&self, token: Self::Token) {
+        // SAFETY: `token` was opened by `OpenProcessToken` and is closed once.
+        unsafe {
+            CloseHandle(token);
+        }
     }
 }
 

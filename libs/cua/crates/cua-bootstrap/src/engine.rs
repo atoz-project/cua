@@ -20,6 +20,7 @@ use crate::ops::{
     compute_shutdown_delay_secs, evaluate_expire_check, is_reserved_join_env_var,
     validate_live_spacesd,
 };
+use crate::platform::{TtlScheduleStatus, WIN_SHUTDOWN_BLOCKED_1190_ERR};
 use crate::session::{
     EXPECTED_SESSION_ACCOUNT, SessionProbe, SessionProbeOutcome, VerifiedSession,
     detect_blocking_setup_ui, is_valid_local_sandbox_sid, normalize_account_name,
@@ -218,8 +219,36 @@ pub trait SystemOps {
         owner_sid: &str,
     ) -> Result<ProcessIdentity, String>;
     fn schedule_ttl_shutdown(&self, delay_secs: u64) -> Result<(), String>;
+    /// Arms the monotonic OS TTL shutdown backstop and distinguishes a freshly
+    /// created project-owned countdown (`Scheduled`) from a pre-existing pending
+    /// shutdown (`AlreadyScheduled`, Win32 `1190`).
+    fn schedule_ttl_shutdown_checked(&self, delay_secs: u64) -> Result<TtlScheduleStatus, String> {
+        self.schedule_ttl_shutdown(delay_secs)
+            .map(|()| TtlScheduleStatus::Scheduled)
+    }
     fn run_tscon(&self, session_id: u32) -> Result<(), String>;
     fn shutdown_now(&self) -> Result<(), String>;
+    /// Narrowed fallback invoked ONLY by `expire-check` after `shutdown_now()`
+    /// returned `ERROR_SHUTDOWN_IS_SCHEDULED` (`1190`) AND durable state proves
+    /// this project scheduled the pending TTL countdown for the verified expired
+    /// deadline.
+    ///
+    /// On Windows this enables `SeShutdownPrivilege` with unconditional restore
+    /// and invokes local `InitiateShutdownW` with `dwGracePeriod = 0` and
+    /// `SHUTDOWN_POWEROFF | SHUTDOWN_FORCE_OTHERS | SHUTDOWN_FORCE_SELF |
+    /// SHUTDOWN_GRACE_OVERRIDE` (never `shutdown /a`, never reboot).
+    fn shutdown_now_override_scheduled(&self) -> Result<(), String> {
+        Err(WIN_SHUTDOWN_BLOCKED_1190_ERR.into())
+    }
+    /// Returns a unique identifier for the current OS boot session (on Windows:
+    /// `NtQuerySystemInformation(SystemBootEnvironmentInformation)` `BootIdentifier`
+    /// GUID, immune to NTP wall-clock jumps and fresh on every reboot).
+    ///
+    /// Defaults to `None` (fail-closed) so existing callers without boot-ID support
+    /// never treat stale on-disk TTL ownership proof as valid across reboots.
+    fn current_boot_id(&self) -> Option<String> {
+        None
+    }
 }
 
 /// Shared per-run dependencies for `early` and `vminit` coordination.
@@ -469,6 +498,82 @@ pub fn run_tscon_recover(
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum OwnedTtlCountdown {
+    Confirmed { machine_id: String },
+    NotConfirmed(&'static str),
+}
+
+fn resolve_ttl_shutdown_ownership(
+    status: TtlScheduleStatus,
+    current_boot_id: Option<String>,
+) -> (bool, Option<String>) {
+    match status {
+        TtlScheduleStatus::Scheduled => match current_boot_id.filter(|id| !id.trim().is_empty()) {
+            Some(id) => (true, Some(id)),
+            None => (false, None),
+        },
+        TtlScheduleStatus::AlreadyScheduled => (false, None),
+    }
+}
+
+fn verify_owned_ttl_countdown(
+    paths: &BootstrapPaths,
+    expires: u64,
+    now_unix: u64,
+    current_boot_id: Option<&str>,
+) -> OwnedTtlCountdown {
+    if expires == 0 || now_unix < expires {
+        return OwnedTtlCountdown::NotConfirmed("not_expired");
+    }
+    if reject_if_reparse_or_symlink(&paths.state_dir).is_err() {
+        return OwnedTtlCountdown::NotConfirmed("state_dir_reparse");
+    }
+    if reject_if_reparse_or_symlink(&paths.state_file()).is_err() {
+        return OwnedTtlCountdown::NotConfirmed("state_file_reparse");
+    }
+    let state = match read_state(&paths.state_file()) {
+        Ok(Some(st)) => st,
+        Ok(None) => return OwnedTtlCountdown::NotConfirmed("state_missing"),
+        Err(StateError::Corrupt) => return OwnedTtlCountdown::NotConfirmed("state_corrupt"),
+        Err(StateError::Io(_)) => return OwnedTtlCountdown::NotConfirmed("state_unreadable"),
+    };
+    if !matches!(
+        state.phase,
+        BootstrapPhase::Staged | BootstrapPhase::HandedOff | BootstrapPhase::Rejected
+    ) {
+        return OwnedTtlCountdown::NotConfirmed("phase_not_eligible");
+    }
+    if state.machine_id.is_empty() || state.config_sha256.is_empty() || state.provider.is_empty() {
+        return OwnedTtlCountdown::NotConfirmed("state_identity_incomplete");
+    }
+    if state.expires != expires {
+        return OwnedTtlCountdown::NotConfirmed("state_expires_mismatch");
+    }
+    if !state.ttl_scheduled {
+        return OwnedTtlCountdown::NotConfirmed("ttl_not_scheduled");
+    }
+    if !state.ttl_shutdown_owned {
+        return OwnedTtlCountdown::NotConfirmed("ttl_countdown_not_owned");
+    }
+    let Some(recorded_boot_id) = state
+        .ttl_shutdown_boot_id
+        .as_deref()
+        .filter(|id| !id.trim().is_empty())
+    else {
+        return OwnedTtlCountdown::NotConfirmed("ttl_boot_id_missing");
+    };
+    let Some(active_boot_id) = current_boot_id.filter(|id| !id.trim().is_empty()) else {
+        return OwnedTtlCountdown::NotConfirmed("current_boot_id_unavailable");
+    };
+    if recorded_boot_id != active_boot_id {
+        return OwnedTtlCountdown::NotConfirmed("ttl_boot_id_mismatch");
+    }
+    OwnedTtlCountdown::Confirmed {
+        machine_id: state.machine_id,
+    }
+}
+
 /// Executes the `expire-check` periodic task action.
 pub fn run_expire_check(
     paths: &BootstrapPaths,
@@ -477,16 +582,66 @@ pub fn run_expire_check(
 ) -> Result<ExpireDecision, String> {
     reject_if_reparse_or_symlink(&paths.expires_file)
         .map_err(|e| format!("expires_reparse:{}", e.kind()))?;
-    let decision = evaluate_expire_check(&paths.expires_file, clock.now_unix());
+    let now = clock.now_unix();
+    let decision = evaluate_expire_check(&paths.expires_file, now);
     if let ExpireDecision::Expired { expires } = decision {
         let logger = MilestoneLogger::new(paths.log_file.clone(), "expire-check", false);
         logger.log(
-            clock.now_unix(),
+            now,
             clock.monotonic_elapsed(),
             "ttl_expired",
             &[("expires", &expires.to_string())],
         );
         if let Err(err) = sys.shutdown_now() {
+            if err == WIN_SHUTDOWN_BLOCKED_1190_ERR {
+                let current_boot_id = sys.current_boot_id();
+                match verify_owned_ttl_countdown(
+                    paths,
+                    expires,
+                    clock.now_unix(),
+                    current_boot_id.as_deref(),
+                ) {
+                    OwnedTtlCountdown::Confirmed { machine_id } => {
+                        logger.log(
+                            clock.now_unix(),
+                            clock.monotonic_elapsed(),
+                            "ttl_shutdown_grace_override_attempt",
+                            &[
+                                ("expires", &expires.to_string()),
+                                ("machine_id", &machine_id),
+                            ],
+                        );
+                        match sys.shutdown_now_override_scheduled() {
+                            Ok(()) => {
+                                logger.log(
+                                    clock.now_unix(),
+                                    clock.monotonic_elapsed(),
+                                    "ttl_shutdown_grace_override_ok",
+                                    &[("expires", &expires.to_string())],
+                                );
+                                return Ok(decision);
+                            }
+                            Err(override_err) => {
+                                logger.log(
+                                    clock.now_unix(),
+                                    clock.monotonic_elapsed(),
+                                    "ttl_shutdown_now_failed",
+                                    &[("expires", &expires.to_string()), ("reason", &override_err)],
+                                );
+                                return Err(override_err);
+                            }
+                        }
+                    }
+                    OwnedTtlCountdown::NotConfirmed(deny_reason) => {
+                        logger.log(
+                            clock.now_unix(),
+                            clock.monotonic_elapsed(),
+                            "ttl_shutdown_override_refused",
+                            &[("expires", &expires.to_string()), ("reason", deny_reason)],
+                        );
+                    }
+                }
+            }
             logger.log(
                 clock.now_unix(),
                 clock.monotonic_elapsed(),
@@ -1263,6 +1418,23 @@ fn permanent_rejection_with_persist(
     }
 }
 
+fn persist_owned_permanent_rejection(
+    ctx: &RunContext<'_>,
+    cfg: &Config,
+    sticky: StickyRejection,
+    held_launcher_lock: &Option<ExclusiveFileLock>,
+    res: Result<(), BootstrapError>,
+) -> Result<(), BootstrapError> {
+    match res {
+        Ok(()) => Ok(()),
+        Err(BootstrapError::PermanentRejection(reason)) => {
+            let persist = sticky.record(ctx, cfg, &reason, held_launcher_lock);
+            Err(permanent_rejection_with_persist(reason, persist))
+        }
+        Err(err @ BootstrapError::Transient(_)) => Err(err),
+    }
+}
+
 struct LiveProcessQuery<'a> {
     expected_exe: &'a Path,
     expected_session_id: Option<u32>,
@@ -1989,6 +2161,8 @@ fn check_pre_write_conflicts(
         spacesd_pid: None,
         spacesd_identity: None,
         ttl_scheduled: false,
+        ttl_shutdown_owned: false,
+        ttl_shutdown_boot_id: None,
         takeover_reason: None,
         rejection_reason: None,
         updated_at: ctx.clock.now_unix(),
@@ -2004,13 +2178,24 @@ fn check_pre_write_conflicts(
     reconciled.takeover_reason = Some("crash_after_spacesd_start".into());
     reconciled.updated_at = ctx.clock.now_unix();
 
-    ensure_expires_file(ctx.paths, cfg.expires, ctx.sys)?;
+    persist_owned_permanent_rejection(
+        ctx,
+        cfg,
+        sticky,
+        &_commit_lock,
+        ensure_expires_file(ctx.paths, cfg.expires, ctx.sys),
+    )?;
     if !reconciled.ttl_scheduled {
         let delay = compute_shutdown_delay_secs(cfg.expires, ctx.clock.now_unix());
-        ctx.sys
-            .schedule_ttl_shutdown(delay)
+        let schedule_status = ctx
+            .sys
+            .schedule_ttl_shutdown_checked(delay)
             .map_err(|e| BootstrapError::Transient(format!("ttl_shutdown:{e}")))?;
         reconciled.ttl_scheduled = true;
+        let (owned, boot_id) =
+            resolve_ttl_shutdown_ownership(schedule_status, ctx.sys.current_boot_id());
+        reconciled.ttl_shutdown_owned = owned;
+        reconciled.ttl_shutdown_boot_id = boot_id;
     }
     write_state_atomic(&ctx.paths.state_file(), &reconciled)
         .map_err(|e| BootstrapError::Transient(format!("state_write:{e}")))?;
@@ -2081,6 +2266,8 @@ fn coordinate_handoff(
     };
 
     let mut ttl_already_scheduled = false;
+    let mut ttl_shutdown_owned = false;
+    let mut ttl_shutdown_boot_id: Option<String> = None;
     let mut takeover_reason: Option<String> = None;
 
     if let Some(prev) = existing.as_ref() {
@@ -2115,6 +2302,8 @@ fn coordinate_handoff(
         }
 
         ttl_already_scheduled = prev.ttl_scheduled;
+        ttl_shutdown_owned = prev.ttl_shutdown_owned;
+        ttl_shutdown_boot_id = prev.ttl_shutdown_boot_id.clone();
 
         match prev.phase {
             BootstrapPhase::HandedOff => {
@@ -2191,6 +2380,13 @@ fn coordinate_handoff(
     // Verify pre-installed cua-spacesd.exe exists before making side effects.
     if !ctx.paths.spacesd_exe.is_file() {
         ctx.log("spacesd_binary_missing", &[]);
+        if existing.is_some() {
+            let persist = record_rejection_under_lock(ctx, Some(&cfg), "spacesd_binary_missing");
+            return Err(permanent_rejection_with_persist(
+                "spacesd_binary_missing",
+                persist,
+            ));
+        }
         return Err(BootstrapError::PermanentRejection(
             "spacesd_binary_missing".into(),
         ));
@@ -2211,6 +2407,8 @@ fn coordinate_handoff(
         spacesd_pid: None,
         spacesd_identity: None,
         ttl_scheduled: ttl_already_scheduled,
+        ttl_shutdown_owned,
+        ttl_shutdown_boot_id,
         takeover_reason,
         rejection_reason: None,
         updated_at: ctx.clock.now_unix(),
@@ -2233,8 +2431,20 @@ fn coordinate_handoff(
     }
 
     // Stage credentials & launch metadata inside junction-checked, pre-locked directories.
-    stage_secrets_and_metadata(ctx.paths, &cfg, &fp, &session, ctx.sys)?;
-    ensure_expires_file(ctx.paths, cfg.expires, ctx.sys)?;
+    persist_owned_permanent_rejection(
+        ctx,
+        &cfg,
+        StickyRejection::AcquireLauncherLock,
+        &None,
+        stage_secrets_and_metadata(ctx.paths, &cfg, &fp, &session, ctx.sys),
+    )?;
+    persist_owned_permanent_rejection(
+        ctx,
+        &cfg,
+        StickyRejection::AcquireLauncherLock,
+        &None,
+        ensure_expires_file(ctx.paths, cfg.expires, ctx.sys),
+    )?;
 
     state.phase = BootstrapPhase::Staged;
     state.session_id = Some(session.session_id);
@@ -2265,14 +2475,32 @@ fn coordinate_handoff(
     // Arm TTL shutdown backstop once without ever extending immutable expires.
     if !state.ttl_scheduled {
         let delay = compute_shutdown_delay_secs(cfg.expires, ctx.clock.now_unix());
-        ctx.sys
-            .schedule_ttl_shutdown(delay)
+        let schedule_status = ctx
+            .sys
+            .schedule_ttl_shutdown_checked(delay)
             .map_err(|e| BootstrapError::Transient(format!("schedule_ttl_shutdown:{e}")))?;
         state.ttl_scheduled = true;
+        let (owned, boot_id) =
+            resolve_ttl_shutdown_ownership(schedule_status, ctx.sys.current_boot_id());
+        state.ttl_shutdown_owned = owned;
+        state.ttl_shutdown_boot_id = boot_id;
         state.updated_at = ctx.clock.now_unix();
         write_state_atomic(&ctx.paths.state_file(), &state)
             .map_err(|e| BootstrapError::Transient(format!("state_write_ttl:{e}")))?;
-        ctx.log("ttl_scheduled", &[("remaining_secs", &delay.to_string())]);
+        ctx.log(
+            "ttl_scheduled",
+            &[
+                ("remaining_secs", &delay.to_string()),
+                (
+                    "countdown_owned",
+                    if state.ttl_shutdown_owned {
+                        "true"
+                    } else {
+                        "false"
+                    },
+                ),
+            ],
+        );
     }
 
     // Final validated duplicate/conflict check right before triggering interactive task.
@@ -2658,7 +2886,7 @@ fn write_rejection_state(
     // Never overwrite an already-valid `HandedOff` state, an earlier `Rejected`
     // root reason, a valid unexpired in-progress `Claimed`/`Staged` state from an
     // external/unparsed payload, or a corrupt/unreadable state file.
-    match read_state(&ctx.paths.state_file()) {
+    let prev = match read_state(&ctx.paths.state_file()) {
         Ok(Some(existing)) if existing.phase == BootstrapPhase::HandedOff => {
             ctx.log(
                 "rejection_preserved_existing_handoff",
@@ -2692,7 +2920,7 @@ fn write_rejection_state(
             );
             return Ok(());
         }
-        Ok(Some(_) | None) => {}
+        Ok(existing) => existing,
         Err(StateError::Corrupt) => {
             ctx.log(
                 "rejection_persist_failed",
@@ -2708,13 +2936,26 @@ fn write_rejection_state(
             );
             return Err(detail);
         }
-    }
+    };
 
+    let preserve_ttl = prev.as_ref().filter(|s| s.ttl_scheduled);
     let state = BootstrapState {
-        machine_id: cfg.map(|c| c.machine_id.clone()).unwrap_or_default(),
-        config_sha256: cfg.map(Config::fingerprint).unwrap_or_default(),
-        expires: cfg.map(|c| c.expires).unwrap_or(0),
-        provider: cfg.map(|c| c.provider.clone()).unwrap_or_default(),
+        machine_id: cfg
+            .map(|c| c.machine_id.clone())
+            .or_else(|| preserve_ttl.map(|s| s.machine_id.clone()))
+            .unwrap_or_default(),
+        config_sha256: cfg
+            .map(Config::fingerprint)
+            .or_else(|| preserve_ttl.map(|s| s.config_sha256.clone()))
+            .unwrap_or_default(),
+        expires: cfg
+            .map(|c| c.expires)
+            .or_else(|| preserve_ttl.map(|s| s.expires))
+            .unwrap_or(0),
+        provider: cfg
+            .map(|c| c.provider.clone())
+            .or_else(|| preserve_ttl.map(|s| s.provider.clone()))
+            .unwrap_or_default(),
         phase: BootstrapPhase::Rejected,
         owner_entrypoint: ctx.entry,
         owner_pid: ctx.sys.current_pid(),
@@ -2723,7 +2964,9 @@ fn write_rejection_state(
         session_sid: None,
         spacesd_pid: None,
         spacesd_identity: None,
-        ttl_scheduled: false,
+        ttl_scheduled: preserve_ttl.is_some(),
+        ttl_shutdown_owned: preserve_ttl.is_some_and(|s| s.ttl_shutdown_owned),
+        ttl_shutdown_boot_id: preserve_ttl.and_then(|s| s.ttl_shutdown_boot_id.clone()),
         takeover_reason: None,
         rejection_reason: Some(reason.to_string()),
         updated_at: ctx.clock.now_unix(),

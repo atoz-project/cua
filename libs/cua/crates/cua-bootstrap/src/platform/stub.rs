@@ -94,6 +94,14 @@ impl SystemOps for UnsupportedPlatform {
     fn shutdown_now(&self) -> Result<(), String> {
         Err("cua-bootstrap runtime requires Windows".into())
     }
+
+    fn shutdown_now_override_scheduled(&self) -> Result<(), String> {
+        Err("cua-bootstrap runtime requires Windows".into())
+    }
+
+    fn current_boot_id(&self) -> Option<String> {
+        None
+    }
 }
 
 pub fn current_session_id() -> Result<u32, String> {

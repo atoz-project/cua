@@ -104,6 +104,11 @@ fn fast_launch_budgets() -> LaunchBudgets {
 struct RecordingSys {
     tscon_sids: Mutex<Vec<u32>>,
     shutdown_called: AtomicBool,
+    shutdown_now_calls: AtomicU32,
+    shutdown_now_result: Mutex<Result<(), String>>,
+    shutdown_override_calls: AtomicU32,
+    shutdown_override_result: Mutex<Result<(), String>>,
+    boot_id: Mutex<Option<String>>,
     live_spacesd: Mutex<Vec<LiveSpacesdProcess>>,
     spawn_calls: AtomicU32,
     last_inv: Mutex<Option<SpacesdInvocation>>,
@@ -115,6 +120,11 @@ impl RecordingSys {
         Self {
             tscon_sids: Mutex::new(Vec::new()),
             shutdown_called: AtomicBool::new(false),
+            shutdown_now_calls: AtomicU32::new(0),
+            shutdown_now_result: Mutex::new(Ok(())),
+            shutdown_override_calls: AtomicU32::new(0),
+            shutdown_override_result: Mutex::new(Ok(())),
+            boot_id: Mutex::new(Some(TEST_BOOT_ID.into())),
             live_spacesd: Mutex::new(Vec::new()),
             spawn_calls: AtomicU32::new(0),
             last_inv: Mutex::new(None),
@@ -208,7 +218,15 @@ impl SystemOps for RecordingSys {
     }
     fn shutdown_now(&self) -> Result<(), String> {
         self.shutdown_called.store(true, Ordering::Relaxed);
-        Ok(())
+        self.shutdown_now_calls.fetch_add(1, Ordering::Relaxed);
+        self.shutdown_now_result.lock().unwrap().clone()
+    }
+    fn shutdown_now_override_scheduled(&self) -> Result<(), String> {
+        self.shutdown_override_calls.fetch_add(1, Ordering::Relaxed);
+        self.shutdown_override_result.lock().unwrap().clone()
+    }
+    fn current_boot_id(&self) -> Option<String> {
+        self.boot_id.lock().unwrap().clone()
     }
 }
 
@@ -232,6 +250,8 @@ fn tscon_recover_uses_recorded_sandbox_session_and_skips_unrelated_accounts() {
             spacesd_pid: Some(9000),
             spacesd_identity: None,
             ttl_scheduled: true,
+            ttl_shutdown_owned: true,
+            ttl_shutdown_boot_id: None,
             takeover_reason: None,
             rejection_reason: None,
             updated_at: NOW,
@@ -416,6 +436,431 @@ fn expire_check_propagates_scheduled_shutdown_error_and_refuses_symlinked_expire
     }
 }
 
+const TEST_BOOT_ID: &str = "0123456789abcdef0123456789abcdef";
+
+fn seed_expire_state(
+    paths: &BootstrapPaths,
+    phase: BootstrapPhase,
+    expires: u64,
+    ttl_scheduled: bool,
+    ttl_shutdown_owned: bool,
+    ttl_shutdown_boot_id: Option<&str>,
+) {
+    std::fs::create_dir_all(&paths.state_dir).unwrap();
+    write_state_atomic(
+        &paths.state_file(),
+        &BootstrapState {
+            machine_id: "cloud-0123456789abcdef".into(),
+            config_sha256: "a".repeat(64),
+            expires,
+            provider: "aliyun-ecs".into(),
+            phase,
+            owner_entrypoint: Entrypoint::Early,
+            owner_pid: 100,
+            session_id: Some(1),
+            session_user: Some("sandbox".into()),
+            session_sid: Some(USER_SID.into()),
+            spacesd_pid: (phase == BootstrapPhase::HandedOff).then_some(5000),
+            spacesd_identity: None,
+            ttl_scheduled,
+            ttl_shutdown_owned,
+            ttl_shutdown_boot_id: ttl_shutdown_boot_id.map(str::to_string),
+            takeover_reason: None,
+            rejection_reason: (phase == BootstrapPhase::Rejected).then(|| "prior_err".into()),
+            updated_at: NOW,
+        },
+    )
+    .unwrap();
+}
+
+#[test]
+fn expire_check_overrides_1190_for_verified_expired_project_owned_countdown() {
+    use cua_bootstrap::platform::WIN_SHUTDOWN_BLOCKED_1190_ERR;
+
+    let deadline = NOW + 60;
+    let at_deadline = FixedClock::new(deadline);
+
+    // 1. HandedOff, Staged, and post-arm Rejected states with ttl_scheduled + ttl_shutdown_owned
+    //    + matching current boot_id and expires all invoke the narrowed grace override after 1190.
+    for phase in [
+        BootstrapPhase::HandedOff,
+        BootstrapPhase::Staged,
+        BootstrapPhase::Rejected,
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = BootstrapPaths::under_root(dir.path());
+        std::fs::create_dir_all(paths.expires_file.parent().unwrap()).unwrap();
+        std::fs::write(&paths.expires_file, format!("{deadline}\n")).unwrap();
+        seed_expire_state(&paths, phase, deadline, true, true, Some(TEST_BOOT_ID));
+
+        let sys = RecordingSys::new();
+        *sys.shutdown_now_result.lock().unwrap() = Err(WIN_SHUTDOWN_BLOCKED_1190_ERR.into());
+        *sys.shutdown_override_result.lock().unwrap() = Ok(());
+
+        let decision = run_expire_check(&paths, &sys, &at_deadline)
+            .unwrap_or_else(|e| panic!("phase {phase:?} should override owned 1190: {e}"));
+        assert_eq!(decision, ExpireDecision::Expired { expires: deadline });
+        assert_eq!(sys.shutdown_now_calls.load(Ordering::Relaxed), 1);
+        assert_eq!(sys.shutdown_override_calls.load(Ordering::Relaxed), 1);
+        let log = std::fs::read_to_string(&paths.log_file).unwrap_or_default();
+        assert!(log.contains("event=ttl_expired"), "{log}");
+        assert!(
+            log.contains("event=ttl_shutdown_grace_override_attempt"),
+            "{log}"
+        );
+        assert!(
+            log.contains("event=ttl_shutdown_grace_override_ok"),
+            "{log}"
+        );
+    }
+
+    // 2. When grace override itself fails, expire-check MUST return that error and never succeed.
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = BootstrapPaths::under_root(dir.path());
+        std::fs::create_dir_all(paths.expires_file.parent().unwrap()).unwrap();
+        std::fs::write(&paths.expires_file, format!("{deadline}\n")).unwrap();
+        seed_expire_state(
+            &paths,
+            BootstrapPhase::HandedOff,
+            deadline,
+            true,
+            true,
+            Some(TEST_BOOT_ID),
+        );
+
+        let sys = RecordingSys::new();
+        *sys.shutdown_now_result.lock().unwrap() = Err(WIN_SHUTDOWN_BLOCKED_1190_ERR.into());
+        *sys.shutdown_override_result.lock().unwrap() =
+            Err("shutdown_override_privilege_not_held_1314".into());
+
+        let err = run_expire_check(&paths, &sys, &at_deadline).unwrap_err();
+        assert_eq!(err, "shutdown_override_privilege_not_held_1314");
+        assert_eq!(sys.shutdown_now_calls.load(Ordering::Relaxed), 1);
+        assert_eq!(sys.shutdown_override_calls.load(Ordering::Relaxed), 1);
+        let log = std::fs::read_to_string(&paths.log_file).unwrap_or_default();
+        assert!(log.contains("event=ttl_shutdown_now_failed"), "{log}");
+        assert!(
+            !log.contains("event=ttl_shutdown_grace_override_ok"),
+            "{log}"
+        );
+    }
+
+    // 3. Before deadline, neither shutdown_now nor override is invoked.
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = BootstrapPaths::under_root(dir.path());
+        std::fs::create_dir_all(paths.expires_file.parent().unwrap()).unwrap();
+        std::fs::write(&paths.expires_file, format!("{deadline}\n")).unwrap();
+        seed_expire_state(
+            &paths,
+            BootstrapPhase::HandedOff,
+            deadline,
+            true,
+            true,
+            Some(TEST_BOOT_ID),
+        );
+
+        let sys = RecordingSys::new();
+        *sys.shutdown_now_result.lock().unwrap() = Err(WIN_SHUTDOWN_BLOCKED_1190_ERR.into());
+        let before = FixedClock::new(deadline - 1);
+        assert_eq!(
+            run_expire_check(&paths, &sys, &before).unwrap(),
+            ExpireDecision::NotDue {
+                expires: deadline,
+                remaining_secs: 1,
+            }
+        );
+        assert_eq!(sys.shutdown_now_calls.load(Ordering::Relaxed), 0);
+        assert_eq!(sys.shutdown_override_calls.load(Ordering::Relaxed), 0);
+    }
+}
+
+#[test]
+fn expire_check_refuses_1190_override_when_countdown_ownership_is_unproven() {
+    use cua_bootstrap::platform::WIN_SHUTDOWN_BLOCKED_1190_ERR;
+
+    let deadline = NOW + 60;
+    let at_deadline = FixedClock::new(deadline);
+
+    enum DenyCase {
+        MissingState,
+        CorruptState,
+        ExpiresMismatch,
+        TtlNotScheduled,
+        TtlNotOwned,
+        BootIdMissing,
+        CurrentBootIdUnavailable,
+        RebootedBootIdMismatch,
+        PhaseClaimed,
+        IncompleteIdentity,
+    }
+
+    for (case, expected_reason) in [
+        (DenyCase::MissingState, "state_missing"),
+        (DenyCase::CorruptState, "state_corrupt"),
+        (DenyCase::ExpiresMismatch, "state_expires_mismatch"),
+        (DenyCase::TtlNotScheduled, "ttl_not_scheduled"),
+        (DenyCase::TtlNotOwned, "ttl_countdown_not_owned"),
+        (DenyCase::BootIdMissing, "ttl_boot_id_missing"),
+        (
+            DenyCase::CurrentBootIdUnavailable,
+            "current_boot_id_unavailable",
+        ),
+        (DenyCase::RebootedBootIdMismatch, "ttl_boot_id_mismatch"),
+        (DenyCase::PhaseClaimed, "phase_not_eligible"),
+        (DenyCase::IncompleteIdentity, "state_identity_incomplete"),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = BootstrapPaths::under_root(dir.path());
+        std::fs::create_dir_all(paths.expires_file.parent().unwrap()).unwrap();
+        std::fs::write(&paths.expires_file, format!("{deadline}\n")).unwrap();
+
+        let sys = RecordingSys::new();
+        match case {
+            DenyCase::MissingState => {}
+            DenyCase::CorruptState => {
+                std::fs::create_dir_all(&paths.state_dir).unwrap();
+                std::fs::write(paths.state_file(), b"{not-json").unwrap();
+            }
+            DenyCase::ExpiresMismatch => {
+                seed_expire_state(
+                    &paths,
+                    BootstrapPhase::HandedOff,
+                    deadline + 10,
+                    true,
+                    true,
+                    Some(TEST_BOOT_ID),
+                );
+            }
+            DenyCase::TtlNotScheduled => {
+                seed_expire_state(
+                    &paths,
+                    BootstrapPhase::HandedOff,
+                    deadline,
+                    false,
+                    true,
+                    Some(TEST_BOOT_ID),
+                );
+            }
+            DenyCase::TtlNotOwned => {
+                seed_expire_state(
+                    &paths,
+                    BootstrapPhase::HandedOff,
+                    deadline,
+                    true,
+                    false,
+                    Some(TEST_BOOT_ID),
+                );
+            }
+            DenyCase::BootIdMissing => {
+                seed_expire_state(
+                    &paths,
+                    BootstrapPhase::HandedOff,
+                    deadline,
+                    true,
+                    true,
+                    None,
+                );
+            }
+            DenyCase::CurrentBootIdUnavailable => {
+                seed_expire_state(
+                    &paths,
+                    BootstrapPhase::HandedOff,
+                    deadline,
+                    true,
+                    true,
+                    Some(TEST_BOOT_ID),
+                );
+                *sys.boot_id.lock().unwrap() = None;
+            }
+            DenyCase::RebootedBootIdMismatch => {
+                seed_expire_state(
+                    &paths,
+                    BootstrapPhase::HandedOff,
+                    deadline,
+                    true,
+                    true,
+                    Some(TEST_BOOT_ID),
+                );
+                *sys.boot_id.lock().unwrap() = Some("fedcba9876543210fedcba9876543210".into());
+            }
+            DenyCase::PhaseClaimed => {
+                seed_expire_state(
+                    &paths,
+                    BootstrapPhase::Claimed,
+                    deadline,
+                    true,
+                    true,
+                    Some(TEST_BOOT_ID),
+                );
+            }
+            DenyCase::IncompleteIdentity => {
+                std::fs::create_dir_all(&paths.state_dir).unwrap();
+                write_state_atomic(
+                    &paths.state_file(),
+                    &BootstrapState {
+                        machine_id: String::new(),
+                        config_sha256: String::new(),
+                        expires: deadline,
+                        provider: "aliyun-ecs".into(),
+                        phase: BootstrapPhase::Rejected,
+                        owner_entrypoint: Entrypoint::Early,
+                        owner_pid: 100,
+                        session_id: None,
+                        session_user: None,
+                        session_sid: None,
+                        spacesd_pid: None,
+                        spacesd_identity: None,
+                        ttl_scheduled: true,
+                        ttl_shutdown_owned: true,
+                        ttl_shutdown_boot_id: Some(TEST_BOOT_ID.into()),
+                        takeover_reason: None,
+                        rejection_reason: Some("bad_input".into()),
+                        updated_at: NOW,
+                    },
+                )
+                .unwrap();
+            }
+        }
+
+        *sys.shutdown_now_result.lock().unwrap() = Err(WIN_SHUTDOWN_BLOCKED_1190_ERR.into());
+        let err = run_expire_check(&paths, &sys, &at_deadline).unwrap_err();
+        assert_eq!(err, WIN_SHUTDOWN_BLOCKED_1190_ERR);
+        assert_eq!(sys.shutdown_now_calls.load(Ordering::Relaxed), 1);
+        assert_eq!(
+            sys.shutdown_override_calls.load(Ordering::Relaxed),
+            0,
+            "override must NOT run for deny case {expected_reason}"
+        );
+        let log = std::fs::read_to_string(&paths.log_file).unwrap_or_default();
+        assert!(
+            log.contains("event=ttl_shutdown_override_refused")
+                && log.contains(&format!("reason={expected_reason}")),
+            "expected override refusal reason {expected_reason} in log: {log}"
+        );
+    }
+
+    // Non-1190 error from shutdown_now must NEVER trigger grace override even with owned state.
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = BootstrapPaths::under_root(dir.path());
+        std::fs::create_dir_all(paths.expires_file.parent().unwrap()).unwrap();
+        std::fs::write(&paths.expires_file, format!("{deadline}\n")).unwrap();
+        seed_expire_state(
+            &paths,
+            BootstrapPhase::HandedOff,
+            deadline,
+            true,
+            true,
+            Some(TEST_BOOT_ID),
+        );
+
+        let sys = RecordingSys::new();
+        *sys.shutdown_now_result.lock().unwrap() = Err("shutdown_now_exit_5".into());
+        let err = run_expire_check(&paths, &sys, &at_deadline).unwrap_err();
+        assert_eq!(err, "shutdown_now_exit_5");
+        assert_eq!(sys.shutdown_override_calls.load(Ordering::Relaxed), 0);
+    }
+
+    // Symlinked state.json refuses grace override fail-closed.
+    #[cfg(unix)]
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = BootstrapPaths::under_root(dir.path());
+        std::fs::create_dir_all(&paths.state_dir).unwrap();
+        std::fs::write(&paths.expires_file, format!("{deadline}\n")).unwrap();
+        let decoy = dir.path().join("decoy-state.json");
+        write_state_atomic(
+            &decoy,
+            &BootstrapState {
+                machine_id: "cloud-0123456789abcdef".into(),
+                config_sha256: "a".repeat(64),
+                expires: deadline,
+                provider: "aliyun-ecs".into(),
+                phase: BootstrapPhase::HandedOff,
+                owner_entrypoint: Entrypoint::Early,
+                owner_pid: 100,
+                session_id: Some(1),
+                session_user: Some("sandbox".into()),
+                session_sid: Some(USER_SID.into()),
+                spacesd_pid: Some(5000),
+                spacesd_identity: None,
+                ttl_scheduled: true,
+                ttl_shutdown_owned: true,
+                ttl_shutdown_boot_id: Some(TEST_BOOT_ID.into()),
+                takeover_reason: None,
+                rejection_reason: None,
+                updated_at: NOW,
+            },
+        )
+        .unwrap();
+        std::os::unix::fs::symlink(&decoy, paths.state_file()).unwrap();
+
+        let sys = RecordingSys::new();
+        *sys.shutdown_now_result.lock().unwrap() = Err(WIN_SHUTDOWN_BLOCKED_1190_ERR.into());
+        let err = run_expire_check(&paths, &sys, &at_deadline).unwrap_err();
+        assert_eq!(err, WIN_SHUTDOWN_BLOCKED_1190_ERR);
+        assert_eq!(sys.shutdown_override_calls.load(Ordering::Relaxed), 0);
+        let log = std::fs::read_to_string(&paths.log_file).unwrap_or_default();
+        assert!(
+            log.contains("event=ttl_shutdown_override_refused")
+                && log.contains("reason=state_file_reparse"),
+            "{log}"
+        );
+    }
+
+    // Wall clock stepping backward before override check refuses override.
+    {
+        struct SteppingBackClock {
+            reads: AtomicU32,
+            deadline: u64,
+        }
+        impl Clock for SteppingBackClock {
+            fn now_unix(&self) -> u64 {
+                if self.reads.fetch_add(1, Ordering::Relaxed) == 0 {
+                    self.deadline
+                } else {
+                    self.deadline - 5
+                }
+            }
+            fn sleep(&self, _: Duration) {}
+            fn monotonic_elapsed(&self) -> Duration {
+                Duration::from_millis(1)
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let paths = BootstrapPaths::under_root(dir.path());
+        std::fs::create_dir_all(paths.expires_file.parent().unwrap()).unwrap();
+        std::fs::write(&paths.expires_file, format!("{deadline}\n")).unwrap();
+        seed_expire_state(
+            &paths,
+            BootstrapPhase::HandedOff,
+            deadline,
+            true,
+            true,
+            Some(TEST_BOOT_ID),
+        );
+
+        let sys = RecordingSys::new();
+        *sys.shutdown_now_result.lock().unwrap() = Err(WIN_SHUTDOWN_BLOCKED_1190_ERR.into());
+        let clock = SteppingBackClock {
+            reads: AtomicU32::new(0),
+            deadline,
+        };
+        let err = run_expire_check(&paths, &sys, &clock).unwrap_err();
+        assert_eq!(err, WIN_SHUTDOWN_BLOCKED_1190_ERR);
+        assert_eq!(sys.shutdown_override_calls.load(Ordering::Relaxed), 0);
+        let log = std::fs::read_to_string(&paths.log_file).unwrap_or_default();
+        assert!(
+            log.contains("event=ttl_shutdown_override_refused")
+                && log.contains("reason=not_expired"),
+            "{log}"
+        );
+    }
+}
+
 fn stage_launch_gate(
     paths: &BootstrapPaths,
     phase: BootstrapPhase,
@@ -442,6 +887,8 @@ fn stage_launch_gate(
             spacesd_pid: None,
             spacesd_identity: None,
             ttl_scheduled: true,
+            ttl_shutdown_owned: true,
+            ttl_shutdown_boot_id: None,
             takeover_reason: None,
             rejection_reason: (phase == BootstrapPhase::Rejected).then(|| "prior_err".into()),
             updated_at: NOW,
@@ -1021,6 +1468,8 @@ fn launch_spacesd_pins_identity_rechecks_state_and_enforces_cumulative_and_defau
                         spacesd_pid: None,
                         spacesd_identity: None,
                         ttl_scheduled: false,
+                        ttl_shutdown_owned: false,
+                        ttl_shutdown_boot_id: None,
                         takeover_reason: None,
                         rejection_reason: Some("multiple_spacesd_instances".into()),
                         updated_at: NOW + 1,

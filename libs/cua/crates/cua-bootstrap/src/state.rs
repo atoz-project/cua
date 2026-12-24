@@ -48,6 +48,23 @@ pub struct BootstrapState {
     #[serde(default)]
     pub spacesd_identity: Option<ProcessIdentity>,
     pub ttl_scheduled: bool,
+    /// `true` only when `cua-bootstrap` itself created the pending OS TTL
+    /// shutdown countdown (`shutdown.exe /s /t <delay>` exited `0`, not `1190`)
+    /// and recorded a valid current-boot identifier.
+    ///
+    /// Note: Even combined with `ttl_shutdown_boot_id`, Windows provides no API
+    /// to inspect the creator of an active `wininit` shutdown timer within the
+    /// same boot (e.g., if a privileged external actor ran `shutdown /a` and
+    /// scheduled another shutdown during the same boot).
+    #[serde(default)]
+    pub ttl_shutdown_owned: bool,
+    /// Current-boot identifier (`NtQuerySystemInformation(SystemBootEnvironmentInformation)`
+    /// `BootIdentifier` GUID on Windows) recorded when `cua-bootstrap` created
+    /// the pending OS TTL countdown (`exit 0`). Automatically invalidates stale
+    /// on-disk countdown proof after a reboot while remaining immune to NTP
+    /// wall-clock adjustments.
+    #[serde(default)]
+    pub ttl_shutdown_boot_id: Option<String>,
     pub takeover_reason: Option<String>,
     pub rejection_reason: Option<String>,
     pub updated_at: u64,

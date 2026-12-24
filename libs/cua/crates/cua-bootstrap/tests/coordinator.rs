@@ -561,6 +561,8 @@ fn pre_marker_crash_adopts_validated_process_and_rejects_wrong_identity_or_multi
             spacesd_pid: None,
             spacesd_identity: None,
             ttl_scheduled: true,
+            ttl_shutdown_owned: true,
+            ttl_shutdown_boot_id: None,
             takeover_reason: None,
             rejection_reason: None,
             updated_at: NOW,
@@ -1370,6 +1372,8 @@ fn seed_staged_state(paths: &BootstrapPaths, cfg: &Config) {
             spacesd_pid: None,
             spacesd_identity: None,
             ttl_scheduled: true,
+            ttl_shutdown_owned: true,
+            ttl_shutdown_boot_id: None,
             takeover_reason: None,
             rejection_reason: None,
             updated_at: NOW,
@@ -4317,6 +4321,8 @@ fn owned_prewrite_conflicts_persist_sticky_rejected_and_unexpired_in_progress_su
                 spacesd_pid: None,
                 spacesd_identity: None,
                 ttl_scheduled: false,
+                ttl_shutdown_owned: false,
+                ttl_shutdown_boot_id: None,
                 takeover_reason: None,
                 rejection_reason: None,
                 updated_at: NOW,
@@ -4499,5 +4505,667 @@ fn sticky_rejection_uses_full_lock_wait_budget_and_vminit_bytes_persists_invalid
                 spacesd_pid: 9000,
             }
         );
+    }
+}
+
+#[test]
+fn coordinator_tracks_ttl_shutdown_ownership_for_ntp_forward_jump_and_preserves_external_1190_guard()
+ {
+    use cua_bootstrap::engine::run_expire_check;
+    use cua_bootstrap::ops::ExpireDecision;
+    use cua_bootstrap::platform::{TtlScheduleStatus, WIN_SHUTDOWN_BLOCKED_1190_ERR};
+
+    struct TtlOwnershipSys {
+        inner: FakeSystem,
+        schedule_status: TtlScheduleStatus,
+        boot_id: Mutex<Option<String>>,
+        shutdown_now_result: Mutex<Result<(), String>>,
+        override_calls: AtomicU32,
+    }
+
+    impl TtlOwnershipSys {
+        fn new(
+            pid: u32,
+            paths: &BootstrapPaths,
+            machine_id: &str,
+            schedule_status: TtlScheduleStatus,
+            boot_id: Option<&str>,
+        ) -> Self {
+            Self {
+                inner: FakeSystem::new(pid, paths, machine_id),
+                schedule_status,
+                boot_id: Mutex::new(boot_id.map(str::to_string)),
+                shutdown_now_result: Mutex::new(Err(WIN_SHUTDOWN_BLOCKED_1190_ERR.into())),
+                override_calls: AtomicU32::new(0),
+            }
+        }
+    }
+
+    impl SystemOps for TtlOwnershipSys {
+        fn current_pid(&self) -> u32 {
+            self.inner.current_pid()
+        }
+        fn current_user_sid(&self) -> Result<String, String> {
+            self.inner.current_user_sid()
+        }
+        fn is_pid_alive(&self, pid: u32) -> bool {
+            self.inner.is_pid_alive(pid)
+        }
+        fn list_live_spacesd_processes(&self) -> Vec<LiveSpacesdProcess> {
+            self.inner.list_live_spacesd_processes()
+        }
+        fn ensure_secure_dir_system_only(&self, p: &Path) -> Result<(), String> {
+            self.inner.ensure_secure_dir_system_only(p)
+        }
+        fn ensure_secure_spacesd_dirs(
+            &self,
+            a: &Path,
+            b: &Path,
+            c: &Path,
+            d: &str,
+        ) -> Result<(), String> {
+            self.inner.ensure_secure_spacesd_dirs(a, b, c, d)
+        }
+        fn lock_system_only_file(&self, p: &Path) -> Result<(), String> {
+            self.inner.lock_system_only_file(p)
+        }
+        fn apply_desktop_policy(&self) -> Result<(), String> {
+            self.inner.apply_desktop_policy()
+        }
+        fn register_tasks(
+            &self,
+            p: &BootstrapPaths,
+            s: &VerifiedSession,
+            n: u64,
+        ) -> Result<(), String> {
+            self.inner.register_tasks(p, s, n)
+        }
+        fn start_spacesd_task(&self) -> Result<(), String> {
+            self.inner.start_spacesd_task()
+        }
+        fn spawn_spacesd_detached(
+            &self,
+            i: &SpacesdInvocation,
+            s: u32,
+            o: &str,
+        ) -> Result<ProcessIdentity, String> {
+            self.inner.spawn_spacesd_detached(i, s, o)
+        }
+        fn schedule_ttl_shutdown(&self, d: u64) -> Result<(), String> {
+            self.inner.schedule_ttl_shutdown(d)
+        }
+        fn schedule_ttl_shutdown_checked(&self, d: u64) -> Result<TtlScheduleStatus, String> {
+            self.inner.schedule_ttl_shutdown(d)?;
+            Ok(self.schedule_status)
+        }
+        fn run_tscon(&self, s: u32) -> Result<(), String> {
+            self.inner.run_tscon(s)
+        }
+        fn shutdown_now(&self) -> Result<(), String> {
+            self.shutdown_now_result.lock().unwrap().clone()
+        }
+        fn shutdown_now_override_scheduled(&self) -> Result<(), String> {
+            self.override_calls.fetch_add(1, Ordering::Relaxed);
+            Ok(())
+        }
+        fn current_boot_id(&self) -> Option<String> {
+            self.boot_id.lock().unwrap().clone()
+        }
+    }
+
+    const BOOT_A: &str = "11111111111111111111111111111111";
+    const BOOT_B: &str = "22222222222222222222222222222222";
+
+    let cfg = sample_config();
+    let ud = cfg.user_data().unwrap();
+    let sessions = ScriptedSessions::always_ready();
+
+    // 1. Early arms TTL with exit 0 (lagging BIOS clock => long monotonic countdown),
+    //    then NTP jumps wall clock forward to cfg.expires while 1190 blocks shutdown_now:
+    //    same-boot expire-check overrides; after a reboot (new boot_id), stale proof is rejected.
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = setup_paths(dir.path());
+        let lagging_clock = TestClock::new(NOW - 7200);
+        let sys = TtlOwnershipSys::new(
+            801,
+            &paths,
+            &cfg.machine_id,
+            TtlScheduleStatus::Scheduled,
+            Some(BOOT_A),
+        );
+        let mut meta = ScriptedMetadata::new(vec![MetadataFetch::Present(ud.clone())]);
+
+        let out = run_early(
+            Adapter::AliyunEcs,
+            &paths,
+            &mut meta,
+            &sessions,
+            &sys,
+            &lagging_clock,
+            &fast_budgets(),
+        )
+        .unwrap();
+        assert!(matches!(out, BootstrapOutcome::HandedOff { .. }));
+        assert_eq!(
+            *sys.inner.ttl_delays.lock().unwrap(),
+            vec![cfg.expires - (NOW - 7200)]
+        );
+        let st = read_state(&paths.state_file()).unwrap().unwrap();
+        assert!(st.ttl_scheduled);
+        assert!(st.ttl_shutdown_owned);
+        assert_eq!(st.ttl_shutdown_boot_id.as_deref(), Some(BOOT_A));
+        assert_eq!(st.expires, cfg.expires);
+
+        let jumped_clock = TestClock::new(cfg.expires);
+        assert_eq!(
+            run_expire_check(&paths, &sys, &jumped_clock).unwrap(),
+            ExpireDecision::Expired {
+                expires: cfg.expires
+            }
+        );
+        assert_eq!(sys.override_calls.load(Ordering::Relaxed), 1);
+
+        // After a reboot (kernel BootIdentifier changed), stale on-disk proof MUST be rejected.
+        *sys.boot_id.lock().unwrap() = Some(BOOT_B.into());
+        let err_after_reboot = run_expire_check(&paths, &sys, &jumped_clock).unwrap_err();
+        assert_eq!(err_after_reboot, WIN_SHUTDOWN_BLOCKED_1190_ERR);
+        assert_eq!(sys.override_calls.load(Ordering::Relaxed), 1);
+    }
+
+    // 2. Pre-existing external shutdown (schedule_ttl_shutdown observed 1190 -> AlreadyScheduled):
+    //    handoff still succeeds, ttl_shutdown_owned stays false + boot_id None, override refused.
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = setup_paths(dir.path());
+        let clock = TestClock::new(NOW);
+        let sys = TtlOwnershipSys::new(
+            802,
+            &paths,
+            &cfg.machine_id,
+            TtlScheduleStatus::AlreadyScheduled,
+            Some(BOOT_A),
+        );
+        let mut meta = ScriptedMetadata::new(vec![MetadataFetch::Present(ud.clone())]);
+
+        run_early(
+            Adapter::AliyunEcs,
+            &paths,
+            &mut meta,
+            &sessions,
+            &sys,
+            &clock,
+            &fast_budgets(),
+        )
+        .unwrap();
+        let st = read_state(&paths.state_file()).unwrap().unwrap();
+        assert!(st.ttl_scheduled);
+        assert!(!st.ttl_shutdown_owned);
+        assert_eq!(st.ttl_shutdown_boot_id, None);
+
+        let expired_clock = TestClock::new(cfg.expires);
+        let err = run_expire_check(&paths, &sys, &expired_clock).unwrap_err();
+        assert_eq!(err, WIN_SHUTDOWN_BLOCKED_1190_ERR);
+        assert_eq!(sys.override_calls.load(Ordering::Relaxed), 0);
+    }
+
+    // 3. Post-TTL-arming permanent rejection (e.g. wrong-identity spacesd during spawn_wait)
+    //    preserves ttl_scheduled + ttl_shutdown_owned + ttl_shutdown_boot_id so same-boot
+    //    expire-check still overrides on expiry.
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = setup_paths(dir.path());
+        let clock = TestClock::new(NOW);
+        let sys = TtlOwnershipSys::new(
+            803,
+            &paths,
+            &cfg.machine_id,
+            TtlScheduleStatus::Scheduled,
+            Some(BOOT_A),
+        );
+        sys.inner.start_spawns_live.store(false, Ordering::Relaxed);
+        let wrong = sys.inner.make_live_proc(9111, "cloud-wrong00000000001");
+        let mut polls = 0u32;
+        sys.inner.set_live_hook(move |_| {
+            polls += 1;
+            // Polls 1..=3 (prewrite x2 + prelaunch): empty; poll 4 (spawn_wait): wrong identity.
+            if polls <= 3 {
+                Vec::new()
+            } else {
+                vec![wrong.clone()]
+            }
+        });
+        let mut meta = ScriptedMetadata::new(vec![MetadataFetch::Present(ud.clone())]);
+
+        let err = run_early(
+            Adapter::AliyunEcs,
+            &paths,
+            &mut meta,
+            &sessions,
+            &sys,
+            &clock,
+            &fast_budgets(),
+        )
+        .unwrap_err();
+        assert_eq!(
+            err,
+            BootstrapError::PermanentRejection(
+                "spacesd_wrong_identity:join_machine_id_mismatch".into()
+            )
+        );
+        let st = read_state(&paths.state_file()).unwrap().unwrap();
+        assert_eq!(st.phase, BootstrapPhase::Rejected);
+        assert!(st.ttl_scheduled);
+        assert!(st.ttl_shutdown_owned);
+        assert_eq!(st.ttl_shutdown_boot_id.as_deref(), Some(BOOT_A));
+        assert_eq!(st.expires, cfg.expires);
+
+        let expired_clock = TestClock::new(cfg.expires);
+        assert_eq!(
+            run_expire_check(&paths, &sys, &expired_clock).unwrap(),
+            ExpireDecision::Expired {
+                expires: cfg.expires
+            }
+        );
+        assert_eq!(sys.override_calls.load(Ordering::Relaxed), 1);
+    }
+
+    // 4. Legacy state.json lacking `ttl_shutdown_owned` / `ttl_shutdown_boot_id` deserializes
+    //    fail-closed (`false` / `None`) so expire-check refuses grace override.
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = setup_paths(dir.path());
+        std::fs::create_dir_all(&paths.state_dir).unwrap();
+        std::fs::write(&paths.expires_file, format!("{}\n", cfg.expires)).unwrap();
+        let legacy_json = format!(
+            r#"{{
+                "machine_id": "{}",
+                "config_sha256": "{}",
+                "expires": {},
+                "provider": "aliyun-ecs",
+                "phase": "handed_off",
+                "owner_entrypoint": "early",
+                "owner_pid": 100,
+                "session_id": 1,
+                "session_user": "sandbox",
+                "session_sid": "{USER_SID}",
+                "spacesd_pid": 9000,
+                "ttl_scheduled": true,
+                "takeover_reason": null,
+                "rejection_reason": null,
+                "updated_at": {NOW}
+            }}"#,
+            cfg.machine_id,
+            cfg.fingerprint(),
+            cfg.expires
+        );
+        std::fs::write(paths.state_file(), legacy_json).unwrap();
+        let st = read_state(&paths.state_file()).unwrap().unwrap();
+        assert!(st.ttl_scheduled);
+        assert!(!st.ttl_shutdown_owned);
+        assert_eq!(st.ttl_shutdown_boot_id, None);
+
+        let sys = TtlOwnershipSys::new(
+            804,
+            &paths,
+            &cfg.machine_id,
+            TtlScheduleStatus::Scheduled,
+            Some(BOOT_A),
+        );
+        let expired_clock = TestClock::new(cfg.expires);
+        let err = run_expire_check(&paths, &sys, &expired_clock).unwrap_err();
+        assert_eq!(err, WIN_SHUTDOWN_BLOCKED_1190_ERR);
+        assert_eq!(sys.override_calls.load(Ordering::Relaxed), 0);
+    }
+
+    // 5. If current_boot_id() is unavailable at schedule time, ttl_shutdown_owned stays false
+    //    (fail-closed) even when schedule_ttl_shutdown exited 0.
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = setup_paths(dir.path());
+        let clock = TestClock::new(NOW);
+        let sys = TtlOwnershipSys::new(
+            805,
+            &paths,
+            &cfg.machine_id,
+            TtlScheduleStatus::Scheduled,
+            None,
+        );
+        let mut meta = ScriptedMetadata::new(vec![MetadataFetch::Present(ud.clone())]);
+
+        run_early(
+            Adapter::AliyunEcs,
+            &paths,
+            &mut meta,
+            &sessions,
+            &sys,
+            &clock,
+            &fast_budgets(),
+        )
+        .unwrap();
+        let st = read_state(&paths.state_file()).unwrap().unwrap();
+        assert!(st.ttl_scheduled);
+        assert!(!st.ttl_shutdown_owned);
+        assert_eq!(st.ttl_shutdown_boot_id, None);
+    }
+}
+
+type SpacesdAclHook = Box<dyn FnMut(u32) -> Result<(), String> + Send>;
+type LockFileHook = Box<dyn FnMut(&Path) -> Result<(), String> + Send>;
+
+struct FaultyAclSys {
+    inner: FakeSystem,
+    spacesd_dir_calls: AtomicU32,
+    spacesd_acl_hook: Mutex<Option<SpacesdAclHook>>,
+    lock_file_hook: Mutex<Option<LockFileHook>>,
+}
+
+impl FaultyAclSys {
+    fn new(pid: u32, paths: &BootstrapPaths, machine_id: &str) -> Self {
+        Self {
+            inner: FakeSystem::new(pid, paths, machine_id),
+            spacesd_dir_calls: AtomicU32::new(0),
+            spacesd_acl_hook: Mutex::new(None),
+            lock_file_hook: Mutex::new(None),
+        }
+    }
+}
+
+impl SystemOps for FaultyAclSys {
+    fn current_pid(&self) -> u32 {
+        self.inner.current_pid()
+    }
+    fn current_user_sid(&self) -> Result<String, String> {
+        self.inner.current_user_sid()
+    }
+    fn is_pid_alive(&self, pid: u32) -> bool {
+        self.inner.is_pid_alive(pid)
+    }
+    fn list_live_spacesd_processes(&self) -> Vec<LiveSpacesdProcess> {
+        self.inner.list_live_spacesd_processes()
+    }
+    fn ensure_secure_dir_system_only(&self, p: &Path) -> Result<(), String> {
+        self.inner.ensure_secure_dir_system_only(p)
+    }
+    fn ensure_secure_spacesd_dirs(
+        &self,
+        a: &Path,
+        b: &Path,
+        c: &Path,
+        d: &str,
+    ) -> Result<(), String> {
+        let call_num = self.spacesd_dir_calls.fetch_add(1, Ordering::Relaxed) + 1;
+        if let Some(hook) = self.spacesd_acl_hook.lock().unwrap().as_mut() {
+            hook(call_num)?;
+        }
+        self.inner.ensure_secure_spacesd_dirs(a, b, c, d)
+    }
+    fn lock_system_only_file(&self, p: &Path) -> Result<(), String> {
+        if let Some(hook) = self.lock_file_hook.lock().unwrap().as_mut() {
+            hook(p)?;
+        }
+        self.inner.lock_system_only_file(p)
+    }
+    fn apply_desktop_policy(&self) -> Result<(), String> {
+        self.inner.apply_desktop_policy()
+    }
+    fn register_tasks(
+        &self,
+        p: &BootstrapPaths,
+        s: &VerifiedSession,
+        n: u64,
+    ) -> Result<(), String> {
+        self.inner.register_tasks(p, s, n)
+    }
+    fn start_spacesd_task(&self) -> Result<(), String> {
+        self.inner.start_spacesd_task()
+    }
+    fn spawn_spacesd_detached(
+        &self,
+        i: &SpacesdInvocation,
+        s: u32,
+        o: &str,
+    ) -> Result<ProcessIdentity, String> {
+        self.inner.spawn_spacesd_detached(i, s, o)
+    }
+    fn schedule_ttl_shutdown(&self, d: u64) -> Result<(), String> {
+        self.inner.schedule_ttl_shutdown(d)
+    }
+    fn run_tscon(&self, s: u32) -> Result<(), String> {
+        self.inner.run_tscon(s)
+    }
+    fn shutdown_now(&self) -> Result<(), String> {
+        self.inner.shutdown_now()
+    }
+}
+
+#[test]
+fn owned_staging_and_expires_permanent_rejections_persist_sticky_rejected() {
+    let cfg = sample_config();
+    let ud = cfg.user_data().unwrap();
+    let sessions = ScriptedSessions::always_ready();
+    let clock = TestClock::new(NOW);
+
+    #[derive(Clone, Copy)]
+    enum StageFault {
+        SecureSpacesdDirs,
+        RelockSpacesdDirs,
+        LockExpiresAcl,
+        TamperedExpiresDuringStaging,
+    }
+
+    for (fault, expected_reason) in [
+        (
+            StageFault::SecureSpacesdDirs,
+            "secure_spacesd_dirs:reparse_point_refused",
+        ),
+        (
+            StageFault::RelockSpacesdDirs,
+            "relock_spacesd_dirs:untrusted_path_owner_refused",
+        ),
+        (
+            StageFault::LockExpiresAcl,
+            "lock_expires_acl:set_security_info_failed_5",
+        ),
+        (
+            StageFault::TamperedExpiresDuringStaging,
+            "expires_file_mismatch",
+        ),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = setup_paths(dir.path());
+        let sys = FaultyAclSys::new(810, &paths, &cfg.machine_id);
+        match fault {
+            StageFault::SecureSpacesdDirs => {
+                *sys.spacesd_acl_hook.lock().unwrap() = Some(Box::new(|call| {
+                    if call == 1 {
+                        Err("reparse_point_refused".into())
+                    } else {
+                        Ok(())
+                    }
+                }));
+            }
+            StageFault::RelockSpacesdDirs => {
+                *sys.spacesd_acl_hook.lock().unwrap() = Some(Box::new(|call| {
+                    if call == 2 {
+                        Err("untrusted_path_owner_refused".into())
+                    } else {
+                        Ok(())
+                    }
+                }));
+            }
+            StageFault::LockExpiresAcl => {
+                *sys.lock_file_hook.lock().unwrap() =
+                    Some(Box::new(|_| Err("set_security_info_failed_5".into())));
+            }
+            StageFault::TamperedExpiresDuringStaging => {
+                let expires_path = paths.expires_file.clone();
+                let tampered = cfg.expires + 120;
+                *sys.spacesd_acl_hook.lock().unwrap() = Some(Box::new(move |call| {
+                    if call == 2 {
+                        std::fs::write(&expires_path, format!("{tampered}\n")).unwrap();
+                    }
+                    Ok(())
+                }));
+            }
+        }
+
+        let mut meta = ScriptedMetadata::new(vec![MetadataFetch::Present(ud.clone())]);
+        let err = run_early(
+            Adapter::AliyunEcs,
+            &paths,
+            &mut meta,
+            &sessions,
+            &sys,
+            &clock,
+            &fast_budgets(),
+        )
+        .unwrap_err();
+        assert_eq!(
+            err,
+            BootstrapError::PermanentRejection(expected_reason.into())
+        );
+
+        let st = read_state(&paths.state_file()).unwrap().unwrap();
+        assert_eq!(st.phase, BootstrapPhase::Rejected);
+        assert_eq!(st.rejection_reason.as_deref(), Some(expected_reason));
+        assert_eq!(sys.inner.start_task_calls.load(Ordering::Relaxed), 0);
+
+        // Clearing the fault and replaying via vminit must remain blocked by sticky Rejected.
+        *sys.spacesd_acl_hook.lock().unwrap() = None;
+        *sys.lock_file_hook.lock().unwrap() = None;
+        let _ = std::fs::remove_file(&paths.expires_file);
+        let replay = run_vminit(&ud, &paths, &sessions, &sys, &clock, &fast_budgets()).unwrap_err();
+        assert_eq!(
+            replay,
+            BootstrapError::PermanentRejection("prior_rejection_sticky".into())
+        );
+        assert_eq!(sys.inner.start_task_calls.load(Ordering::Relaxed), 0);
+    }
+
+    // Missing cua-spacesd.exe: sticks Rejected when state is already owned, stays unowned when absent.
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = setup_paths(dir.path());
+        std::fs::remove_file(&paths.spacesd_exe).unwrap();
+        let sys = FakeSystem::new(811, &paths, &cfg.machine_id);
+        let err = run_vminit(&ud, &paths, &sessions, &sys, &clock, &fast_budgets()).unwrap_err();
+        assert_eq!(
+            err,
+            BootstrapError::PermanentRejection("spacesd_binary_missing".into())
+        );
+        assert!(
+            read_state(&paths.state_file()).unwrap().is_none(),
+            "unowned spacesd_binary_missing must not create state.json"
+        );
+    }
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = setup_paths(dir.path());
+        seed_staged_state(&paths, &cfg);
+        std::fs::remove_file(&paths.spacesd_exe).unwrap();
+        let sys = FakeSystem::new(812, &paths, &cfg.machine_id);
+        let err = run_vminit(&ud, &paths, &sessions, &sys, &clock, &fast_budgets()).unwrap_err();
+        assert_eq!(
+            err,
+            BootstrapError::PermanentRejection("spacesd_binary_missing".into())
+        );
+        let st = read_state(&paths.state_file()).unwrap().unwrap();
+        assert_eq!(st.phase, BootstrapPhase::Rejected);
+        assert_eq!(
+            st.rejection_reason.as_deref(),
+            Some("spacesd_binary_missing")
+        );
+    }
+}
+
+#[test]
+fn takeover_adoption_ensure_expires_permanent_rejection_sticks_only_when_state_is_owned() {
+    let cfg = sample_config();
+    let ud = cfg.user_data().unwrap();
+    let sessions = ScriptedSessions::always_ready();
+    let clock = TestClock::new(NOW + 5);
+
+    // 1. Owned Staged takeover adopting live spacesd when ensure_expires_file fails with
+    //    lock_expires_acl (while commit launcher lock is held) MUST persist sticky Rejected
+    //    without deadlocking and block subsequent replay.
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = setup_paths(dir.path());
+        seed_staged_state(&paths, &cfg);
+        std::fs::remove_file(&paths.expires_file).unwrap();
+
+        let sys = FaultyAclSys::new(820, &paths, &cfg.machine_id);
+        let live = sys.inner.make_live_proc(9201, &cfg.machine_id);
+        sys.inner.live_spacesd.lock().unwrap().push(live);
+        *sys.lock_file_hook.lock().unwrap() =
+            Some(Box::new(|_| Err("reparse_point_refused".into())));
+
+        let err = run_vminit(&ud, &paths, &sessions, &sys, &clock, &fast_budgets()).unwrap_err();
+        assert_eq!(
+            err,
+            BootstrapError::PermanentRejection("lock_expires_acl:reparse_point_refused".into())
+        );
+        let st = read_state(&paths.state_file()).unwrap().unwrap();
+        assert_eq!(st.phase, BootstrapPhase::Rejected);
+        assert_eq!(
+            st.rejection_reason.as_deref(),
+            Some("lock_expires_acl:reparse_point_refused")
+        );
+
+        *sys.lock_file_hook.lock().unwrap() = None;
+        let replay = run_vminit(&ud, &paths, &sessions, &sys, &clock, &fast_budgets()).unwrap_err();
+        assert_eq!(
+            replay,
+            BootstrapError::PermanentRejection("prior_rejection_sticky".into())
+        );
+    }
+
+    // 2. Unowned pre-marker adoption (state.json absent) encountering the same ensure_expires_file
+    //    PermanentRejection MUST keep state.json absent (never fabricate or overwrite unowned state).
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = setup_paths(dir.path());
+        std::fs::create_dir_all(&paths.spacesd_data_dir).unwrap();
+        std::fs::write(paths.machine_id_file(), &cfg.machine_id).unwrap();
+
+        let sys = FaultyAclSys::new(821, &paths, &cfg.machine_id);
+        let live = sys.inner.make_live_proc(9202, &cfg.machine_id);
+        sys.inner.live_spacesd.lock().unwrap().push(live);
+        *sys.lock_file_hook.lock().unwrap() =
+            Some(Box::new(|_| Err("reparse_point_refused".into())));
+
+        let err = run_vminit(&ud, &paths, &sessions, &sys, &clock, &fast_budgets()).unwrap_err();
+        assert_eq!(
+            err,
+            BootstrapError::PermanentRejection("lock_expires_acl:reparse_point_refused".into())
+        );
+        assert!(
+            read_state(&paths.state_file()).unwrap().is_none(),
+            "unowned prewrite adoption failure must not create or overwrite state.json"
+        );
+    }
+
+    // 3. Conflicting incoming identity MUST preserve existing owned Staged state untouched.
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = setup_paths(dir.path());
+        seed_staged_state(&paths, &cfg);
+        let original = read_state(&paths.state_file()).unwrap().unwrap();
+
+        let mut other = sample_config();
+        other.machine_id = "cloud-other00000000009".into();
+        let other_ud = other.user_data().unwrap();
+        let sys = FaultyAclSys::new(822, &paths, &other.machine_id);
+        *sys.lock_file_hook.lock().unwrap() =
+            Some(Box::new(|_| Err("reparse_point_refused".into())));
+
+        let err =
+            run_vminit(&other_ud, &paths, &sessions, &sys, &clock, &fast_budgets()).unwrap_err();
+        assert_eq!(
+            err,
+            BootstrapError::PermanentRejection("identity_or_config_mismatch".into())
+        );
+        assert_eq!(read_state(&paths.state_file()).unwrap().unwrap(), original);
     }
 }
