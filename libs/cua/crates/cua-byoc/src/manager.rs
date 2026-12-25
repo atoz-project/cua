@@ -161,6 +161,35 @@ impl Clouds {
             .into_iter()
             .filter(|r| r.provider == provider && r.resource_type == model::RELAY_MACHINE)
         {
+            let exclude_id = (provider != "aliyun-ecs")
+                .then(|| rec.extra.get("deleted_resource_id").map(String::as_str))
+                .flatten();
+            match self
+                .store
+                .is_machine_in_use_excluding(provider, &rec.id, exclude_id)
+            {
+                Ok(true) => {
+                    out.push(CloudSweepItem {
+                        resource: rec.wire(t),
+                        action: "keep".into(),
+                        reason:
+                            "relay machine is still referenced by an active resource or sandbox"
+                                .into(),
+                    });
+                    continue;
+                }
+                Err(e) => {
+                    out.push(CloudSweepItem {
+                        resource: rec.wire(t),
+                        action: "keep".into(),
+                        reason: format!(
+                            "could not verify local relay references ({e}): relay machine left alone"
+                        ),
+                    });
+                    continue;
+                }
+                Ok(false) => {}
+            }
             let mut item = CloudSweepItem {
                 resource: rec.wire(t),
                 action: "delete".into(),

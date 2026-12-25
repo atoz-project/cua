@@ -582,7 +582,13 @@ impl Sandboxes {
         }))?;
         // The file holds the spacesd token (and the environment may carry
         // secrets): owner-only.
-        self.inner.state.restrict(&instance_name(instance, &o.name))
+        self.inner
+            .state
+            .restrict(&instance_name(instance, &o.name))?;
+        if let Some(ref clouds) = self.inner.clouds {
+            clouds.register_sandbox_state_dir(self.inner.state.dir());
+        }
+        Ok(())
     }
 
     pub(super) fn refresh_contrib_state(

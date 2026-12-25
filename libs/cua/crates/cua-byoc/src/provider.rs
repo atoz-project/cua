@@ -13,24 +13,46 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
+#[cfg_attr(not(feature = "aliyun-ecs"), allow(dead_code))]
+struct ManagedProvisionContext {
+    store: Arc<Store>,
+    pending: Resource,
+    unallocated: AtomicBool,
+    persisted_unallocated: AtomicBool,
+}
+
 tokio::task_local! {
-    /// Per-call signal scoped around [`CloudApi::provision`] inside
-    /// [`CloudSandboxes::create`] so providers attach allocation certainty
-    /// directly to this create call without global name-keyed state, and know
-    /// whether a Store-backed rollback will run next.
-    static PROVISION_UNALLOCATED: AtomicBool;
+    /// Per-call context scoped around [`CloudApi::provision`] inside
+    /// [`CloudSandboxes::create`] so providers attach and immediately persist
+    /// allocation certainty directly to this create call without global
+    /// name-keyed state, and know whether a Store-backed rollback will run next.
+    static MANAGED_PROVISION: ManagedProvisionContext;
 }
 
 /// Whether the current [`CloudApi::provision`] call runs inside
 /// [`CloudSandboxes::create`] (which performs crash-safe Store-backed rollback).
+#[cfg_attr(not(feature = "aliyun-ecs"), allow(dead_code))]
 pub(crate) fn in_managed_provision() -> bool {
-    PROVISION_UNALLOCATED.try_with(|_| ()).is_ok()
+    MANAGED_PROVISION.try_with(|_| ()).is_ok()
 }
 
 /// Records on the current [`CloudSandboxes::create`] call whether provisioning
-/// failed explicitly before or without allocating a cloud resource.
+/// failed explicitly before or without allocating a cloud resource, and when
+/// `true` synchronously persists that fact to `Store` before any subsequent
+/// network cleanup await.
+#[cfg_attr(not(feature = "aliyun-ecs"), allow(dead_code))]
 pub(crate) fn mark_provision_unallocated(unallocated: bool) {
-    let _ = PROVISION_UNALLOCATED.try_with(|flag| flag.store(unallocated, Ordering::Relaxed));
+    let _ = MANAGED_PROVISION.try_with(|ctx| {
+        ctx.unallocated.store(unallocated, Ordering::Relaxed);
+        if unallocated && !ctx.persisted_unallocated.swap(true, Ordering::Relaxed) {
+            let mut rec = ctx.pending.clone();
+            rec.extra.insert(
+                model::CREATE_ALLOCATION.into(),
+                model::ALLOCATION_UNALLOCATED.into(),
+            );
+            let _ = ctx.store.record(rec);
+        }
+    });
 }
 
 use async_trait::async_trait;
@@ -100,6 +122,8 @@ pub struct CloudSandboxes {
 pub(crate) fn merge_refreshed_record(rec: &Resource, fresh: Resource) -> Resource {
     let mut updated = rec.clone();
     let orig_account = rec.account_id().map(str::to_string);
+    let orig_request = rec.create_request_id().map(str::to_string);
+    let orig_relay_source = rec.extra.get(model::RELAY_MACHINE_SOURCE).cloned();
     let was_failed = rec.is_failed_create();
     if updated.id.is_empty() && !fresh.id.is_empty() {
         updated.id = fresh.id;
@@ -133,9 +157,17 @@ pub(crate) fn merge_refreshed_record(rec: &Resource, fresh: Resource) -> Resourc
     updated.tags = fresh.tags;
     updated.extra.remove(detail::AUTO_RELEASE_TIME);
     updated.extra.extend(fresh.extra);
-    // Preserve the original bound account identity across failed-delete refreshes.
+    // Preserve bound account, creation correlation, and relay provenance across refreshes.
     if let Some(acc) = orig_account {
         updated.extra.insert(model::RESOURCE_ACCOUNT.into(), acc);
+    }
+    if let Some(req) = orig_request {
+        updated.extra.insert(model::CREATE_REQUEST.into(), req);
+    }
+    if let Some(src) = orig_relay_source {
+        updated
+            .extra
+            .insert(model::RELAY_MACHINE_SOURCE.into(), src);
     }
     updated
 }
@@ -386,9 +418,14 @@ impl CloudSandboxes {
         for r in made {
             let scoped = crate::sweep::scoped_connection(conn, r);
             if r.id.is_empty() {
+                let pending_conn = if r.provider == "aliyun-ecs" && r.resource_type == "instance" {
+                    conn
+                } else {
+                    &scoped
+                };
                 match crate::sweep::evaluate_pending(
                     self.api.as_ref(),
-                    &scoped,
+                    pending_conn,
                     r,
                     owner,
                     now(),
@@ -403,10 +440,18 @@ impl CloudSandboxes {
                     crate::sweep::PendingDisposition::Owned(matched) => {
                         // Persist cleanup intent before issuing async deletion so a crash
                         // mid-delete leaves the bound record eligible for sweep cleanup,
-                        // while preserving its observed cloud state separately.
+                        // while refusing deletion if binding conflicts with an existing
+                        // record/sandbox or fails to persist.
                         let mut found = merge_refreshed_record(r, *matched);
                         found.set_failed_create(None);
-                        let _ = self.store.upgrade_pending(r, found.clone());
+                        if let Err(e) = self.store.upgrade_pending(r, found.clone()) {
+                            self.retain_pending_rollback(
+                                r,
+                                Some(found.cloud_state()),
+                                &format!("could not bind pending record to {}: {e}", found.id),
+                            );
+                            continue;
+                        }
                         self.rollback_delete_concrete(&scoped, owner, &found).await;
                     }
                     crate::sweep::PendingDisposition::Keep { state, reason, .. } => {
@@ -838,12 +883,15 @@ impl cua_sandbox_core::Provider for CloudSandboxes {
         rec.extra.insert(detail::MACHINE_TYPE.into(), machine_type);
         rec.extra
             .insert(detail::USD_PER_HOUR.into(), format!("{eff_usd:.4}"));
-        if rec.provider == "aliyun-ecs"
-            && rec.resource_type == "instance"
-            && !conn.account.trim().is_empty()
-        {
-            rec.extra
-                .insert(model::RESOURCE_ACCOUNT.into(), conn.account.trim().into());
+        if rec.provider == "aliyun-ecs" && rec.resource_type == "instance" {
+            if !conn.account.trim().is_empty() {
+                rec.extra
+                    .insert(model::RESOURCE_ACCOUNT.into(), conn.account.trim().into());
+            }
+            let req_id = format!("req-{:016x}", rand::random::<u64>());
+            rec.tags
+                .insert(model::CREATE_REQUEST_TAG.into(), req_id.clone());
+            rec.extra.insert(model::CREATE_REQUEST.into(), req_id);
         }
         if matches!(self.api.tier(), Tier::Vm) {
             let detail_rt = if effective_runtime == "native" {
@@ -906,11 +954,22 @@ impl cua_sandbox_core::Provider for CloudSandboxes {
                 provision.command = spec.command.clone();
             }
         }
-        let (provision_res, unallocated) = PROVISION_UNALLOCATED
-            .scope(AtomicBool::new(false), async {
+        let provision_ctx = ManagedProvisionContext {
+            store: self.store.clone(),
+            pending: rec.clone(),
+            unallocated: AtomicBool::new(false),
+            persisted_unallocated: AtomicBool::new(false),
+        };
+        let (provision_res, unallocated, persisted_unallocated) = MANAGED_PROVISION
+            .scope(provision_ctx, async {
                 let res = self.api.provision(&conn, &provision).await;
-                let unalloc = PROVISION_UNALLOCATED.with(|f| f.load(Ordering::Relaxed));
-                (res, unalloc)
+                MANAGED_PROVISION.with(|ctx| {
+                    (
+                        res,
+                        ctx.unallocated.load(Ordering::Relaxed),
+                        ctx.persisted_unallocated.load(Ordering::Relaxed),
+                    )
+                })
             })
             .await;
         let made = match provision_res {
@@ -928,14 +987,17 @@ impl cua_sandbox_core::Provider for CloudSandboxes {
                         model::CREATE_ALLOCATION.into(),
                         model::ALLOCATION_UNALLOCATED.into(),
                     );
-                    // Persist confirmed non-allocation before any rollback network await
-                    // so task cancellation or restart cannot lose the refusal evidence.
-                    let _ = self.store.record(rec.clone());
+                    if !persisted_unallocated {
+                        // Persist confirmed non-allocation before any rollback network await
+                        // so task cancellation or restart cannot lose the refusal evidence.
+                        let _ = self.store.record(rec.clone());
+                    }
                 }
                 self.rollback(&conn, &owner, &[rec], &machine).await;
                 return Err(e);
             }
         };
+        let pending_rec = rec.clone();
         let mut all = Vec::new();
         for (i, r) in made.into_iter().enumerate() {
             let mut r = if i == 0 {
@@ -954,7 +1016,13 @@ impl cua_sandbox_core::Provider for CloudSandboxes {
                 r.extra
                     .insert(model::RESOURCE_ACCOUNT.into(), conn.account.trim().into());
             }
-            self.store.record(r.clone()).map_err(Self::io)?;
+            if i == 0 && r.provider == "aliyun-ecs" && r.resource_type == "instance" {
+                self.store
+                    .upgrade_pending(&pending_rec, r.clone())
+                    .map_err(Self::io)?;
+            } else {
+                self.store.record(r.clone()).map_err(Self::io)?;
+            }
             self.store.audit(audit::of_resource(
                 "resource_created",
                 &r,
@@ -1077,7 +1145,24 @@ impl cua_sandbox_core::Provider for CloudSandboxes {
                         && matches!(r.resource_type.as_str(), "instance" | "sandbox")
                         && r.id == id
                 }) {
-                    Some(r) => (r, true),
+                    Some(mut r) => {
+                        if !r.machine.is_empty()
+                            && !matches!(
+                                self.store.local_sandbox_binds_machine(
+                                    self.api.name(),
+                                    &r.id,
+                                    &r.machine,
+                                ),
+                                Ok(true)
+                            )
+                        {
+                            r.extra.insert(
+                                model::RELAY_MACHINE_SOURCE.into(),
+                                model::RELAY_MACHINE_SOURCE_CLOUD_TAG.into(),
+                            );
+                        }
+                        (r, true)
+                    }
                     None if self.api.name() == "aliyun-ecs" => {
                         return Err(Error::Cloud(format!(
                             "{}: cannot confirm deletion of unrecorded {} {id} from the current {} ownership listing alone \
@@ -1122,11 +1207,28 @@ impl cua_sandbox_core::Provider for CloudSandboxes {
             "ok",
             "deleted with its sandbox",
         ));
-        if !recovered
-            && !rec.machine.is_empty()
-            && !self.store.is_machine_in_use(self.api.name(), &rec.machine)
-        {
-            self.forget_connection_machine(&conn, &rec.machine).await;
+        if !rec.machine.is_empty() {
+            let trusted_binding = if !recovered && !rec.has_untrusted_relay_machine() {
+                true
+            } else {
+                matches!(
+                    self.store
+                        .local_sandbox_binds_machine(self.api.name(), &rec.id, &rec.machine,),
+                    Ok(true)
+                )
+            };
+            if trusted_binding
+                && matches!(
+                    self.store.is_machine_in_use_excluding(
+                        self.api.name(),
+                        &rec.machine,
+                        Some(&rec.id),
+                    ),
+                    Ok(false)
+                )
+            {
+                self.forget_connection_machine(&conn, &rec.machine).await;
+            }
         }
         Ok(())
     }

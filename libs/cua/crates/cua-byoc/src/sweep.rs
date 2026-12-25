@@ -464,7 +464,16 @@ pub async fn sweep_provider(
                 && !x.id.is_empty()
                 && x.id == id
         });
-        if claimers.len() == 1 && !exact_exists {
+        let bound_elsewhere = claimers.len() == 1
+            && !matches!(
+                store.is_id_bound_by_other_sandbox(
+                    provider.name(),
+                    &id,
+                    &records[claimers[0]].sandbox,
+                ),
+                Ok(false)
+            );
+        if claimers.len() == 1 && !exact_exists && !bound_elsewhere {
             unique_pending_claim.insert(id, claimers[0]);
         } else {
             for idx in claimers {
@@ -473,9 +482,11 @@ pub async fn sweep_provider(
                     PendingDisposition::Keep {
                         state: None,
                         reason: format!(
-                            "multiple records refer to instance {id}: not checked, left alone"
+                            "multiple records or local sandboxes refer to instance {id}: not checked, left alone"
                         ),
-                        unverified: Some(format!("multiple records refer to instance {id}")),
+                        unverified: Some(format!(
+                            "multiple records or local sandboxes refer to instance {id}"
+                        )),
                     },
                 );
             }
@@ -493,6 +504,11 @@ pub async fn sweep_provider(
             if !rec.region.trim().is_empty() {
                 unresolved_pending_by_region
                     .entry(rec.region.trim().to_string())
+                    .or_insert_with(|| rec.name.clone());
+            }
+            if !conn.region.trim().is_empty() && conn.region.trim() != rec.region.trim() {
+                unresolved_pending_by_region
+                    .entry(conn.region.trim().to_string())
                     .or_insert_with(|| rec.name.clone());
             }
         }
@@ -594,9 +610,33 @@ pub async fn sweep_provider(
             reason: v.reason.clone(),
         };
         if v.delete && !dry_run {
+            let mut upgraded_pending: Option<Resource> = None;
+            if let Some(rec) = matched_rec.filter(|rec| rec.id.is_empty()) {
+                let bound = crate::provider::merge_refreshed_record(rec, r.clone());
+                match store.upgrade_pending(rec, bound.clone()) {
+                    Ok(()) => upgraded_pending = Some(bound),
+                    Err(e) => {
+                        item.action = "failed".into();
+                        item.reason = format!(
+                            "{}: could not bind pending record to {}: {e}",
+                            v.reason, r.id
+                        );
+                        store.audit(audit::of_resource(
+                            "resource_deleted",
+                            r,
+                            actor,
+                            "failed",
+                            &item.reason,
+                        ));
+                        out.push(item);
+                        continue;
+                    }
+                }
+            }
+            let effective_rec = upgraded_pending.as_ref().or(matched_rec);
             let mut delete_target = r.clone();
             if is_aliyun_instance(r)
-                && let Some(rec) = matched_rec
+                && let Some(rec) = effective_rec
             {
                 if let Some(acc) = rec.account_id() {
                     delete_target
@@ -623,8 +663,9 @@ pub async fn sweep_provider(
                     ));
                     // Its relay machine goes too, but never from an unverified
                     // Aliyun cloud tag alone and never while another tracked
-                    // resource still references the same relay machine.
-                    let machine = matched_rec
+                    // resource or local sandbox file still references it.
+                    let machine = effective_rec
+                        .filter(|x| !x.has_untrusted_relay_machine())
                         .map(|x| x.machine.clone())
                         .filter(|m| !m.is_empty())
                         .or_else(|| {
@@ -633,7 +674,7 @@ pub async fn sweep_provider(
                                 .flatten()
                         })
                         .filter(|m| !m.is_empty());
-                    if let Some(rec) = matched_rec {
+                    if let Some(rec) = effective_rec {
                         let _ = store.forget(rec);
                     } else {
                         for rec in records.iter().filter(|x| {
@@ -646,13 +687,17 @@ pub async fn sweep_provider(
                         }
                     }
                     if let Some(m) = machine
-                        && !store.is_machine_in_use(&r.provider, &m)
+                        && matches!(
+                            store.is_machine_in_use_excluding(&r.provider, &m, Some(&r.id)),
+                            Ok(false)
+                        )
                     {
-                        crate::relay::ConnectionRelay::cleanup_deleted_machine(
+                        crate::relay::ConnectionRelay::cleanup_deleted_machine_for_resource(
                             conn,
                             store,
                             &r.provider,
                             &m,
+                            Some(&r.id),
                             t,
                         );
                     }
@@ -671,25 +716,15 @@ pub async fn sweep_provider(
                         })?;
                     item.action = "keep".into();
                     item.reason = reason;
-                    if let Some(rec) = matched_rec {
+                    if let Some(rec) = effective_rec {
                         let updated = crate::provider::merge_refreshed_record(rec, fresh);
                         item.resource = updated.wire(t);
-                        if rec.id.is_empty() {
-                            store
-                                .upgrade_pending(rec, updated)
-                                .map_err(cua_sandbox_core::Error::Io)?;
-                        } else {
-                            store.record(updated).map_err(cua_sandbox_core::Error::Io)?;
-                        }
+                        store.record(updated).map_err(cua_sandbox_core::Error::Io)?;
                     } else {
                         item.resource = fresh.wire(t);
                     }
                 }
                 Err(e) => {
-                    if let Some(rec) = matched_rec.filter(|rec| rec.id.is_empty()) {
-                        let updated = crate::provider::merge_refreshed_record(rec, r.clone());
-                        let _ = store.upgrade_pending(rec, updated);
-                    }
                     item.action = "failed".into();
                     item.reason = format!("{}: {e}", v.reason);
                     store.audit(audit::of_resource(

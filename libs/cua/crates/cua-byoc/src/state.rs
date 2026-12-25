@@ -52,9 +52,14 @@ struct State {
     /// Non-default sandbox state directories observed by `SandboxesBuilder`,
     /// stored as UTF-8 strings so confirmed deletions referenced by local
     /// sandbox files in custom `state_dir` locations remain pinned until
-    /// cleaned up (non-UTF-8 Unix paths stay in-process without panicking).
+    /// cleaned up.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     sandbox_state_dirs: Vec<String>,
+    /// Non-UTF-8 Unix sandbox state directories encoded as base64 raw OS bytes
+    /// so custom non-UTF-8 directories persist safely across fresh `Store`s
+    /// without panicking JSON serialization.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    sandbox_state_dirs_raw: Vec<String>,
 }
 
 const MAX_CONFIRMED_DELETED: usize = 256;
@@ -100,6 +105,30 @@ pub struct Links {
     /// `state.json`'s `sandbox_state_dirs`, restored if an older writer drops it.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     sandbox_state_dirs: Vec<String>,
+    /// `state.json`'s `sandbox_state_dirs_raw`, restored if an older writer drops it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    sandbox_state_dirs_raw: Vec<String>,
+}
+
+/// `<cua home>/cloud/provenance.json`: bounded sidecar for confirmed deletion
+/// provenance and custom sandbox state directories that older writers
+/// (including versions that rewrite both `state.json` and `links.json`) do not
+/// touch.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+struct Provenance {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    confirmed_deleted: Vec<ConfirmedDeletion>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    sandbox_state_dirs: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    sandbox_state_dirs_raw: Vec<String>,
+}
+
+struct SandboxBinding {
+    name: String,
+    provider: String,
+    id: String,
+    relay_machine: String,
 }
 
 /// One link's keys an older cua does not know, plus what identifies the
@@ -200,8 +229,10 @@ impl Store {
     }
 
     /// Registers a non-default sandbox `state_dir` observed when `Sandboxes`
-    /// is constructed, persisted lazily on the next state write so standalone
-    /// `Store::new(home)` instances can still pin active sandbox confirmations.
+    /// is constructed or writes a contrib sandbox file. Directories holding
+    /// active contrib sandboxes are persisted immediately when cloud state
+    /// already exists so fresh `Store`s observe late activation and non-UTF-8
+    /// Unix paths without waiting for another write.
     pub(crate) fn register_sandbox_state_dir(&self, dir: &Path) {
         if dir.as_os_str().is_empty() {
             return;
@@ -216,26 +247,32 @@ impl Store {
         if self.home().is_some_and(|h| h.join("sandboxes") == abs) {
             return;
         }
-        let mut dirs = self.sandbox_state_dirs.lock().expect("sandbox state dirs");
-        dirs.retain(|d| d != &abs);
-        dirs.push(abs);
-        // Never evict directories that currently contain active contrib sandboxes.
-        let mut empty_seen = 0usize;
-        let mut keep = vec![false; dirs.len()];
-        for (idx, d) in dirs.iter().enumerate().rev() {
-            if dir_has_contrib_sandboxes(d) {
-                keep[idx] = true;
-            } else if empty_seen < MAX_EMPTY_STATE_DIRS {
-                empty_seen += 1;
-                keep[idx] = true;
+        let active = dir_has_contrib_sandboxes(&abs);
+        {
+            let mut dirs = self.sandbox_state_dirs.lock().expect("sandbox state dirs");
+            dirs.retain(|d| d != &abs);
+            dirs.push(abs.clone());
+            // Never evict directories that currently contain active contrib sandboxes.
+            let mut empty_seen = 0usize;
+            let mut keep = vec![false; dirs.len()];
+            for (idx, d) in dirs.iter().enumerate().rev() {
+                if dir_has_contrib_sandboxes(d) {
+                    keep[idx] = true;
+                } else if empty_seen < MAX_EMPTY_STATE_DIRS {
+                    empty_seen += 1;
+                    keep[idx] = true;
+                }
             }
+            let mut idx = 0;
+            dirs.retain(|_| {
+                let k = keep[idx];
+                idx += 1;
+                k
+            });
         }
-        let mut idx = 0;
-        dirs.retain(|_| {
-            let k = keep[idx];
-            idx += 1;
-            k
-        });
+        if active && self.path.exists() {
+            let _ = self.update(|_| {});
+        }
     }
 
     /// Shares this home's spend on linked clouds with the account through
@@ -349,6 +386,10 @@ impl Store {
         self.path.with_file_name("links.json")
     }
 
+    fn provenance_path(&self) -> PathBuf {
+        self.path.with_file_name("provenance.json")
+    }
+
     fn read(&self) -> std::io::Result<State> {
         let mut s: State = match std::fs::read(&self.path) {
             Ok(b) => serde_json::from_slice(&b).map_err(|e| {
@@ -371,6 +412,10 @@ impl Store {
             .ok()
             .and_then(|b| serde_json::from_slice(&b).ok())
             .unwrap_or_default();
+        let prov: Provenance = std::fs::read(self.provenance_path())
+            .ok()
+            .and_then(|b| serde_json::from_slice(&b).ok())
+            .unwrap_or_default();
         for c in &mut s.connections {
             if let Some(l) = links.links.get(&c.provider)
                 && l.stripped(c)
@@ -390,10 +435,25 @@ impl Store {
             s.spent = links.spent;
         }
         if s.confirmed_deleted.is_empty() {
-            s.confirmed_deleted = links.confirmed_deleted;
+            s.confirmed_deleted = if !links.confirmed_deleted.is_empty() {
+                links.confirmed_deleted
+            } else {
+                prov.confirmed_deleted
+            };
         }
         if s.sandbox_state_dirs.is_empty() {
-            s.sandbox_state_dirs = links.sandbox_state_dirs;
+            s.sandbox_state_dirs = if !links.sandbox_state_dirs.is_empty() {
+                links.sandbox_state_dirs
+            } else {
+                prov.sandbox_state_dirs
+            };
+        }
+        if s.sandbox_state_dirs_raw.is_empty() {
+            s.sandbox_state_dirs_raw = if !links.sandbox_state_dirs_raw.is_empty() {
+                links.sandbox_state_dirs_raw
+            } else {
+                prov.sandbox_state_dirs_raw
+            };
         }
     }
 
@@ -408,6 +468,7 @@ impl Store {
             spent: s.spent.clone(),
             confirmed_deleted: s.confirmed_deleted.clone(),
             sandbox_state_dirs: s.sandbox_state_dirs.clone(),
+            sandbox_state_dirs_raw: s.sandbox_state_dirs_raw.clone(),
         };
         let path = self.links_path();
         if links == Links::default() {
@@ -421,10 +482,29 @@ impl Store {
         write_atomic(&path, &b)
     }
 
+    /// Writes `provenance.json` for `s` (removed when nothing in `s` needs it).
+    fn write_provenance(&self, s: &State) -> std::io::Result<()> {
+        let prov = Provenance {
+            confirmed_deleted: s.confirmed_deleted.clone(),
+            sandbox_state_dirs: s.sandbox_state_dirs.clone(),
+            sandbox_state_dirs_raw: s.sandbox_state_dirs_raw.clone(),
+        };
+        let path = self.provenance_path();
+        if prov == Provenance::default() {
+            return match std::fs::remove_file(&path) {
+                Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
+                _ => Ok(()),
+            };
+        }
+        let mut b = serde_json::to_vec_pretty(&prov).expect("provenance serialize");
+        b.push(b'\n');
+        write_atomic(&path, &b)
+    }
+
     fn write(&self, s: &State) -> std::io::Result<()> {
-        // The sidecar first: a crash between the two leaves links.json
-        // ahead of state.json, which a read only applies to a link that
-        // matches it.
+        // The sidecars first: a crash between writes leaves sidecars ahead of
+        // state.json, which a read only applies when state.json lacks them.
+        self.write_provenance(s)?;
         self.write_links(s)?;
         let mut on_disk = s.clone();
         for c in &mut on_disk.connections {
@@ -437,9 +517,7 @@ impl Store {
         write_atomic(&self.path, &b)
     }
 
-    fn update<T>(&self, f: impl FnOnce(&mut State) -> T) -> std::io::Result<T> {
-        let _g = self.lock.lock().expect("cloud state lock");
-        let mut s = self.read()?;
+    fn sync_sandbox_state_dirs(&self, s: &mut State) {
         let mem_dirs = self
             .sandbox_state_dirs
             .lock()
@@ -447,6 +525,7 @@ impl Store {
             .clone();
         let default_dir = self.home().map(|h| h.join("sandboxes"));
         let mut mem_utf8: Vec<String> = Vec::new();
+        let mut mem_raw: Vec<String> = Vec::new();
         for d in &mem_dirs {
             if default_dir.as_deref() == Some(d.as_path()) {
                 continue;
@@ -456,34 +535,74 @@ impl Store {
                 s.sandbox_state_dirs.retain(|x| x != &u);
                 s.sandbox_state_dirs.push(u.clone());
                 mem_utf8.push(u);
+            } else if let Some(raw) = encode_raw_dir(d) {
+                s.sandbox_state_dirs_raw.retain(|x| x != &raw);
+                s.sandbox_state_dirs_raw.push(raw.clone());
+                mem_raw.push(raw);
             }
         }
         // Keep all directories that currently hold active contrib sandbox files,
-        // and bound only empty/inactive directories so active sandboxes are never
-        // evicted when many other directories are opened.
+        // and bound only empty/inactive directories across UTF-8 and raw Unix
+        // entries combined so active sandboxes are never evicted.
         let mut empty_seen = 0usize;
-        let mut keep = vec![false; s.sandbox_state_dirs.len()];
+        let mut keep_raw = vec![false; s.sandbox_state_dirs_raw.len()];
+        for (idx, encoded) in s.sandbox_state_dirs_raw.iter().enumerate().rev() {
+            let Some(p) = decode_raw_dir(encoded) else {
+                continue;
+            };
+            if default_dir.as_deref() == Some(p.as_path()) {
+                continue;
+            }
+            if dir_has_contrib_sandboxes(&p) {
+                keep_raw[idx] = true;
+            } else if (mem_raw.contains(encoded) || p.exists()) && empty_seen < MAX_EMPTY_STATE_DIRS
+            {
+                empty_seen += 1;
+                keep_raw[idx] = true;
+            }
+        }
+        let mut idx = 0;
+        s.sandbox_state_dirs_raw.retain(|_| {
+            let k = keep_raw[idx];
+            idx += 1;
+            k
+        });
+
+        let mut keep_utf8 = vec![false; s.sandbox_state_dirs.len()];
         for (idx, raw) in s.sandbox_state_dirs.iter().enumerate().rev() {
             let p = Path::new(raw);
             if default_dir.as_deref() == Some(p) {
                 continue;
             }
             if dir_has_contrib_sandboxes(p) {
-                keep[idx] = true;
+                keep_utf8[idx] = true;
             } else if (mem_utf8.contains(raw) || p.exists()) && empty_seen < MAX_EMPTY_STATE_DIRS {
                 empty_seen += 1;
-                keep[idx] = true;
+                keep_utf8[idx] = true;
             }
         }
         let mut idx = 0;
         s.sandbox_state_dirs.retain(|_| {
-            let k = keep[idx];
+            let k = keep_utf8[idx];
             idx += 1;
             k
         });
-        let out = f(&mut s);
+    }
+
+    fn try_update<T>(
+        &self,
+        f: impl FnOnce(&mut State) -> std::io::Result<T>,
+    ) -> std::io::Result<T> {
+        let _g = self.lock.lock().expect("cloud state lock");
+        let mut s = self.read()?;
+        self.sync_sandbox_state_dirs(&mut s);
+        let out = f(&mut s)?;
         self.write(&s)?;
         Ok(out)
+    }
+
+    fn update<T>(&self, f: impl FnOnce(&mut State) -> T) -> std::io::Result<T> {
+        self.try_update(|s| Ok(f(s)))
     }
 
     /// This home's owner id (created on first use): the `cua-owner` tag.
@@ -585,66 +704,97 @@ impl Store {
     /// Atomically replaces a uniquely verified empty-ID `pending` record with
     /// its bound concrete-ID `updated` record (even if the cloud InstanceName
     /// changed), without loosening ordinary `Store::record` identity matching.
+    /// Refuses with an error if the pending record is missing, if a concrete
+    /// record for `updated.id` already exists, or if another local sandbox file
+    /// already binds `updated.id`.
     pub(crate) fn upgrade_pending(
         &self,
         pending: &Resource,
         mut updated: Resource,
     ) -> std::io::Result<()> {
+        if !pending.id.is_empty() || updated.id.is_empty() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "upgrade_pending requires an empty-ID pending record and a concrete-ID replacement",
+            ));
+        }
         let provider = updated.provider.clone();
-        self.update(|s| {
+        let updated_id = updated.id.clone();
+        let updated_type = updated.resource_type.clone();
+        let pending_sandbox = pending.sandbox.clone();
+        self.try_update(|s| {
             let matches_pending = |x: &Resource| x.id.is_empty() && x.same_identity(pending);
+            if !s.resources.iter().any(matches_pending) {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::NotFound,
+                    format!("pending record {} is no longer present", pending.name),
+                ));
+            }
+            if s.resources.iter().any(|x| {
+                !x.id.is_empty()
+                    && x.provider == provider
+                    && x.resource_type == updated_type
+                    && x.id == updated_id
+            }) {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::AlreadyExists,
+                    format!(
+                        "cannot bind pending record {} to already-tracked {} {}",
+                        pending.name, updated_type, updated_id
+                    ),
+                ));
+            }
+            if self.is_id_bound_by_other_sandbox_in(s, &provider, &updated_id, &pending_sandbox)? {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::AlreadyExists,
+                    format!(
+                        "cannot bind pending record {} to {} {} referenced by an existing local sandbox file",
+                        pending.name, updated_type, updated_id
+                    ),
+                ));
+            }
             let started_by = s
                 .resources
                 .iter()
-                .filter(|x| matches_pending(x) || (!x.id.is_empty() && x.same_identity(&updated)))
+                .filter(|x| matches_pending(x))
                 .find_map(|x| x.extra.get(crate::model::STARTED_BY).cloned());
             if !updated.extra.contains_key(crate::model::STARTED_BY)
                 && let Some(who) = started_by
             {
                 updated.extra.insert(crate::model::STARTED_BY.into(), who);
             }
-            if !updated.id.is_empty() {
-                s.confirmed_deleted.retain(|d| {
-                    !(d.provider == updated.provider
-                        && (d.resource_type.is_empty() || d.resource_type == updated.resource_type)
-                        && d.id == updated.id)
-                });
-            }
-            s.resources.retain(|x| {
-                !(matches_pending(x) || (!x.id.is_empty() && x.same_identity(&updated)))
+            s.confirmed_deleted.retain(|d| {
+                !(d.provider == updated.provider
+                    && (d.resource_type.is_empty() || d.resource_type == updated.resource_type)
+                    && d.id == updated.id)
             });
+            s.resources.retain(|x| !matches_pending(x));
             s.resources.push(updated);
+            Ok(())
         })?;
         self.share_spend(&provider);
         Ok(())
     }
 
-    /// Whether any remaining local cloud resource record for `provider`
-    /// (concrete or pending) still references relay `machine`.
-    pub(crate) fn is_machine_in_use(&self, provider: &str, machine: &str) -> bool {
-        let machine = machine.trim();
-        if machine.is_empty() {
-            return false;
-        }
-        self.resources().unwrap_or_default().iter().any(|r| {
-            r.provider == provider
-                && r.resource_type != crate::model::RELAY_MACHINE
-                && r.machine_id() == Some(machine)
-        })
-    }
-
-    fn referenced_sandbox_targets(
+    fn all_sandbox_dirs(
         &self,
-        persisted_dirs: &[String],
-    ) -> std::collections::BTreeSet<(String, String)> {
-        let mut out = std::collections::BTreeSet::new();
+        persisted_utf8: &[String],
+        persisted_raw: &[String],
+    ) -> Vec<PathBuf> {
         let mut dirs: Vec<PathBuf> = Vec::new();
         if let Some(home) = self.home() {
             dirs.push(home.join("sandboxes"));
         }
-        for d in persisted_dirs {
+        for d in persisted_utf8 {
             let p = PathBuf::from(d);
             if !dirs.contains(&p) {
+                dirs.push(p);
+            }
+        }
+        for encoded in persisted_raw {
+            if let Some(p) = decode_raw_dir(encoded)
+                && !dirs.contains(&p)
+            {
                 dirs.push(p);
             }
         }
@@ -658,7 +808,207 @@ impl Store {
                 dirs.push(d.clone());
             }
         }
-        for dir in dirs {
+        dirs
+    }
+
+    fn scan_sandbox_bindings(
+        &self,
+        persisted_utf8: &[String],
+        persisted_raw: &[String],
+    ) -> std::io::Result<Vec<SandboxBinding>> {
+        let mut out = Vec::new();
+        for dir in self.all_sandbox_dirs(persisted_utf8, persisted_raw) {
+            let rd = match std::fs::read_dir(&dir) {
+                Ok(rd) => rd,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(e) => return Err(e),
+            };
+            for entry in rd {
+                let entry = entry?;
+                if entry.file_type()?.is_dir() {
+                    continue;
+                }
+                let path = entry.path();
+                if path.extension().and_then(|e| e.to_str()) != Some("json") {
+                    continue;
+                }
+                let bytes = std::fs::read(&path)?;
+                let value: serde_json::Value = serde_json::from_slice(&bytes).map_err(|e| {
+                    std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        format!("{}: {e}", path.display()),
+                    )
+                })?;
+                let Some(obj) = value.as_object() else {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        format!("{}: expected JSON object", path.display()),
+                    ));
+                };
+                let provider = obj
+                    .get("contrib_provider")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .unwrap_or_default();
+                if provider.is_empty() {
+                    continue;
+                }
+                let name = obj
+                    .get("name")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .unwrap_or_default();
+                let id = obj
+                    .get("contrib_id")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .unwrap_or_default();
+                let relay_machine = obj
+                    .get(cua_sandbox_core::byoc::DETAIL_RELAY_MACHINE)
+                    .and_then(|v| v.as_str())
+                    .or_else(|| {
+                        obj.get("provider_details")
+                            .and_then(|d| d.get(cua_sandbox_core::byoc::DETAIL_RELAY_MACHINE))
+                            .and_then(|v| v.as_str())
+                    })
+                    .map(str::trim)
+                    .unwrap_or_default();
+                out.push(SandboxBinding {
+                    name: name.to_string(),
+                    provider: provider.to_string(),
+                    id: id.to_string(),
+                    relay_machine: relay_machine.to_string(),
+                });
+            }
+        }
+        Ok(out)
+    }
+
+    fn is_id_bound_by_other_sandbox_in(
+        &self,
+        s: &State,
+        provider: &str,
+        id: &str,
+        pending_sandbox: &str,
+    ) -> std::io::Result<bool> {
+        let id = id.trim();
+        if id.is_empty() {
+            return Ok(false);
+        }
+        let expected_name = pending_sandbox
+            .split_once(':')
+            .map_or(pending_sandbox, |(_, n)| n)
+            .trim();
+        let bindings =
+            self.scan_sandbox_bindings(&s.sandbox_state_dirs, &s.sandbox_state_dirs_raw)?;
+        Ok(bindings.iter().any(|b| {
+            b.provider == provider
+                && b.id == id
+                && (expected_name.is_empty() || b.name != expected_name)
+        }))
+    }
+
+    /// Whether any local sandbox state file binds `(provider, id)` to a sandbox
+    /// other than `pending_sandbox`. Fails closed (`Err`) if state or sandbox
+    /// files cannot be read or parsed.
+    pub(crate) fn is_id_bound_by_other_sandbox(
+        &self,
+        provider: &str,
+        id: &str,
+        pending_sandbox: &str,
+    ) -> std::io::Result<bool> {
+        let _g = self.lock.lock().expect("cloud state lock");
+        let s = self.read()?;
+        self.is_id_bound_by_other_sandbox_in(&s, provider, id, pending_sandbox)
+    }
+
+    /// Whether a local sandbox state file authoritatively binds `(provider, id)`
+    /// to relay `machine`. Fails closed (`Err`) on any read or parse error.
+    pub(crate) fn local_sandbox_binds_machine(
+        &self,
+        provider: &str,
+        id: &str,
+        machine: &str,
+    ) -> std::io::Result<bool> {
+        let id = id.trim();
+        let machine = machine.trim();
+        if id.is_empty() || machine.is_empty() {
+            return Ok(false);
+        }
+        let _g = self.lock.lock().expect("cloud state lock");
+        let s = self.read()?;
+        let bindings =
+            self.scan_sandbox_bindings(&s.sandbox_state_dirs, &s.sandbox_state_dirs_raw)?;
+        Ok(bindings
+            .iter()
+            .any(|b| b.provider == provider && b.id == id && b.relay_machine == machine))
+    }
+
+    /// Whether any remaining cloud resource record or active local sandbox state
+    /// file (other than `exclude_contrib_id` currently being deleted, or an
+    /// Aliyun instance already in `confirmed_deleted` for the active account)
+    /// still references relay `machine`. Fails closed (`Err`) on any read or
+    /// parse error.
+    pub(crate) fn is_machine_in_use_excluding(
+        &self,
+        provider: &str,
+        machine: &str,
+        exclude_contrib_id: Option<&str>,
+    ) -> std::io::Result<bool> {
+        let machine = machine.trim();
+        if machine.is_empty() {
+            return Ok(false);
+        }
+        let _g = self.lock.lock().expect("cloud state lock");
+        let s = self.read()?;
+        if s.resources.iter().any(|r| {
+            r.provider == provider
+                && r.resource_type != crate::model::RELAY_MACHINE
+                && r.machine_id() == Some(machine)
+        }) {
+            return Ok(true);
+        }
+        let bindings =
+            self.scan_sandbox_bindings(&s.sandbox_state_dirs, &s.sandbox_state_dirs_raw)?;
+        let exclude = exclude_contrib_id.map(str::trim).filter(|s| !s.is_empty());
+        let conn_account = s
+            .connections
+            .iter()
+            .find(|c| c.provider == provider)
+            .map(|c| c.account.trim())
+            .filter(|a| !a.is_empty());
+        Ok(bindings.iter().any(|b| {
+            if b.provider != provider || b.relay_machine != machine {
+                return false;
+            }
+            if exclude.is_some_and(|ex| b.id == ex) {
+                return false;
+            }
+            if provider == "aliyun-ecs"
+                && !b.id.is_empty()
+                && let Some(acc) = conn_account
+                && s.confirmed_deleted.iter().any(|d| {
+                    d.provider == provider
+                        && !d.resource_type.is_empty()
+                        && d.resource_type == "instance"
+                        && d.id == b.id
+                        && !d.account.is_empty()
+                        && d.account == acc
+                })
+            {
+                return false;
+            }
+            true
+        }))
+    }
+
+    fn referenced_sandbox_targets(
+        &self,
+        persisted_dirs: &[String],
+        persisted_raw: &[String],
+    ) -> std::collections::BTreeSet<(String, String)> {
+        let mut out = std::collections::BTreeSet::new();
+        for dir in self.all_sandbox_dirs(persisted_dirs, persisted_raw) {
             collect_contrib_targets(&dir, &mut out);
         }
         out
@@ -696,7 +1046,8 @@ impl Store {
             confirmed_at: crate::model::now(),
         };
         self.update(|s| {
-            let pinned = self.referenced_sandbox_targets(&s.sandbox_state_dirs);
+            let pinned =
+                self.referenced_sandbox_targets(&s.sandbox_state_dirs, &s.sandbox_state_dirs_raw);
             s.confirmed_deleted.retain(|d| {
                 !(d.provider == entry.provider
                     && (d.resource_type.is_empty() || d.resource_type == entry.resource_type)
@@ -836,6 +1187,40 @@ impl Store {
             .map(|r| crate::limits::cost_this_month(r, now))
             .sum();
         Ok(closed + open)
+    }
+}
+
+fn encode_raw_dir(dir: &Path) -> Option<String> {
+    #[cfg(unix)]
+    {
+        use base64::Engine as _;
+        use std::os::unix::ffi::OsStrExt as _;
+        Some(base64::engine::general_purpose::STANDARD.encode(dir.as_os_str().as_bytes()))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = dir;
+        None
+    }
+}
+
+fn decode_raw_dir(encoded: &str) -> Option<PathBuf> {
+    #[cfg(unix)]
+    {
+        use base64::Engine as _;
+        use std::os::unix::ffi::OsStringExt as _;
+        let bytes = base64::engine::general_purpose::STANDARD
+            .decode(encoded.trim())
+            .ok()?;
+        if bytes.is_empty() {
+            return None;
+        }
+        Some(PathBuf::from(std::ffi::OsString::from_vec(bytes)))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = encoded;
+        None
     }
 }
 
@@ -1281,5 +1666,54 @@ mod tests {
         assert!(link.no_public_ip);
         let serialized = serde_json::to_string_pretty(&link).unwrap();
         assert_eq!(serialized, sample);
+    }
+
+    #[test]
+    fn upgrade_pending_rejects_existing_concrete_id_and_missing_pending() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = Store::new(dir.path());
+        let first = Resource {
+            provider: "aliyun-ecs".into(),
+            resource_type: "instance".into(),
+            id: "i-first".into(),
+            name: "cua-aliyun-ecs-first".into(),
+            region: "cn-hangzhou".into(),
+            machine: "cloud-first".into(),
+            sandbox: "aliyun-ecs:first".into(),
+            ..Default::default()
+        };
+        let pending = Resource {
+            provider: "aliyun-ecs".into(),
+            resource_type: "instance".into(),
+            id: String::new(),
+            name: "cua-aliyun-ecs-second".into(),
+            region: "cn-hangzhou".into(),
+            machine: "cloud-second".into(),
+            sandbox: "aliyun-ecs:second".into(),
+            ..Default::default()
+        };
+        s.record(first.clone()).unwrap();
+        s.record(pending.clone()).unwrap();
+
+        let mut collision = pending.clone();
+        collision.id = "i-first".into();
+        let err = s.upgrade_pending(&pending, collision).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::AlreadyExists);
+        let rows = s.resources().unwrap();
+        assert_eq!(rows.len(), 2);
+        assert!(
+            rows.iter()
+                .any(|r| r.id == "i-first" && r.machine == "cloud-first")
+        );
+        assert!(
+            rows.iter()
+                .any(|r| r.id.is_empty() && r.name == pending.name)
+        );
+
+        let mut valid = pending.clone();
+        valid.id = "i-second".into();
+        s.upgrade_pending(&pending, valid.clone()).unwrap();
+        let err = s.upgrade_pending(&pending, valid).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::NotFound);
     }
 }

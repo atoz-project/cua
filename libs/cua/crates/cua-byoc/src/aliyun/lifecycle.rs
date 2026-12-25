@@ -975,6 +975,7 @@ impl AliyunEcs {
             ));
         }
         let expected_machine = r.machine_id().map(str::to_string);
+        let expected_request = r.create_request_id().map(str::to_string);
         let has_bound_account = rec_account.is_some();
         let unallocated = r.is_unallocated_create();
         self.with_verified_account(conn, Some(r), |verified_account| async move {
@@ -1002,6 +1003,29 @@ impl AliyunEcs {
                         cand.id, cand.name
                     )));
                 }
+            }
+
+            if unallocated {
+                // Explicit non-allocation never authorizes claiming or deleting any
+                // existing instance. Only confirm absence once the name check is clean
+                // and does not unexpectedly carry this request's correlation token.
+                if !has_bound_account {
+                    return Ok(PendingVerification::Ambiguous(
+                        "pending record has no recorded origin account and was not found in the active account"
+                            .into(),
+                    ));
+                }
+                if let Some(ref req) = expected_request
+                    && let Some(cand) = by_name
+                        .iter()
+                        .find(|c| c.create_request_id() == Some(req.as_str()))
+                {
+                    return Ok(PendingVerification::Ambiguous(format!(
+                        "unallocated pending record {expected_name} unexpectedly matched request {req} on {}",
+                        cand.id
+                    )));
+                }
+                return Ok(PendingVerification::Absent);
             }
 
             let by_machine = if let Some(ref machine) = expected_machine {
@@ -1069,13 +1093,27 @@ impl AliyunEcs {
                 }
             }
 
-            let mut exact_matches = Vec::new();
-            let mut untagged_name_matches = Vec::new();
-            let mut other_machine_name_matches = Vec::new();
-            for cand in merged.into_values() {
-                if let Some(ref machine) = expected_machine {
+            if let Some(ref machine) = expected_machine {
+                let mut exact_matches = Vec::new();
+                let mut machine_conflicts = Vec::new();
+                let mut untagged_name_matches = Vec::new();
+                let mut other_machine_name_matches = Vec::new();
+
+                for cand in merged.into_values() {
+                    let cand_req = cand.create_request_id();
+                    let req_matches = match expected_request.as_deref() {
+                        Some(req) => cand_req == Some(req),
+                        None => true,
+                    };
+
                     match cand.machine_id() {
-                        Some(m) if m == machine.as_str() => exact_matches.push(cand),
+                        Some(m) if m == machine.as_str() => {
+                            if req_matches {
+                                exact_matches.push(cand);
+                            } else {
+                                machine_conflicts.push(cand);
+                            }
+                        }
                         None if cand.name == expected_name => untagged_name_matches.push(cand),
                         Some(_) if cand.name == expected_name => {
                             other_machine_name_matches.push(cand)
@@ -1087,75 +1125,159 @@ impl AliyunEcs {
                             )));
                         }
                     }
-                } else if cand.name == expected_name {
-                    if cand.machine_id().is_some() {
-                        other_machine_name_matches.push(cand);
-                    } else {
-                        exact_matches.push(cand);
-                    }
-                } else {
+                }
+
+                if !machine_conflicts.is_empty() {
                     return Ok(PendingVerification::Ambiguous(format!(
-                        "DescribeInstances returned {} which could not be reconciled with pending record {expected_name}",
-                        cand.id
+                        "another instance in {region} carries machine tag {machine} without matching creation request for {expected_name}"
                     )));
                 }
+                if exact_matches.len() > 1 {
+                    return Ok(PendingVerification::Ambiguous(format!(
+                        "multiple instances in {region} match pending creation identity {expected_name}"
+                    )));
+                }
+                if let Some(found) = exact_matches.into_iter().next() {
+                    if !untagged_name_matches.is_empty() {
+                        return Ok(PendingVerification::Ambiguous(format!(
+                            "untagged instance in {region} shares pending name {expected_name}"
+                        )));
+                    }
+                    if model::is_ours(&found.tags, owner) {
+                        return Ok(PendingVerification::Owned(Box::new(found)));
+                    }
+                    return Ok(PendingVerification::OwnershipChanged { state: found.state });
+                }
+                if let Some(untagged) = untagged_name_matches.into_iter().next() {
+                    if expected_request.as_deref().is_some_and(|req| {
+                        untagged
+                            .create_request_id()
+                            .is_some_and(|other| other != req)
+                    }) {
+                        return Ok(PendingVerification::Ambiguous(format!(
+                            "untagged instance {} in {region} shares pending name {expected_name} but belongs to a different creation request",
+                            untagged.id
+                        )));
+                    }
+                    return Ok(PendingVerification::OwnershipChanged {
+                        state: untagged.state,
+                    });
+                }
+                if !other_machine_name_matches.is_empty() {
+                    return Ok(PendingVerification::Ambiguous(format!(
+                        "another instance with a different machine ID in {region} shares pending name {expected_name}"
+                    )));
+                }
+            } else if !merged.is_empty() {
+                // Without a stable creation machine ID on the pending record,
+                // mutable InstanceName alone must never authorize claiming or
+                // deleting an instance.
+                return Ok(PendingVerification::Ambiguous(format!(
+                    "pending record {expected_name} has no creation machine ID; refusing to claim instance by mutable name alone"
+                )));
             }
 
-            if exact_matches.len() > 1 {
-                return Ok(PendingVerification::Ambiguous(format!(
-                    "multiple instances in {region} match pending creation identity {expected_name}"
-                )));
-            }
-            if let Some(found) = exact_matches.into_iter().next() {
-                if !untagged_name_matches.is_empty() {
-                    return Ok(PendingVerification::Ambiguous(format!(
-                        "untagged instance in {region} shares pending name {expected_name}"
-                    )));
-                }
-                if model::is_ours(&found.tags, owner) {
-                    return Ok(PendingVerification::Owned(Box::new(found)));
-                }
-                return Ok(PendingVerification::OwnershipChanged { state: found.state });
-            }
-            if let Some(untagged) = untagged_name_matches.into_iter().next() {
-                return Ok(PendingVerification::OwnershipChanged {
-                    state: untagged.state,
-                });
-            }
-            if !other_machine_name_matches.is_empty() {
-                return Ok(PendingVerification::Ambiguous(format!(
-                    "another instance with a different machine ID in {region} shares pending name {expected_name}"
-                )));
-            }
             if !has_bound_account {
                 return Ok(PendingVerification::Ambiguous(
                     "pending record has no recorded origin account and was not found in the active account"
                         .into(),
                 ));
             }
-            if !unallocated {
-                // Filtered name/machine misses alone cannot prove absence for an
-                // allocated-or-uncertain create if both the mutable name and tags
-                // changed. Verify against an unfiltered region listing.
-                let all_raw = self
+            // Filtered name/machine misses alone cannot prove absence for an
+            // allocated-or-uncertain create if both the mutable name and tags
+            // changed. Verify against an unfiltered region listing.
+            let all_raw = self
+                .paginated_page_number(
+                    &ep,
+                    "DescribeInstances",
+                    ECS_API_VERSION,
+                    &[("RegionId".into(), region.to_string())],
+                    ("Instances", "Instance"),
+                    profile_hint,
+                )
+                .await?;
+            let all_in_region =
+                Self::parse_unique_instances(&all_raw, region, &verified_account)?;
+            // Mutable tags (like a replaced `cua-machine`) cannot prove that a
+            // live instance in the origin region is unrelated to an uncertain
+            // missing-ID create.
+            if !all_in_region.is_empty() {
+                return Ok(PendingVerification::Ambiguous(format!(
+                    "filtered name/machine queries missed in {region}, but {} instance(s) still exist",
+                    all_in_region.len()
+                )));
+            }
+
+            // When the recorded origin region differs from the active connection
+            // region, an empty listing in the recorded region cannot override
+            // conflicting evidence in the connection region.
+            let conn_region = conn.region.trim();
+            if !conn_region.is_empty() && conn_region != region {
+                let conn_ep = self.ecs_endpoint(conn_region);
+                let conn_by_name_raw = self
                     .paginated_page_number(
-                        &ep,
+                        &conn_ep,
                         "DescribeInstances",
                         ECS_API_VERSION,
-                        &[("RegionId".into(), region.to_string())],
+                        &[
+                            ("RegionId".into(), conn_region.to_string()),
+                            ("InstanceName".into(), expected_name.to_string()),
+                        ],
                         ("Instances", "Instance"),
                         profile_hint,
                     )
                     .await?;
-                let all_in_region =
-                    Self::parse_unique_instances(&all_raw, region, &verified_account)?;
-                // Mutable tags (like a replaced `cua-machine`) cannot prove that a
-                // live instance in the origin region is unrelated to an uncertain
-                // missing-ID create.
-                if !all_in_region.is_empty() {
+                let conn_by_name =
+                    Self::parse_unique_instances(&conn_by_name_raw, conn_region, &verified_account)?;
+                if !conn_by_name.is_empty() {
                     return Ok(PendingVerification::Ambiguous(format!(
-                        "filtered name/machine queries missed in {region}, but {} instance(s) still exist",
-                        all_in_region.len()
+                        "pending record {expected_name} is recorded in {region}, but {} matching instance(s) exist in connection region {conn_region}; refusing to confirm absence or delete",
+                        conn_by_name.len()
+                    )));
+                }
+                if let Some(ref machine) = expected_machine {
+                    let conn_by_machine_raw = self
+                        .paginated_page_number(
+                            &conn_ep,
+                            "DescribeInstances",
+                            ECS_API_VERSION,
+                            &[
+                                ("RegionId".into(), conn_region.to_string()),
+                                ("Tag.1.Key".into(), tag::MACHINE.into()),
+                                ("Tag.1.Value".into(), machine.clone()),
+                            ],
+                            ("Instances", "Instance"),
+                            profile_hint,
+                        )
+                        .await?;
+                    let conn_by_machine = Self::parse_unique_instances(
+                        &conn_by_machine_raw,
+                        conn_region,
+                        &verified_account,
+                    )?;
+                    if !conn_by_machine.is_empty() {
+                        return Ok(PendingVerification::Ambiguous(format!(
+                            "pending record {expected_name} is recorded in {region}, but {} instance(s) with machine tag {machine} exist in connection region {conn_region}; refusing to confirm absence or delete",
+                            conn_by_machine.len()
+                        )));
+                    }
+                }
+                let conn_all_raw = self
+                    .paginated_page_number(
+                        &conn_ep,
+                        "DescribeInstances",
+                        ECS_API_VERSION,
+                        &[("RegionId".into(), conn_region.to_string())],
+                        ("Instances", "Instance"),
+                        profile_hint,
+                    )
+                    .await?;
+                let conn_all =
+                    Self::parse_unique_instances(&conn_all_raw, conn_region, &verified_account)?;
+                if !conn_all.is_empty() {
+                    return Ok(PendingVerification::Ambiguous(format!(
+                        "pending record {expected_name} is recorded in {region}, which is empty, while {} instance(s) still exist in connection region {conn_region}; refusing to confirm absence",
+                        conn_all.len()
                     )));
                 }
             }
@@ -1174,6 +1296,7 @@ impl AliyunEcs {
         verified_account: &str,
         spec: &model::ProvisionSpec,
         owner: &str,
+        request_id: &str,
     ) {
         let machine = spec
             .tags
@@ -1190,18 +1313,27 @@ impl AliyunEcs {
         if bound_conn.account.trim().is_empty() {
             bound_conn.account = verified_account.to_string();
         }
+        let mut probe_tags = spec.tags.clone();
+        if !request_id.trim().is_empty() {
+            probe_tags.insert(model::CREATE_REQUEST_TAG.into(), request_id.to_string());
+        }
         let mut probe = Resource {
             provider: "aliyun-ecs".into(),
             resource_type: "instance".into(),
             name: spec.name.clone(),
             region: bound_conn.region.clone(),
             machine: machine.to_string(),
-            tags: spec.tags.clone(),
+            tags: probe_tags,
             ..Default::default()
         };
         probe
             .extra
             .insert(model::RESOURCE_ACCOUNT.into(), verified_account.to_string());
+        if !request_id.trim().is_empty() {
+            probe
+                .extra
+                .insert(model::CREATE_REQUEST.into(), request_id.to_string());
+        }
         if let Ok(PendingVerification::Owned(found)) = self
             .verify_pending_resource(&bound_conn, &probe, owner)
             .await

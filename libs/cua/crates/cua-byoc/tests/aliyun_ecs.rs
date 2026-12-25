@@ -6415,3 +6415,90 @@ async fn r5_direct_provision_missing_id_identity_region_and_malformed_body() {
         }
     }
 }
+
+#[tokio::test]
+async fn r6_direct_provision_request_correlation_protects_prior_instances() {
+    let _env_lock = ENV_LOCK.lock().await;
+    let _env = EnvGuard::set(None, None);
+
+    for case in [
+        "ended-blank",
+        "ended-no-id",
+        "conflict-blank",
+        "conflict-no-id",
+        "both-visible",
+        "rename-unique",
+    ] {
+        let (api, s, store) = start(None).await;
+        store.save("LTAI_TEST_AK:secret123").unwrap();
+        let c = conn(&api);
+        let mut spec = ProvisionSpec {
+            name: "cua-first-call".into(),
+            family: "linux".into(),
+            image: HERMETIC_LINUX_IMAGE.into(),
+            kind: "container".into(),
+            machine_type: "ecs.e-c1m2.large".into(),
+            disk_gb: 40,
+            user_data: "#cloud-config\n".into(),
+            tags: model::tags("owner1", "prior", "cloud-first", 0),
+            ttl_secs: 3600,
+            arch: "amd64".into(),
+            runtime: "docker".into(),
+            ..Default::default()
+        };
+        let first = api.provision(&c, &spec).await.unwrap()[0].id.clone();
+
+        spec.name = "cua-second-call".into();
+        let reused_machine = if case == "rename-unique" {
+            "cloud-next"
+        } else {
+            "cloud-first"
+        };
+        spec.tags = model::tags("owner1", case, reused_machine, 0);
+        {
+            let mut f = s.lock().unwrap();
+            f.calls.clear();
+            f.omit_run_instance_ids = true;
+            if case.ends_with("-blank") {
+                f.run_instances_ok_raw_body = Some(String::new());
+            }
+            if case.starts_with("ended-") {
+                f.boot_fail =
+                    Some(cua_byoc::testing::fake_aliyun::BootFailMode::TerminateImmediately);
+            } else if case.starts_with("conflict-") || case == "rename-unique" {
+                let weak = Arc::downgrade(&s);
+                f.on_run_instance = Some(Arc::new(move |id, _| {
+                    let s = weak.upgrade().unwrap();
+                    let mut f = s.lock().unwrap();
+                    let next = f.instances.get_mut(id).unwrap();
+                    if case == "rename-unique" {
+                        next.instance_name = "renamed-second".into();
+                    } else {
+                        next.tags.insert("cua-machine".into(), "replacement".into());
+                    }
+                }));
+            }
+        }
+
+        assert!(api.provision(&c, &spec).await.is_err(), "{case}");
+        let f = s.lock().unwrap();
+        let second = f.client_tokens.get(&spec.name).unwrap().clone();
+        assert_ne!(first, second, "{case}");
+        assert!(
+            f.instances.contains_key(&first),
+            "{case}: prior instance must never be deleted"
+        );
+        if case == "rename-unique" {
+            assert!(
+                !f.instances.contains_key(&second),
+                "{case}: uniquely correlated renamed second instance must be deleted"
+            );
+            assert_eq!(f.count_calls("DeleteInstance"), 1, "{case}");
+        } else {
+            assert_eq!(f.count_calls("DeleteInstance"), 0, "{case}");
+            if !case.starts_with("ended-") {
+                assert!(f.instances.contains_key(&second), "{case}");
+            }
+        }
+    }
+}

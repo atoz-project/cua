@@ -640,11 +640,25 @@ impl CloudApi for AliyunEcs {
                 .await?;
 
                 if net.candidates.is_empty() {
+                    if !*uncertain_ref {
+                        crate::provider::mark_provision_unallocated(true);
+                    }
                     net::rollback_made(self, &effective_conn, &net.made).await;
                     return Err(Error::Cloud(format!(
                         "aliyun-ecs: no availability zone in {region} supports {instance_type}"
                     )));
                 }
+
+                let request_id = spec
+                    .tags
+                    .get(model::CREATE_REQUEST_TAG)
+                    .map(String::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+                    .unwrap_or_else(|| format!("req-{:016x}", rand::random::<u64>()));
+                let mut run_tags = spec.tags.clone();
+                run_tags.insert(model::CREATE_REQUEST_TAG.into(), request_id.clone());
 
                 let host_name = sanitize_hostname_for_family(&spec.name, &spec.family);
                 let auto_release = (spec.ttl_secs > 0).then(|| {
@@ -679,6 +693,9 @@ impl CloudApi for AliyunEcs {
                         {
                             Ok(v) => v,
                             Err(e) => {
+                                if !*uncertain_ref {
+                                    crate::provider::mark_provision_unallocated(true);
+                                }
                                 net::rollback_made(self, &effective_conn, &net.made).await;
                                 return Err(e);
                             }
@@ -731,17 +748,17 @@ impl CloudApi for AliyunEcs {
                     if let Some(ref ud) = user_data_b64 {
                         params.push(("UserData".into(), ud.clone()));
                     }
-                    params.extend(net::tag_params(&spec.tags));
+                    params.extend(net::tag_params(&run_tags));
 
-                    *uncertain_ref = true;
                     match self
-                        .call_raw(
+                        .call_raw_tracked(
                             &ecs_ep,
                             "POST",
                             "RunInstances",
                             ECS_API_VERSION,
                             &params,
                             profile_hint,
+                            uncertain_ref,
                         )
                         .await
                     {
@@ -762,6 +779,7 @@ impl CloudApi for AliyunEcs {
                                         &verified_account,
                                         spec,
                                         &owner,
+                                        &request_id,
                                     )
                                     .await;
                                 }
@@ -787,8 +805,8 @@ impl CloudApi for AliyunEcs {
                                 region: region.clone(),
                                 zone: cand.zone_id.clone(),
                                 created: model::now(),
-                                expires: model::tag_expires(&spec.tags),
-                                tags: spec.tags.clone(),
+                                expires: model::tag_expires(&run_tags),
+                                tags: run_tags.clone(),
                                 state: "pending".into(),
                                 ..Default::default()
                             };
@@ -809,6 +827,8 @@ impl CloudApi for AliyunEcs {
                             }
                             r.extra
                                 .insert(model::RESOURCE_ACCOUNT.into(), verified_account.clone());
+                            r.extra
+                                .insert(model::CREATE_REQUEST.into(), request_id.clone());
                             r.extra.insert("machine_type".into(), instance_type);
                             r.extra.insert("image".into(), image_id);
                             r.extra.insert("vpc".into(), net.vpc_id);
@@ -824,11 +844,6 @@ impl CloudApi for AliyunEcs {
                             return Ok(out);
                         }
                         Ok((status, body)) => {
-                            if status.is_client_error()
-                                || crate::api::retryable_status(status.as_u16(), false)
-                            {
-                                *uncertain_ref = false;
-                            }
                             let code = match &body {
                                 ApiBody::Json(v) => api_error_code_message(v).0.to_string(),
                                 ApiBody::Text(_) => String::new(),
@@ -847,6 +862,9 @@ impl CloudApi for AliyunEcs {
                                 tried.push(format!("{} ({vswitch_id}): {err}", cand.zone_id));
                                 continue;
                             }
+                            if !*uncertain_ref {
+                                crate::provider::mark_provision_unallocated(true);
+                            }
                             self.cleanup_failed_provision_network(
                                 &effective_conn,
                                 &owner,
@@ -863,6 +881,7 @@ impl CloudApi for AliyunEcs {
                                     &verified_account,
                                     spec,
                                     &owner,
+                                    &request_id,
                                 )
                                 .await;
                             }
@@ -878,6 +897,9 @@ impl CloudApi for AliyunEcs {
                     }
                 }
 
+                if !*uncertain_ref {
+                    crate::provider::mark_provision_unallocated(true);
+                }
                 net::rollback_made(self, &effective_conn, &net.made).await;
                 Err(cloud_err(
                     "aliyun-ecs",

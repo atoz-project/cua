@@ -378,6 +378,14 @@ pub(super) fn instance_page(response: &Value) -> Result<(&[Value], u64)> {
     Ok((rows, total))
 }
 
+/// Whether an HTTP status alone proves the server refused the call before
+/// allocating a cloud resource (excludes `408 Request Timeout` and all `5xx`,
+/// including `503 Service Unavailable`, which a gateway or upstream can return
+/// after an instance was already allocated).
+pub(crate) fn is_definitive_non_allocating_status(status: reqwest::StatusCode) -> bool {
+    status.is_client_error() && status != reqwest::StatusCode::REQUEST_TIMEOUT
+}
+
 impl AliyunEcs {
     /// Resolves credentials once and pins them across all requests executed by
     /// `fut` so an account check and its subsequent cloud calls cannot split
@@ -405,6 +413,30 @@ impl AliyunEcs {
         version: &str,
         params: &[(String, String)],
         profile_hint: Option<&str>,
+    ) -> Result<(reqwest::StatusCode, ApiBody)> {
+        let mut ever_uncertain = false;
+        self.call_raw_tracked(
+            endpoint,
+            method,
+            action,
+            version,
+            params,
+            profile_hint,
+            &mut ever_uncertain,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn call_raw_tracked(
+        &self,
+        endpoint: &str,
+        method: &str,
+        action: &str,
+        version: &str,
+        params: &[(String, String)],
+        profile_hint: Option<&str>,
+        ever_uncertain: &mut bool,
     ) -> Result<(reqwest::StatusCode, ApiBody)> {
         let is_post = method.eq_ignore_ascii_case("POST");
         let idempotent = method.eq_ignore_ascii_case("GET");
@@ -469,6 +501,7 @@ impl AliyunEcs {
             let resp = match req.send().await {
                 Ok(r) => r,
                 Err(e) => {
+                    *ever_uncertain = true;
                     if idempotent {
                         tries += 1;
                         if let Some(wait) = retry_backoff(tries) {
@@ -481,9 +514,13 @@ impl AliyunEcs {
             };
 
             let status = resp.status();
+            if !is_definitive_non_allocating_status(status) {
+                *ever_uncertain = true;
+            }
             let bytes = match resp.bytes().await {
                 Ok(b) => b,
                 Err(e) => {
+                    *ever_uncertain = true;
                     if idempotent {
                         tries += 1;
                         if let Some(wait) = retry_backoff(tries) {

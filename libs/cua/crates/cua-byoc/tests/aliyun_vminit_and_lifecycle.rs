@@ -4498,8 +4498,9 @@ async fn r5_refusal_interruption_service_codes_and_owner_lost_stopped_state() {
     let _env_lock = ENV_LOCK.lock().await;
     let _env = EnvGuard::clear();
 
-    // 1. Interruption on first rollback await after 400 refusal still persists unallocated fact.
-    {
+    // 1. Interruption on first network-cleanup await (`DescribeVSwitches`) and on
+    // rollback name check (`DescribeInstances`) after 400 refusal both persist unallocated fact.
+    for cancel_at_first_await in [true, false] {
         let fix = ForbiddenDeleteFixture::start().await;
         {
             let mut f = fix.s.lock().unwrap();
@@ -4518,7 +4519,11 @@ async fn r5_refusal_interruption_service_codes_and_owner_lost_stopped_state() {
             });
         }
         let interrupted = {
-            let create = fix.sbx.create(windows_options("interrupted"));
+            let create = fix.sbx.create(windows_options(if cancel_at_first_await {
+                "interrupted-first"
+            } else {
+                "interrupted"
+            }));
             tokio::pin!(create);
             loop {
                 tokio::select! {
@@ -4526,15 +4531,23 @@ async fn r5_refusal_interruption_service_codes_and_owner_lost_stopped_state() {
                     _ = tokio::task::yield_now() => {
                         let f = fix.s.lock().unwrap();
                         let called = f.calls.iter().position(|r| r.action == "RunInstances" && !r.params.contains_key("DryRun"));
-                        if called.is_some_and(|i| f.calls[i + 1..].iter().any(|r| r.action == "DescribeInstances" && r.params.contains_key("InstanceName"))) {
-                            break true;
+                        if let Some(i) = called {
+                            let since = &f.calls[i + 1..];
+                            if (cancel_at_first_await && !since.is_empty())
+                                || since.iter().any(|r| r.action == "DescribeInstances" && r.params.contains_key("InstanceName"))
+                            {
+                                break true;
+                            }
                         }
                     }
                     _ = &mut create => break false,
                 }
             }
         };
-        assert!(interrupted, "create should cancel at rollback await");
+        assert!(
+            interrupted,
+            "create should cancel at refusal window (first_await={cancel_at_first_await})"
+        );
         let store = cua_byoc::Store::new(fix.home.path());
         let before: Vec<_> = store
             .resources()
@@ -4545,7 +4558,8 @@ async fn r5_refusal_interruption_service_codes_and_owner_lost_stopped_state() {
         assert_eq!(before.len(), 1);
         assert_eq!(
             before[0].extra.get("create_allocation").map(String::as_str),
-            Some("unallocated")
+            Some("unallocated"),
+            "unallocated must persist before first_await={cancel_at_first_await}"
         );
         for mut r in before {
             r.created = 1;
@@ -4585,11 +4599,13 @@ async fn r5_refusal_interruption_service_codes_and_owner_lost_stopped_state() {
         );
     }
 
-    // 2. Service status codes: 400 / 429 / 503 are known refusals; 500 stays uncertain.
+    // 2. Service status codes: 400 and 429 (without prior uncertain retries) are
+    // definitive non-allocating refusals; 503 and 500 stay uncertain because a
+    // gateway or upstream can emit an identical 503 after allocating an instance.
     for (code, api_code, expect_clear) in [
         (400u16, "InvalidInstanceChargeType", true),
         (429, "Throttling.User", true),
-        (503, "ServiceUnavailable", true),
+        (503, "ServiceUnavailable", false),
         (500, "InternalError", false),
     ] {
         let fix = ForbiddenDeleteFixture::start().await;
@@ -4811,5 +4827,769 @@ async fn r5_active_state_dir_pinning_links_sidecar_and_non_utf8_unix_path() {
         // Subsequent store operations must succeed without mutex poisoning.
         let store = cua_byoc::Store::new(dir.path());
         assert!(store.resources().unwrap().is_empty());
+    }
+}
+
+#[tokio::test]
+async fn r6_misdeletion_guards_twins_and_pending_region_conflicts() {
+    let _env_lock = ENV_LOCK.lock().await;
+    let _env = EnvGuard::clear();
+
+    // 1. Managed tag swap / duplicate keeps both; unique rename deletes only the second.
+    for case in ["managed-swapped", "managed-duplicate", "managed-rename"] {
+        let fix = ForbiddenDeleteFixture::start().await;
+        let store = cua_byoc::Store::new(fix.home.path());
+        let first = fix.sbx.create(windows_options("existing")).await.unwrap();
+        let id = first.provider_details()["id"].clone();
+        let rec = store
+            .resources()
+            .unwrap()
+            .into_iter()
+            .find(|r| r.id == id)
+            .unwrap();
+        {
+            let mut f = fix.s.lock().unwrap();
+            f.calls.clear();
+            f.forbidden_actions.remove("ecs:DeleteInstance");
+            f.omit_run_instance_ids = true;
+            let prior = id.clone();
+            let weak = Arc::downgrade(&fix.s);
+            f.on_run_instance = Some(Arc::new(move |next, _| {
+                let s = weak.upgrade().unwrap();
+                let mut f = s.lock().unwrap();
+                if case == "managed-rename" {
+                    f.instances.get_mut(next).unwrap().instance_name = "renamed".into();
+                } else {
+                    let m = f.instances[next].tags["cua-machine"].clone();
+                    let old_m = f
+                        .instances
+                        .get_mut(&prior)
+                        .unwrap()
+                        .tags
+                        .insert("cua-machine".into(), m)
+                        .unwrap();
+                    if case == "managed-swapped" {
+                        f.instances
+                            .get_mut(next)
+                            .unwrap()
+                            .tags
+                            .insert("cua-machine".into(), old_m);
+                    }
+                }
+            }));
+        }
+        assert!(
+            fix.sbx.create(windows_options(case)).await.is_err(),
+            "{case}"
+        );
+        let rows: Vec<_> = store
+            .resources()
+            .unwrap()
+            .into_iter()
+            .filter(|r| r.resource_type == "instance")
+            .collect();
+        let f = fix.s.lock().unwrap();
+        assert!(f.instances.contains_key(&id), "{case}: first must survive");
+        assert!(
+            rows.iter()
+                .any(|r| r.id == id && r.machine == rec.machine && r.sandbox == rec.sandbox),
+            "{case}: first record must stay intact"
+        );
+        if case == "managed-rename" {
+            assert_eq!(f.instances.len(), 1, "{case}: second must be deleted");
+            assert_eq!(rows.iter().filter(|r| r.id.is_empty()).count(), 0, "{case}");
+        } else {
+            assert_eq!(f.instances.len(), 2, "{case}: both must survive");
+            assert_eq!(f.count_calls("DeleteInstance"), 0, "{case}");
+            assert_eq!(rows.iter().filter(|r| r.id.is_empty()).count(), 1, "{case}");
+        }
+    }
+
+    // 2. Weak pending record without `cua-machine` never deletes a live sandbox even when
+    // its cloud record is missing and only its local sandbox file binds its ID.
+    {
+        let fix = ForbiddenDeleteFixture::start().await;
+        let store = cua_byoc::Store::new(fix.home.path());
+        let sb = fix
+            .sbx
+            .create(windows_options("already-live"))
+            .await
+            .unwrap();
+        let first = sb.provider_details()["id"].clone();
+        let old = store
+            .resources()
+            .unwrap()
+            .into_iter()
+            .find(|r| r.id == first)
+            .unwrap();
+        {
+            let mut f = fix.s.lock().unwrap();
+            f.omit_run_instance_ids = true;
+            f.describe_instances_omit_total_count = true;
+        }
+        assert!(
+            fix.sbx
+                .create(windows_options("weak-no-machine"))
+                .await
+                .is_err()
+        );
+        let mut pending = store
+            .resources()
+            .unwrap()
+            .into_iter()
+            .find(|r| r.resource_type == "instance" && r.id.is_empty())
+            .unwrap();
+        store.forget(&old).unwrap();
+        store.forget(&pending).unwrap();
+        pending.machine.clear();
+        pending.tags.remove("cua-machine");
+        store.record(pending.clone()).unwrap();
+        {
+            let mut f = fix.s.lock().unwrap();
+            let second = f.client_tokens[&pending.name].clone();
+            let new = f.instances.get_mut(&second).unwrap();
+            new.instance_name = "renamed".into();
+            new.tags.remove("cua-owner");
+            let prev = f.instances.get_mut(&first).unwrap();
+            prev.instance_name = pending.name.clone();
+            prev.tags.remove("cua-machine");
+            f.calls.clear();
+            f.describe_instances_omit_total_count = false;
+            f.forbidden_actions.remove("ecs:DeleteInstance");
+        }
+        fix.clouds()
+            .sweep(Some("aliyun-ecs"), false, false)
+            .await
+            .unwrap();
+        let f = fix.s.lock().unwrap();
+        assert_eq!(f.instances.len(), 2);
+        assert_eq!(f.count_calls("DeleteInstance"), 0);
+        assert_eq!(
+            store
+                .resources()
+                .unwrap()
+                .iter()
+                .filter(|r| r.resource_type == "instance" && r.id.is_empty())
+                .count(),
+            1
+        );
+    }
+
+    // 3. Twins with identical name and tags: failed delete refresh of `i-another` must not
+    // overwrite the original empty-ID pending record.
+    {
+        let fix = ForbiddenDeleteFixture::start().await;
+        let store = cua_byoc::Store::new(fix.home.path());
+        {
+            let mut f = fix.s.lock().unwrap();
+            f.omit_run_instance_ids = true;
+            f.describe_instances_omit_total_count = true;
+        }
+        assert!(fix.sbx.create(windows_options("twins-held")).await.is_err());
+        let pending = store
+            .resources()
+            .unwrap()
+            .into_iter()
+            .find(|r| r.resource_type == "instance" && r.id.is_empty())
+            .unwrap();
+        {
+            let mut f = fix.s.lock().unwrap();
+            f.describe_instances_omit_total_count = false;
+            let mut other = f.instances.values().next().unwrap().clone();
+            other.instance_id = "i-another".into();
+            other.client_token = None;
+            f.seed_instance(other);
+            f.calls.clear();
+        }
+        assert!(
+            fix.sbx
+                .contrib_provider("aliyun-ecs")
+                .unwrap()
+                .delete("i-another")
+                .await
+                .is_err()
+        );
+        let rows: Vec<_> = store
+            .resources()
+            .unwrap()
+            .into_iter()
+            .filter(|r| r.resource_type == "instance")
+            .collect();
+        assert_eq!(
+            rows.len(),
+            2,
+            "both pending and twin records must remain: {rows:?}"
+        );
+        assert!(
+            rows.iter()
+                .any(|r| r.id.is_empty() && r.name == pending.name)
+        );
+        assert!(rows.iter().any(|r| r.id == "i-another"));
+    }
+
+    // 4. Aged empty-ID pending record with region conflict (rec.region != conn.region)
+    // must never be forgotten or reported gone across sweep, disconnect, or disconnect --delete.
+    for case in [
+        "pending-owned",
+        "pending-owner-lost",
+        "pending-disconnect",
+        "pending-disconnect-delete",
+        "pending-gone",
+    ] {
+        let fix = ForbiddenDeleteFixture::start().await;
+        let store = cua_byoc::Store::new(fix.home.path());
+        {
+            let mut f = fix.s.lock().unwrap();
+            f.omit_run_instance_ids = true;
+            f.describe_instances_omit_total_count = true;
+        }
+        assert!(fix.sbx.create(windows_options(case)).await.is_err());
+        let mut rec = store
+            .resources()
+            .unwrap()
+            .into_iter()
+            .find(|r| r.resource_type == "instance" && r.id.is_empty())
+            .unwrap();
+        let id = fix
+            .s
+            .lock()
+            .unwrap()
+            .instances
+            .keys()
+            .next()
+            .unwrap()
+            .clone();
+        store.forget(&rec).unwrap();
+        if case != "pending-gone" {
+            rec.region = "cn-beijing".into();
+        }
+        rec.created = 1;
+        store.record(rec).unwrap();
+        {
+            let mut f = fix.s.lock().unwrap();
+            f.describe_instances_omit_total_count = false;
+            f.forbidden_actions.remove("ecs:DeleteInstance");
+            if case == "pending-gone" {
+                f.instances.remove(&id);
+            } else if case != "pending-owned" {
+                f.instances.get_mut(&id).unwrap().tags.remove("cua-owner");
+            }
+        }
+        if case.starts_with("pending-disconnect") {
+            let err = fix
+                .clouds()
+                .disconnect("aliyun-ecs", case.ends_with("-delete"))
+                .await
+                .unwrap_err();
+            assert!(
+                err.to_string().contains("instance ") && err.to_string().contains("unverified:"),
+                "{case}: {err}"
+            );
+            assert!(store.connection("aliyun-ecs").unwrap().is_some(), "{case}");
+        } else {
+            let rep = fix
+                .clouds()
+                .sweep(Some("aliyun-ecs"), false, false)
+                .await
+                .unwrap();
+            let inst_rows: Vec<_> = rep
+                .resources
+                .iter()
+                .filter(|r| r.resource.resource_type == "instance")
+                .collect();
+            if case == "pending-gone" {
+                assert!(
+                    inst_rows
+                        .iter()
+                        .all(|r| r.action == "forgotten" && r.resource.state == "gone")
+                );
+            } else {
+                assert!(
+                    inst_rows
+                        .iter()
+                        .all(|r| r.action == "keep" && r.resource.state != "gone"),
+                    "{case}: {inst_rows:?}"
+                );
+            }
+        }
+        let left = store
+            .resources()
+            .unwrap()
+            .into_iter()
+            .filter(|r| r.resource_type == "instance")
+            .count();
+        assert_eq!(left, usize::from(case != "pending-gone"), "{case}");
+        assert_eq!(
+            fix.s.lock().unwrap().count_calls("DeleteInstance"),
+            0,
+            "{case}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn r6_post_allocation_503_mixed_retries_and_refusal_relabel_safety() {
+    use axum::body::Bytes;
+    use axum::http::{HeaderMap, Method, StatusCode, Uri};
+    use axum::response::IntoResponse;
+    use cua_byoc::testing::fake_aliyun::dispatch_locked;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let _env_lock = ENV_LOCK.lock().await;
+    let _env = EnvGuard::clear();
+
+    for case in [
+        "post-503-text",
+        "post-503-json",
+        "pre-503-json-grace",
+        "mixed-503-then-429",
+        "denied-relabel",
+    ] {
+        let s: S = Arc::default();
+        let run_attempts = Arc::new(AtomicUsize::new(0));
+        let mode = case;
+        let s_proxy = s.clone();
+        let attempts_proxy = run_attempts.clone();
+        let app = axum::Router::new().fallback(
+            move |method: Method, uri: Uri, headers: HeaderMap, body: Bytes| {
+                let s_proxy = s_proxy.clone();
+                let attempts_proxy = attempts_proxy.clone();
+                async move {
+                    let is_run = headers.get("x-acs-action").and_then(|v| v.to_str().ok())
+                        == Some("RunInstances");
+                    let body_str = String::from_utf8_lossy(&body);
+                    let is_dry = body_str.contains("DryRun=true")
+                        || uri.query().is_some_and(|q| q.contains("DryRun=true"));
+                    let attempt = if is_run && !is_dry {
+                        attempts_proxy.fetch_add(1, Ordering::SeqCst) + 1
+                    } else {
+                        0
+                    };
+                    if mode == "mixed-503-then-429" && is_run && !is_dry && attempt >= 2 {
+                        return (
+                            StatusCode::TOO_MANY_REQUESTS,
+                            axum::Json(json!({
+                                "Code": "Throttling.User",
+                                "Message": "retry rate limited",
+                                "RequestId": "proxy-req"
+                            })),
+                        )
+                            .into_response();
+                    }
+                    let (resp, hooks) = {
+                        let mut f = s_proxy.lock().unwrap();
+                        dispatch_locked(&mut f, &method, &uri, &headers, &body)
+                    };
+                    hooks.fire();
+                    if is_run && !is_dry {
+                        match mode {
+                            "post-503-text" => {
+                                return (StatusCode::SERVICE_UNAVAILABLE, "gateway 503")
+                                    .into_response();
+                            }
+                            "post-503-json" | "mixed-503-then-429" => {
+                                return (
+                                    StatusCode::SERVICE_UNAVAILABLE,
+                                    axum::Json(json!({
+                                        "Code": "ServiceUnavailable",
+                                        "Message": "post-allocation 503",
+                                        "RequestId": "proxy-req"
+                                    })),
+                                )
+                                    .into_response();
+                            }
+                            "denied-relabel" if resp.status() == StatusCode::BAD_REQUEST => {
+                                let params: BTreeMap<String, String> =
+                                    url::form_urlencoded::parse(&body).into_owned().collect();
+                                let requested = (1..=12)
+                                    .find_map(|i| {
+                                        (params.get(&format!("Tag.{i}.Key")).map(String::as_str)
+                                            == Some("cua-machine"))
+                                        .then(|| params.get(&format!("Tag.{i}.Value")).cloned())
+                                        .flatten()
+                                    })
+                                    .unwrap();
+                                let mut f = s_proxy.lock().unwrap();
+                                let existing = f.instances.values_mut().next().unwrap();
+                                existing.tags.insert("cua-machine".into(), requested);
+                            }
+                            _ => {}
+                        }
+                    }
+                    resp
+                }
+            },
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy_url = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let home = tempfile::tempdir().unwrap();
+        let tok: Arc<dyn TokenStore> = Arc::new(MemStore::default());
+        tok.save("LTAI_TEST_AK:secret123").unwrap();
+        let api = Arc::new(
+            AliyunEcs::with_endpoints(&proxy_url, &proxy_url, &proxy_url, tok, None)
+                .with_poll(Duration::from_millis(5)),
+        );
+        let relay = Arc::new(FakeRelay::start().await);
+        relay.add_account("acct-tok", "user-1", Some("ada@example.com"));
+        let mock_spacesd = MockServer::start(MockAuth::default()).await;
+        let relay_access = RelayAccess::new(
+            relay.url.clone(),
+            Arc::new(cua_host::relay::StaticToken("acct-tok".into())),
+        );
+        let sbx = cua_byoc::install_with(
+            Sandboxes::builder().state_dir(home.path().join("sandboxes")),
+            home.path(),
+            vec![api.clone()],
+            relay_access,
+        )
+        .build();
+        {
+            let mut f = s.lock().unwrap();
+            f.add_image(FakeImage {
+                image_id: "m-2zeeqpoalo73r1psdqjb".into(),
+                image_name: "siren-chrome-win11".into(),
+                owner_alias: "self".into(),
+                os_type: "windows".into(),
+                arch: "x86_64".into(),
+                status: "Available".into(),
+                creation_time: "2026-10-31T17:14:23Z".into(),
+                size_gb: 100,
+                ..Default::default()
+            });
+            let relay_ref = relay.clone();
+            let mock_url = mock_spacesd.url();
+            f.on_run_instance = Some(Arc::new(move |_id, params| {
+                if let Some(raw_ud) = params.get("UserData") {
+                    let ud = decode_b64_str(raw_ud);
+                    if let Some(mid) = sig::extract_machine_id(&ud) {
+                        relay_ref.tunnel(&mid, &mock_url);
+                        relay_ref.set_online(&mid, true, "0.16.5");
+                    }
+                }
+            }));
+        }
+        sbx.clouds()
+            .unwrap()
+            .connect(
+                &Target {
+                    provider: "aliyun-ecs".into(),
+                    region: Some("cn-hangzhou".into()),
+                    ..Default::default()
+                },
+                false,
+                None,
+            )
+            .await
+            .unwrap();
+
+        let store = cua_byoc::Store::new(home.path());
+        if case == "denied-relabel" {
+            let first = sbx.create(windows_options("existing")).await.unwrap();
+            let first_id = first.provider_details()["id"].clone();
+            {
+                let mut f = s.lock().unwrap();
+                f.calls.clear();
+                f.run_instances_error = Some((
+                    400,
+                    "InvalidInstanceChargeType".into(),
+                    "explicit refusal".into(),
+                ));
+            }
+            assert!(sbx.create(windows_options(case)).await.is_err());
+            let f = s.lock().unwrap();
+            assert!(f.instances.contains_key(&first_id));
+            assert_eq!(f.count_calls("DeleteInstance"), 0);
+            assert!(store.resources().unwrap().iter().any(|r| r.id == first_id));
+            assert_eq!(
+                store
+                    .resources()
+                    .unwrap()
+                    .iter()
+                    .filter(|r| r.resource_type == "instance" && r.id.is_empty())
+                    .count(),
+                0
+            );
+            continue;
+        }
+
+        {
+            let mut f = s.lock().unwrap();
+            f.calls.clear();
+            if case == "pre-503-json-grace" {
+                f.run_instances_error = Some((
+                    503,
+                    "ServiceUnavailable".into(),
+                    "pre-allocation 503".into(),
+                ));
+            }
+            f.describe_instances_response =
+                Some(json!({ "TotalCount": 0, "Instances": { "Instance": [] } }));
+        }
+        assert!(sbx.create(windows_options(case)).await.is_err(), "{case}");
+        assert_eq!(
+            store
+                .resources()
+                .unwrap()
+                .iter()
+                .filter(|r| r.resource_type == "instance")
+                .count(),
+            1,
+            "{case}: must retain pending record on 503 / mixed retry"
+        );
+        assert!(
+            sbx.clouds()
+                .unwrap()
+                .disconnect("aliyun-ecs", false)
+                .await
+                .is_err(),
+            "{case}: disconnect must refuse while allocation is uncertain"
+        );
+        s.lock().unwrap().describe_instances_response = None;
+        if case == "pre-503-json-grace" {
+            for mut r in store
+                .resources()
+                .unwrap()
+                .into_iter()
+                .filter(|r| r.resource_type == "instance")
+            {
+                r.created = 1;
+                store.record(r).unwrap();
+            }
+            sbx.clouds()
+                .unwrap()
+                .sweep(Some("aliyun-ecs"), false, false)
+                .await
+                .unwrap();
+            assert_eq!(s.lock().unwrap().count_calls("DeleteInstance"), 0);
+        } else {
+            sbx.clouds()
+                .unwrap()
+                .sweep(Some("aliyun-ecs"), false, false)
+                .await
+                .unwrap();
+            assert_eq!(s.lock().unwrap().count_calls("DeleteInstance"), 1, "{case}");
+        }
+        assert_eq!(s.lock().unwrap().instances.len(), 0, "{case}");
+        assert_eq!(
+            store
+                .resources()
+                .unwrap()
+                .iter()
+                .filter(|r| r.resource_type == "instance")
+                .count(),
+            0,
+            "{case}: must converge cleanly"
+        );
+    }
+}
+
+#[tokio::test]
+async fn r6_relay_provenance_queue_local_binding_and_persistence_recovery() {
+    use cua_sandbox_core::Provider as _;
+
+    let _env_lock = ENV_LOCK.lock().await;
+    let _env = EnvGuard::clear();
+
+    // 1. Relay retry with cloud-tag-only recovered twin preserves live sandbox relay;
+    // queued orphan relay entry for live sandbox is kept; recovered local sandbox binding
+    // unregisters relay when deleted; corrupt sandbox file fails closed.
+    for case in [
+        "relay-retry",
+        "relay-queued",
+        "relay-recovered-local",
+        "relay-corrupt-sandbox-file",
+    ] {
+        let fix = ForbiddenDeleteFixture::start().await;
+        let store = cua_byoc::Store::new(fix.home.path());
+        let sb = fix.sbx.create(windows_options(case)).await.unwrap();
+        let first = sb.provider_details()["id"].clone();
+        let rec = store
+            .resources()
+            .unwrap()
+            .into_iter()
+            .find(|r| r.id == first)
+            .unwrap();
+        assert!(fix._relay.machine(&rec.machine).is_some());
+        let fresh_provider = || {
+            cua_byoc::CloudSandboxes::new(
+                fix.api.clone(),
+                Arc::new(cua_byoc::Store::new(fix.home.path())),
+                RelayAccess::new(
+                    fix._relay.url.clone(),
+                    Arc::new(cua_host::relay::StaticToken("acct-tok".into())),
+                ),
+            )
+        };
+        match case {
+            "relay-retry" => {
+                store.forget(&rec).unwrap();
+                {
+                    let mut f = fix.s.lock().unwrap();
+                    let mut second = f.instances[&first].clone();
+                    second.instance_id = "i-second".into();
+                    second.instance_name = "other-name".into();
+                    f.seed_instance(second);
+                }
+                assert!(fresh_provider().delete("i-second").await.is_err());
+                fix.s.lock().unwrap().instances.remove("i-second");
+                assert!(fresh_provider().delete("i-second").await.is_ok());
+                assert!(
+                    fix._relay.machine(&rec.machine).is_some(),
+                    "cloud-tag-only recovered retry must not unregister live relay"
+                );
+            }
+            "relay-queued" => {
+                store
+                    .record(Resource {
+                        provider: rec.provider.clone(),
+                        resource_type: model::RELAY_MACHINE.into(),
+                        id: rec.machine.clone(),
+                        name: rec.machine.clone(),
+                        machine: rec.machine.clone(),
+                        state: "orphaned".into(),
+                        ..Default::default()
+                    })
+                    .unwrap();
+                let rep = fix
+                    .clouds()
+                    .sweep(Some("aliyun-ecs"), false, false)
+                    .await
+                    .unwrap();
+                assert!(
+                    rep.resources
+                        .iter()
+                        .any(|r| r.resource.id == first && r.action == "keep")
+                );
+                assert!(fix._relay.machine(&rec.machine).is_some());
+            }
+            "relay-recovered-local" => {
+                store.forget(&rec).unwrap();
+                fix.s
+                    .lock()
+                    .unwrap()
+                    .forbidden_actions
+                    .remove("ecs:DeleteInstance");
+                fix.sbx.delete(case).await.unwrap();
+                assert!(!fix.s.lock().unwrap().instances.contains_key(&first));
+                assert!(
+                    fix._relay.machine(&rec.machine).is_none(),
+                    "authoritative local sandbox binding must unregister relay"
+                );
+            }
+            "relay-corrupt-sandbox-file" => {
+                std::fs::write(
+                    fix.home.path().join("sandboxes").join("corrupt.json"),
+                    b"{not-json",
+                )
+                .unwrap();
+                fix.s
+                    .lock()
+                    .unwrap()
+                    .forbidden_actions
+                    .remove("ecs:DeleteInstance");
+                assert!(fresh_provider().delete(&first).await.is_ok());
+                assert!(
+                    fix._relay.machine(&rec.machine).is_some(),
+                    "unreadable/corrupt sandbox file must fail closed and keep relay"
+                );
+            }
+            _ => unreachable!(),
+        }
+    }
+
+    // 2. Late-activated custom UTF-8 dir, non-UTF-8 Unix dir across fresh Store,
+    // and double-file overwrite (`state.json` + `links.json` both stripped).
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStringExt;
+
+        for case in ["pin-active-late", "pin-raw-new-store", "writer-both-files"] {
+            let dirname = if case == "pin-raw-new-store" {
+                std::ffi::OsString::from_vec(b"raw-\xff".to_vec())
+            } else {
+                std::ffi::OsString::from("custom")
+            };
+            let fix =
+                ForbiddenDeleteFixture::start_with_state_dir(|h| h.join(&dirname), false).await;
+            let store = cua_byoc::Store::new(fix.home.path());
+            if case == "pin-active-late" {
+                for i in 0..16 {
+                    let d = fix.home.path().join(format!("unused-{i}"));
+                    std::fs::create_dir_all(&d).unwrap();
+                    let _ = Sandboxes::builder()
+                        .clouds(fix.clouds())
+                        .state_dir(d)
+                        .build();
+                }
+            }
+            fix.s
+                .lock()
+                .unwrap()
+                .forbidden_actions
+                .remove("ecs:DeleteInstance");
+            let sb = fix.sbx.create(windows_options(case)).await.unwrap();
+            let id = sb.provider_details()["id"].clone();
+            let fresh_provider = || {
+                cua_byoc::CloudSandboxes::new(
+                    fix.api.clone(),
+                    Arc::new(cua_byoc::Store::new(fix.home.path())),
+                    RelayAccess::new(
+                        fix._relay.url.clone(),
+                        Arc::new(cua_host::relay::StaticToken("acct-tok".into())),
+                    ),
+                )
+            };
+            fix.sbx
+                .contrib_provider("aliyun-ecs")
+                .unwrap()
+                .delete(&id)
+                .await
+                .unwrap();
+
+            if case == "writer-both-files" {
+                let mut v: serde_json::Value =
+                    serde_json::from_slice(&std::fs::read(store.path()).unwrap()).unwrap();
+                for key in [
+                    "confirmed_deleted",
+                    "sandbox_state_dirs",
+                    "sandbox_state_dirs_raw",
+                ] {
+                    v.as_object_mut().unwrap().remove(key);
+                }
+                std::fs::write(store.path(), serde_json::to_vec(&v).unwrap()).unwrap();
+                let _ = std::fs::remove_file(store.links_path());
+            } else {
+                let mut state: serde_json::Value =
+                    serde_json::from_slice(&std::fs::read(store.path()).unwrap()).unwrap();
+                let entries = state["confirmed_deleted"].as_array_mut().unwrap();
+                let mut row = entries[0].clone();
+                for i in 0..255 {
+                    row["id"] = json!(format!("i-synthetic-{i}"));
+                    entries.push(row.clone());
+                }
+                std::fs::write(store.path(), serde_json::to_vec(&state).unwrap()).unwrap();
+                fix.s.lock().unwrap().seed_instance(FakeInstance {
+                    instance_id: "i-another".into(),
+                    instance_name: "different".into(),
+                    region_id: "cn-hangzhou".into(),
+                    status: "Running".into(),
+                    tags: model::tags(&fix.owner, "different", "cloud-different", 0),
+                    ..Default::default()
+                });
+                fresh_provider().delete("i-another").await.unwrap();
+            }
+
+            assert!(
+                fresh_provider().delete(&id).await.is_ok(),
+                "{case}: retry delete must succeed via pinned/restored provenance"
+            );
+            assert!(
+                fresh_provider().delete("i-unknown").await.is_err(),
+                "{case}: unknown ID must still be refused"
+            );
+            fix.sbx.delete(case).await.unwrap();
+        }
     }
 }
