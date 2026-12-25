@@ -300,6 +300,23 @@ fn handle_describe_instances(f: &mut FakeAliyun, params: &Params) -> Response {
     paged_ok("Instances", "Instance", items, params, "req-instances-1")
 }
 
+fn check_image_instance_match(f: &FakeAliyun, params: &Params) -> Option<Response> {
+    let img_id = p_str(params, "ImageId");
+    let inst_type = p_str(params, "InstanceType");
+    if inst_type.is_empty() {
+        return None;
+    }
+    let img = f.images.iter().find(|i| i.image_id == img_id)?;
+    (!img.supports_instance_type(&inst_type)).then(|| {
+        bad_req(
+            "InvalidParameter.NotMatch",
+            &format!(
+                "The specified instance type {inst_type} only supports some specific images (image {img_id} is not supported)."
+            ),
+        )
+    })
+}
+
 fn handle_run_instances(f: &mut FakeAliyun, params: &Params, hooks: &mut PostHooks) -> Response {
     if is_dry_run(params) {
         if let Some((st, ref code, ref msg)) = f.run_instances_dry_run_error {
@@ -308,6 +325,9 @@ fn handle_run_instances(f: &mut FakeAliyun, params: &Params, hooks: &mut PostHoo
                 code,
                 msg,
             );
+        }
+        if let Some(r) = check_image_instance_match(f, params) {
+            return r;
         }
         if f.run_instances_missing_vswitch && !params.contains_key("VSwitchId") {
             return bad_req(
@@ -361,6 +381,9 @@ fn handle_run_instances(f: &mut FakeAliyun, params: &Params, hooks: &mut PostHoo
     }
 
     let img_id = p_str(params, "ImageId");
+    if let Some(r) = check_image_instance_match(f, params) {
+        return r;
+    }
     let is_win = f
         .images
         .iter()

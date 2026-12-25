@@ -134,6 +134,10 @@ pub(crate) fn handle_describe_images(f: &FakeAliyun, params: &Params) -> Respons
                 && params
                     .get("Status")
                     .is_none_or(|st| img.status.eq_ignore_ascii_case(st))
+                && (f.ignore_describe_images_instance_type
+                    || params
+                        .get("InstanceType")
+                        .is_none_or(|inst_type| img.supports_instance_type(inst_type)))
         })
         .map(super::state::FakeImage::to_api_json)
         .collect();
