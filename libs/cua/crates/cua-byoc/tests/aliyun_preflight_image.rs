@@ -15,6 +15,7 @@ use cua_byoc::model::{Connection, ProvisionSpec};
 use cua_byoc::testing::fake_aliyun::{FakeImage, FakeVSwitch, FakeVpc, S, start_fake};
 use cua_host::testing::FakeRelay;
 use cua_sandbox_core::byoc::{CloudManager, ConnectRequest};
+use serde_json::json;
 
 fn seed_cn_beijing_hfc6(s: &S) {
     let mut f = s.lock().unwrap();
@@ -774,4 +775,349 @@ async fn per_create_override_routing_validates_requested_spec_image_and_instance
         );
         assert!(f.instances.is_empty());
     }
+}
+
+#[tokio::test]
+async fn existing_vswitch_preflight_uses_vswitch_zone_stock_matching_prepare_provision() {
+    let dir = tempfile::tempdir().unwrap();
+    let relay = Arc::new(FakeRelay::start().await);
+    let access = RelayAccess::new(
+        relay.url.clone(),
+        Arc::new(cua_host::relay::StaticToken("acct-tok".into())),
+    );
+    let (api, s, _) = start_fake(Duration::from_millis(5)).await;
+    {
+        let mut f = s.lock().unwrap();
+        f.images.retain(|img| img.os_type != "linux");
+        f.add_image(gpu_ubuntu_image());
+        f.add_image(custom_windows_image("m-win-g7-only", &["ecs.g7.xlarge"]));
+        f.add_image(custom_windows_image("m-win-c7-only", &["ecs.c7.xlarge"]));
+        f.seed_vpc(FakeVpc {
+            vpc_id: "vpc-zonal-bj".into(),
+            region_id: "cn-beijing".into(),
+            status: "Available".into(),
+            cidr_block: "10.50.0.0/16".into(),
+            ..Default::default()
+        });
+        f.seed_vswitch(FakeVSwitch {
+            vswitch_id: "vsw-zonal-h".into(),
+            vpc_id: "vpc-zonal-bj".into(),
+            region_id: "cn-beijing".into(),
+            zone_id: "cn-beijing-h".into(),
+            status: "Available".into(),
+            cidr_block: "10.50.1.0/24".into(),
+            available_ip_address_count: Some(64),
+            ..Default::default()
+        });
+        // VSwitch zone `cn-beijing-h` only has `ecs.g7.xlarge` in stock, while another zone
+        // `cn-beijing-i` has `ecs.c7.xlarge` in stock. Global stock would pick `ecs.c7.xlarge`,
+        // whereas real create pinned to `vsw-zonal-h` picks `ecs.g7.xlarge`.
+        f.available_zones_override = Some(vec![
+            json!({
+                "RegionId": "cn-beijing",
+                "ZoneId": "cn-beijing-h",
+                "Status": "Available",
+                "AvailableResources": {
+                    "AvailableResource": [{
+                        "Type": "InstanceType",
+                        "SupportedResources": {
+                            "SupportedResource": [
+                                { "Value": "ecs.c7.xlarge", "Status": "Available", "StatusCategory": "WithoutStock" },
+                                { "Value": "ecs.g7.xlarge", "Status": "Available", "StatusCategory": "WithStock" }
+                            ]
+                        }
+                    }]
+                }
+            }),
+            json!({
+                "RegionId": "cn-beijing",
+                "ZoneId": "cn-beijing-i",
+                "Status": "Available",
+                "AvailableResources": {
+                    "AvailableResource": [{
+                        "Type": "InstanceType",
+                        "SupportedResources": {
+                            "SupportedResource": [
+                                { "Value": "ecs.c7.xlarge", "Status": "Available", "StatusCategory": "WithStock" }
+                            ]
+                        }
+                    }]
+                }
+            }),
+        ]);
+    }
+
+    let (_, clouds) = cua_byoc::clouds(dir.path(), vec![api.clone()], access);
+
+    // 1. Per-create preflight_provision matches prepare_provision's zone-aware selection.
+    api.stage_secret(&Target {
+        provider: "aliyun-ecs".into(),
+        token: Some("LTAI_TEST_AK:secret123".into()),
+        ..Default::default()
+    });
+    let mut conn = Connection {
+        provider: "aliyun-ecs".into(),
+        region: "cn-beijing".into(),
+        ..Default::default()
+    };
+    conn.vpc_id = Some("vpc-zonal-bj".into());
+    conn.vswitch_id = Some("vsw-zonal-h".into());
+
+    let g7_spec = ProvisionSpec {
+        family: "windows".into(),
+        runtime: "native".into(),
+        disk_gb: 100,
+        cloud_image_id: Some("m-win-g7-only".into()),
+        ..Default::default()
+    };
+    let prep = api.prepare_provision(&conn, &g7_spec).await.unwrap();
+    assert_eq!(
+        prep.sizing.as_ref().and_then(|s| s.machine_type.as_deref()),
+        Some("ecs.g7.xlarge"),
+        "real prepare_provision must select the VSwitch zone's WithStock SKU"
+    );
+
+    s.lock().unwrap().calls.clear();
+    let preflight_ok = api.preflight_provision(&conn, &g7_spec).await;
+    assert!(preflight_ok.ok(), "{:?}", preflight_ok.checks);
+    {
+        let f = s.lock().unwrap();
+        let avail_calls = f.calls_for("DescribeAvailableResource");
+        assert!(
+            !avail_calls.is_empty()
+                && avail_calls
+                    .iter()
+                    .all(|c| c.params.get("ZoneId").map(String::as_str) == Some("cn-beijing-h")),
+            "per-create preflight must filter DescribeAvailableResource by VSwitch ZoneId: {avail_calls:?}"
+        );
+        let run = f.calls_for("RunInstances").pop().unwrap();
+        assert_eq!(run.params.get("DryRun").map(String::as_str), Some("true"));
+        assert_eq!(
+            run.params.get("ImageId").map(String::as_str),
+            Some("m-win-g7-only")
+        );
+        assert_eq!(
+            run.params.get("InstanceType").map(String::as_str),
+            Some("ecs.g7.xlarge")
+        );
+        assert_eq!(
+            run.params.get("VSwitchId").map(String::as_str),
+            Some("vsw-zonal-h")
+        );
+        assert!(f.instances.is_empty());
+    }
+
+    // An image that only supports the OTHER zone's `ecs.c7.xlarge` must fail closed against
+    // the VSwitch zone's `ecs.g7.xlarge`.
+    let c7_spec = ProvisionSpec {
+        cloud_image_id: Some("m-win-c7-only".into()),
+        ..g7_spec
+    };
+    let preflight_bad = api.preflight_provision(&conn, &c7_spec).await;
+    assert!(!preflight_bad.ok(), "{:?}", preflight_bad.checks);
+    let perm = preflight_bad
+        .checks
+        .iter()
+        .find(|c| c.name == "permissions")
+        .unwrap();
+    assert!(
+        !perm.ok
+            && perm.detail.contains("InvalidParameter.NotMatch")
+            && perm.detail.contains("ecs.g7.xlarge"),
+        "{perm:?}"
+    );
+
+    // 2. Connection-level `clouds.test` with existing VPC/VSwitch also uses VSwitch ZoneId.
+    s.lock().unwrap().calls.clear();
+    let test_ok = clouds
+        .test(&Target {
+            provider: "aliyun-ecs".into(),
+            region: Some("cn-beijing".into()),
+            token: Some("LTAI_TEST_AK:secret123".into()),
+            vpc_id: Some("vpc-zonal-bj".into()),
+            vswitch_id: Some("vsw-zonal-h".into()),
+            windows_image_id: Some("m-win-g7-only".into()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert!(test_ok.ok, "{:?}", test_ok.checks);
+    {
+        let f = s.lock().unwrap();
+        let run = f.calls_for("RunInstances").pop().unwrap();
+        assert_eq!(
+            run.params.get("InstanceType").map(String::as_str),
+            Some("ecs.g7.xlarge")
+        );
+        assert_eq!(
+            run.params.get("ImageId").map(String::as_str),
+            Some("m-win-g7-only")
+        );
+        assert!(f.instances.is_empty());
+    }
+
+    let test_bad = clouds
+        .test(&Target {
+            provider: "aliyun-ecs".into(),
+            region: Some("cn-beijing".into()),
+            token: Some("LTAI_TEST_AK:secret123".into()),
+            vpc_id: Some("vpc-zonal-bj".into()),
+            vswitch_id: Some("vsw-zonal-h".into()),
+            windows_image_id: Some("m-win-c7-only".into()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert!(!test_bad.ok, "{:?}", test_bad.checks);
+    let perm = test_bad
+        .checks
+        .iter()
+        .find(|c| c.name == "permissions")
+        .unwrap();
+    assert!(
+        !perm.ok
+            && perm.detail.contains("InvalidParameter.NotMatch")
+            && perm.detail.contains("ecs.g7.xlarge"),
+        "{perm:?}"
+    );
+}
+
+#[tokio::test]
+async fn windows_baseline_exhaustion_falls_back_to_windows_default_not_linux_type() {
+    let dir = tempfile::tempdir().unwrap();
+    let relay = Arc::new(FakeRelay::start().await);
+    let access = RelayAccess::new(
+        relay.url.clone(),
+        Arc::new(cua_host::relay::StaticToken("acct-tok".into())),
+    );
+    let (api, s, _) = start_fake(Duration::from_millis(5)).await;
+    {
+        let mut f = s.lock().unwrap();
+        f.images.retain(|img| img.os_type != "linux");
+        f.add_image(gpu_ubuntu_image());
+        // Only Linux 2 vCPU / 4 GiB is in stock; all 4 vCPU / 8 GiB Windows baselines are exhausted.
+        f.available_instance_types = Some(vec!["ecs.e-c1m2.large".into()]);
+        f.add_image(custom_windows_image("m-win-c7-only", &["ecs.c7.xlarge"]));
+        f.add_image(custom_windows_image(
+            "m-win-linux-sku-only",
+            &["ecs.e-c1m2.large"],
+        ));
+    }
+
+    let (_, clouds) = cua_byoc::clouds(dir.path(), vec![api.clone()], access);
+
+    api.stage_secret(&Target {
+        provider: "aliyun-ecs".into(),
+        token: Some("LTAI_TEST_AK:secret123".into()),
+        ..Default::default()
+    });
+    let conn = Connection {
+        provider: "aliyun-ecs".into(),
+        region: "cn-beijing".into(),
+        ..Default::default()
+    };
+
+    let c7_spec = ProvisionSpec {
+        family: "windows".into(),
+        runtime: "native".into(),
+        disk_gb: 100,
+        cloud_image_id: Some("m-win-c7-only".into()),
+        ..Default::default()
+    };
+
+    // Real create falls back to `ecs.c7.xlarge` (`WINDOWS_INSTANCE_TYPE`), never `ecs.e-c1m2.large`.
+    let prep = api.prepare_provision(&conn, &c7_spec).await.unwrap();
+    assert_eq!(
+        prep.sizing.as_ref().and_then(|s| s.machine_type.as_deref()),
+        Some("ecs.c7.xlarge")
+    );
+
+    // 1. Per-create preflight_provision mirrors the Windows `ecs.c7.xlarge` fallback.
+    s.lock().unwrap().calls.clear();
+    let preflight_ok = api.preflight_provision(&conn, &c7_spec).await;
+    assert!(preflight_ok.ok(), "{:?}", preflight_ok.checks);
+    {
+        let f = s.lock().unwrap();
+        let run = f.calls_for("RunInstances").pop().unwrap();
+        assert_eq!(run.params.get("DryRun").map(String::as_str), Some("true"));
+        assert_eq!(
+            run.params.get("ImageId").map(String::as_str),
+            Some("m-win-c7-only")
+        );
+        assert_eq!(
+            run.params.get("InstanceType").map(String::as_str),
+            Some("ecs.c7.xlarge")
+        );
+        assert!(f.instances.is_empty());
+    }
+
+    // An image supporting only the Linux 2c4g type must fail closed against `ecs.c7.xlarge`.
+    let bad_spec = ProvisionSpec {
+        cloud_image_id: Some("m-win-linux-sku-only".into()),
+        ..c7_spec
+    };
+    let preflight_bad = api.preflight_provision(&conn, &bad_spec).await;
+    assert!(!preflight_bad.ok(), "{:?}", preflight_bad.checks);
+    let perm = preflight_bad
+        .checks
+        .iter()
+        .find(|c| c.name == "permissions")
+        .unwrap();
+    assert!(
+        !perm.ok
+            && perm.detail.contains("InvalidParameter.NotMatch")
+            && perm.detail.contains("ecs.c7.xlarge"),
+        "{perm:?}"
+    );
+
+    // 2. Connection-level `clouds.test` with `windows_image_id` also falls back to `ecs.c7.xlarge`
+    //    rather than substituting Linux 2vCPU/4GiB (`ecs.e-c1m2.large`).
+    s.lock().unwrap().calls.clear();
+    let test_ok = clouds
+        .test(&Target {
+            provider: "aliyun-ecs".into(),
+            region: Some("cn-beijing".into()),
+            token: Some("LTAI_TEST_AK:secret123".into()),
+            windows_image_id: Some("m-win-c7-only".into()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert!(test_ok.ok, "{:?}", test_ok.checks);
+    {
+        let f = s.lock().unwrap();
+        let run = f.calls_for("RunInstances").pop().unwrap();
+        assert_eq!(
+            run.params.get("InstanceType").map(String::as_str),
+            Some("ecs.c7.xlarge")
+        );
+        assert_eq!(
+            run.params.get("ImageId").map(String::as_str),
+            Some("m-win-c7-only")
+        );
+        assert!(f.instances.is_empty());
+    }
+
+    let test_bad = clouds
+        .test(&Target {
+            provider: "aliyun-ecs".into(),
+            region: Some("cn-beijing".into()),
+            token: Some("LTAI_TEST_AK:secret123".into()),
+            windows_image_id: Some("m-win-linux-sku-only".into()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert!(!test_bad.ok, "{:?}", test_bad.checks);
+    let perm = test_bad
+        .checks
+        .iter()
+        .find(|c| c.name == "permissions")
+        .unwrap();
+    assert!(
+        !perm.ok
+            && perm.detail.contains("InvalidParameter.NotMatch")
+            && perm.detail.contains("ecs.c7.xlarge"),
+        "{perm:?}"
+    );
 }

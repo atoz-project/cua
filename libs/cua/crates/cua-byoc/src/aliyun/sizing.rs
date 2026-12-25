@@ -582,84 +582,9 @@ pub(crate) async fn lookup_instance_type(
     Ok((vcpus, memory_mb, est_usd_per_hour))
 }
 
-pub(crate) async fn resolve_dynamic_instance_type_for_spec(
-    api: &AliyunEcs,
-    conn: &Connection,
-    region: &str,
-    spec: &ProvisionSpec,
-) -> ResolvedInstanceSelection {
-    let profile_hint = api.profile_hint(conn);
-    let target_zone = if let Some(vsw_id) = conn
-        .vswitch_id
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        api.call_ok(
-            &api.vpc_endpoint(region),
-            "GET",
-            "DescribeVSwitches",
-            VPC_API_VERSION,
-            &[
-                ("RegionId".into(), region.to_string()),
-                ("VSwitchId".into(), vsw_id.to_string()),
-            ],
-            profile_hint,
-        )
-        .await
-        .ok()
-        .and_then(|resp| {
-            resp["VSwitches"]["VSwitch"]
-                .as_array()
-                .and_then(|a| a.first())
-                .and_then(|vsw| vsw["ZoneId"].as_str())
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_string)
-        })
-    } else {
-        None
-    };
-
+fn default_instance_selection(spec: &ProvisionSpec) -> ResolvedInstanceSelection {
     let (target_vcpus, target_mem_gib) = target_compute_for(spec);
     let target_mem_mb = u64::from(target_mem_gib) * 1024;
-
-    for mem_filter in [Some(target_mem_gib), None] {
-        let Ok(cands) = query_available_instance_types(
-            api,
-            conn,
-            region,
-            Some(target_vcpus),
-            mem_filter,
-            target_zone.as_deref(),
-        )
-        .await
-        else {
-            break;
-        };
-        if cands.is_empty() {
-            continue;
-        }
-        let ids: Vec<String> = cands.iter().map(|(id, _)| id.clone()).collect();
-        let meta_map = describe_instance_types_batch(api, conn, region, &ids).await;
-        if let Some((picked, meta, zones)) = select_best_dynamic_candidate(
-            &spec.family,
-            target_vcpus,
-            target_mem_mb,
-            conn.max_size,
-            &cands,
-            &meta_map,
-        ) {
-            return ResolvedInstanceSelection {
-                instance_type: picked,
-                vcpus: meta.vcpus,
-                memory_mb: meta.memory_mb,
-                usd_per_hour: meta.usd_per_hour,
-                stock_zones: zones,
-            };
-        }
-    }
-
     let fallback = default_instance_type_for(&spec.family).to_string();
     let (vcpus, memory_mb, usd) = ecs_instance_spec(&fallback).unwrap_or_else(|| {
         (
@@ -674,6 +599,105 @@ pub(crate) async fn resolve_dynamic_instance_type_for_spec(
         memory_mb,
         usd_per_hour: usd,
         stock_zones: Vec::new(),
+    }
+}
+
+pub(crate) async fn try_resolve_dynamic_instance_type_for_spec(
+    api: &AliyunEcs,
+    conn: &Connection,
+    region: &str,
+    spec: &ProvisionSpec,
+    target_zone_override: Option<&str>,
+) -> Result<ResolvedInstanceSelection> {
+    let profile_hint = api.profile_hint(conn);
+    let target_zone = match target_zone_override
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(z) => Some(z.to_string()),
+        None => {
+            if let Some(vsw_id) = conn
+                .vswitch_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                api.call_ok(
+                    &api.vpc_endpoint(region),
+                    "GET",
+                    "DescribeVSwitches",
+                    VPC_API_VERSION,
+                    &[
+                        ("RegionId".into(), region.to_string()),
+                        ("VSwitchId".into(), vsw_id.to_string()),
+                    ],
+                    profile_hint,
+                )
+                .await
+                .ok()
+                .and_then(|resp| {
+                    resp["VSwitches"]["VSwitch"]
+                        .as_array()
+                        .and_then(|a| a.first())
+                        .and_then(|vsw| vsw["ZoneId"].as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string)
+                })
+            } else {
+                None
+            }
+        }
+    };
+
+    let (target_vcpus, target_mem_gib) = target_compute_for(spec);
+    let target_mem_mb = u64::from(target_mem_gib) * 1024;
+
+    for mem_filter in [Some(target_mem_gib), None] {
+        let cands = query_available_instance_types(
+            api,
+            conn,
+            region,
+            Some(target_vcpus),
+            mem_filter,
+            target_zone.as_deref(),
+        )
+        .await?;
+        if cands.is_empty() {
+            continue;
+        }
+        let ids: Vec<String> = cands.iter().map(|(id, _)| id.clone()).collect();
+        let meta_map = describe_instance_types_batch(api, conn, region, &ids).await;
+        if let Some((picked, meta, zones)) = select_best_dynamic_candidate(
+            &spec.family,
+            target_vcpus,
+            target_mem_mb,
+            conn.max_size,
+            &cands,
+            &meta_map,
+        ) {
+            return Ok(ResolvedInstanceSelection {
+                instance_type: picked,
+                vcpus: meta.vcpus,
+                memory_mb: meta.memory_mb,
+                usd_per_hour: meta.usd_per_hour,
+                stock_zones: zones,
+            });
+        }
+    }
+
+    Ok(default_instance_selection(spec))
+}
+
+pub(crate) async fn resolve_dynamic_instance_type_for_spec(
+    api: &AliyunEcs,
+    conn: &Connection,
+    region: &str,
+    spec: &ProvisionSpec,
+) -> ResolvedInstanceSelection {
+    match try_resolve_dynamic_instance_type_for_spec(api, conn, region, spec, None).await {
+        Ok(sel) => sel,
+        Err(_) => default_instance_selection(spec),
     }
 }
 

@@ -6,24 +6,21 @@
 //! offerings, official & configured Cloud Image IDs, existing VPC/VSwitch
 //! validity, and RAM permissions without creating resources.
 
-use std::collections::BTreeMap;
-
 use super::AliyunEcs;
 use super::client::{
     ApiBody, ECS_API_VERSION, STS_API_VERSION, VPC_API_VERSION, api_error_code_message,
     map_api_error, validate_region,
 };
-use super::existing_vpc;
+use super::existing_vpc::{self, ExistingVpcInfo};
 use super::image;
 use super::net;
 use super::sizing::{
-    InstanceTypeMeta, LINUX_INSTANCE_TYPE, WINDOWS_INSTANCE_TYPE, default_instance_type_for,
-    describe_instance_types_batch, ecs_instance_spec, is_excluded_instance_family,
-    lookup_instance_type, query_available_instance_types, select_best_dynamic_candidate,
-    system_disk_for, target_compute_for, validate_disk_gb,
+    default_instance_type_for, lookup_instance_type, query_available_instance_types,
+    system_disk_for, target_compute_for, try_resolve_dynamic_instance_type_for_spec,
+    validate_disk_gb,
 };
 use crate::api::Tested;
-use crate::model::{Connection, MaxSize, ProvisionSpec, tag};
+use crate::model::{Connection, ProvisionSpec, tag};
 
 async fn check_credentials_and_region(
     api: &AliyunEcs,
@@ -115,19 +112,28 @@ async fn check_credentials_and_region(
     }
 }
 
+fn format_scope(region: &str, target_zone: Option<&str>) -> String {
+    match target_zone {
+        Some(zone) => format!("{region} (zone {zone})"),
+        None => region.to_string(),
+    }
+}
+
 async fn validate_explicit_instance_type(
     api: &AliyunEcs,
     conn: &Connection,
     region: &str,
+    target_zone: Option<&str>,
     available_types: &[String],
     custom_type: &str,
     t: &mut Tested,
 ) -> Option<String> {
+    let scope = format_scope(region, target_zone);
     if !available_types.iter().any(|x| x == custom_type) {
         t.check(
             "machine",
             false,
-            format!("instance type {custom_type:?} is not available for PostPaid ECS in {region}"),
+            format!("instance type {custom_type:?} is not available for PostPaid ECS in {scope}"),
         );
         return None;
     }
@@ -155,7 +161,7 @@ async fn validate_explicit_instance_type(
         "machine",
         true,
         format!(
-            "{} instance types in {region}; configured {custom_type} ({vcpus} vCPU, {} GB, ~${usd:.3}/h)",
+            "{} instance types in {scope}; configured {custom_type} ({vcpus} vCPU, {} GB, ~${usd:.3}/h)",
             available_types.len(),
             mem_mb.div_ceil(1024),
         ),
@@ -163,58 +169,12 @@ async fn validate_explicit_instance_type(
     Some(custom_type.to_string())
 }
 
-#[allow(clippy::too_many_arguments)]
-fn pick_dynamic_baseline(
-    family: &str,
-    target_vcpus: u32,
-    target_mem_mb: u64,
-    default_fallback: &str,
-    max_size: Option<MaxSize>,
-    available_types: &[String],
-    cands: &[(String, Vec<String>)],
-    meta_map: &BTreeMap<String, InstanceTypeMeta>,
-) -> (String, f64) {
-    if let Some((id, meta, _)) = select_best_dynamic_candidate(
-        family,
-        target_vcpus,
-        target_mem_mb,
-        max_size,
-        cands,
-        meta_map,
-    ) {
-        return (id, meta.usd_per_hour);
-    }
-    if family == "windows"
-        && let Some((id, meta, _)) =
-            select_best_dynamic_candidate("linux", 2, 4096, max_size, cands, meta_map)
-    {
-        return (id, meta.usd_per_hour);
-    }
-    if let Some(first) = available_types
-        .iter()
-        .find(|id| !is_excluded_instance_family(id, None, None))
-        .or_else(|| available_types.first())
-    {
-        let u = meta_map
-            .get(first)
-            .map(|m| m.usd_per_hour)
-            .or_else(|| ecs_instance_spec(first).map(|(_, _, u)| u))
-            .unwrap_or(0.043);
-        (first.clone(), u)
-    } else {
-        let u = ecs_instance_spec(default_fallback)
-            .map(|(_, _, u)| u)
-            .unwrap_or(0.043);
-        (default_fallback.to_string(), u)
-    }
-}
-
-async fn check_existing_vpc<'a>(
+async fn check_existing_vpc(
     api: &AliyunEcs,
-    conn: &'a Connection,
+    conn: &Connection,
     region: &str,
     t: &mut Tested,
-) -> Option<Option<(&'a str, &'a str)>> {
+) -> Option<Option<ExistingVpcInfo>> {
     let existing_vpc_pair = conn.vpc_id.as_deref().zip(conn.vswitch_id.as_deref());
     if let Some((vpc_id, vswitch_id)) = existing_vpc_pair {
         let profile_hint = api.profile_hint(conn);
@@ -234,14 +194,16 @@ async fn check_existing_vpc<'a>(
                         }
                     ),
                 );
+                Some(Some(info))
             }
             Err(e) => {
                 t.check("vpc", false, e.to_string());
-                return None;
+                None
             }
         }
+    } else {
+        Some(None)
     }
-    Some(existing_vpc_pair)
 }
 
 async fn check_permissions_and_dry_run(
@@ -542,28 +504,45 @@ pub(crate) async fn run_preflight_test(api: &AliyunEcs, conn: &Connection) -> Te
         return t;
     }
 
-    let available_types: Vec<String> =
-        match query_available_instance_types(api, conn, &conn.region, None, None, None).await {
-            Ok(available) => {
-                let list: Vec<String> = available.into_iter().map(|(id, _)| id).collect();
-                if list.is_empty() {
-                    t.check(
-                        "machine",
-                        false,
-                        format!(
-                            "no PostPaid ECS instance types available in {}",
-                            conn.region
-                        ),
-                    );
-                    return t;
-                }
-                list
-            }
-            Err(e) => {
-                t.check("machine", false, e.to_string());
+    let Some(existing_vpc_info) = check_existing_vpc(api, conn, &conn.region, &mut t).await else {
+        return t;
+    };
+    let target_zone = existing_vpc_info
+        .as_ref()
+        .map(|info| info.zone_id.as_str())
+        .filter(|z| !z.is_empty());
+    let existing_vpc_pair = existing_vpc_info
+        .as_ref()
+        .map(|info| (info.vpc_id.as_str(), info.vswitch_id.as_str()));
+
+    let available_types: Vec<String> = match query_available_instance_types(
+        api,
+        conn,
+        &conn.region,
+        None,
+        None,
+        target_zone,
+    )
+    .await
+    {
+        Ok(available) => {
+            let list: Vec<String> = available.into_iter().map(|(id, _)| id).collect();
+            if list.is_empty() {
+                let scope = format_scope(&conn.region, target_zone);
+                t.check(
+                    "machine",
+                    false,
+                    format!("no PostPaid ECS instance types available in {scope}"),
+                );
                 return t;
             }
-        };
+            list
+        }
+        Err(e) => {
+            t.check("machine", false, e.to_string());
+            return t;
+        }
+    };
 
     let windows_only = conn.windows_image_id.is_some() && conn.linux_image_id.is_none();
     let (linux_type, windows_type) = if let Some(ref custom_type) = conn.instance_type {
@@ -571,6 +550,7 @@ pub(crate) async fn run_preflight_test(api: &AliyunEcs, conn: &Connection) -> Te
             api,
             conn,
             &conn.region,
+            target_zone,
             &available_types,
             custom_type,
             &mut t,
@@ -581,70 +561,88 @@ pub(crate) async fn run_preflight_test(api: &AliyunEcs, conn: &Connection) -> Te
         };
         (validated.clone(), validated)
     } else {
-        let meta_map =
-            describe_instance_types_batch(api, conn, &conn.region, &available_types).await;
-        let cands: Vec<(String, Vec<String>)> = available_types
-            .iter()
-            .cloned()
-            .map(|id| (id, Vec::new()))
-            .collect();
+        let scope = format_scope(&conn.region, target_zone);
+        let linux_spec = ProvisionSpec {
+            family: "linux".into(),
+            ..Default::default()
+        };
+        let windows_spec = ProvisionSpec {
+            family: "windows".into(),
+            ..Default::default()
+        };
         if windows_only {
-            let (picked, est_usd) = pick_dynamic_baseline(
-                "windows",
-                4,
-                8192,
-                WINDOWS_INSTANCE_TYPE,
-                conn.max_size,
-                &available_types,
-                &cands,
-                &meta_map,
-            );
-            t.check(
-                "machine",
-                true,
-                format!(
-                    "{} instance types in {}; baseline {picked} (~${est_usd:.3}/h)",
-                    available_types.len(),
-                    conn.region,
-                ),
-            );
-            (picked.clone(), picked)
-        } else {
-            let (picked_linux, est_usd) = pick_dynamic_baseline(
-                "linux",
-                2,
-                4096,
-                LINUX_INSTANCE_TYPE,
-                conn.max_size,
-                &available_types,
-                &cands,
-                &meta_map,
-            );
-            t.check(
-                "machine",
-                true,
-                format!(
-                    "{} instance types in {}; baseline {picked_linux} (~${est_usd:.3}/h)",
-                    available_types.len(),
-                    conn.region,
-                ),
-            );
-            let picked_windows = if conn.windows_image_id.is_some() {
-                pick_dynamic_baseline(
-                    "windows",
-                    4,
-                    8192,
-                    WINDOWS_INSTANCE_TYPE,
-                    conn.max_size,
-                    &available_types,
-                    &cands,
-                    &meta_map,
-                )
-                .0
-            } else {
-                picked_linux.clone()
+            let sel = match try_resolve_dynamic_instance_type_for_spec(
+                api,
+                conn,
+                &conn.region,
+                &windows_spec,
+                target_zone,
+            )
+            .await
+            {
+                Ok(s) => s,
+                Err(e) => {
+                    t.check("machine", false, e.to_string());
+                    return t;
+                }
             };
-            (picked_linux, picked_windows)
+            t.check(
+                "machine",
+                true,
+                format!(
+                    "{} instance types in {scope}; baseline {} (~${:.3}/h)",
+                    available_types.len(),
+                    sel.instance_type,
+                    sel.usd_per_hour,
+                ),
+            );
+            (sel.instance_type.clone(), sel.instance_type)
+        } else {
+            let lin_sel = match try_resolve_dynamic_instance_type_for_spec(
+                api,
+                conn,
+                &conn.region,
+                &linux_spec,
+                target_zone,
+            )
+            .await
+            {
+                Ok(s) => s,
+                Err(e) => {
+                    t.check("machine", false, e.to_string());
+                    return t;
+                }
+            };
+            t.check(
+                "machine",
+                true,
+                format!(
+                    "{} instance types in {scope}; baseline {} (~${:.3}/h)",
+                    available_types.len(),
+                    lin_sel.instance_type,
+                    lin_sel.usd_per_hour,
+                ),
+            );
+            let win_type = if conn.windows_image_id.is_some() {
+                match try_resolve_dynamic_instance_type_for_spec(
+                    api,
+                    conn,
+                    &conn.region,
+                    &windows_spec,
+                    target_zone,
+                )
+                .await
+                {
+                    Ok(s) => s.instance_type,
+                    Err(e) => {
+                        t.check("machine", false, e.to_string());
+                        return t;
+                    }
+                }
+            } else {
+                lin_sel.instance_type.clone()
+            };
+            (lin_sel.instance_type, win_type)
         }
     };
 
@@ -669,13 +667,7 @@ pub(crate) async fn run_preflight_test(api: &AliyunEcs, conn: &Connection) -> Te
                 return t;
             }
         }
-    }
-
-    let Some(existing_vpc_pair) = check_existing_vpc(api, conn, &conn.region, &mut t).await else {
-        return t;
-    };
-
-    if has_custom_images {
+    } else {
         let mut custom_images_ok = true;
         if let Some(ref win_id) = conn.windows_image_id {
             match image::validate_image_id(api, conn, &conn.region, win_id, "windows").await {
@@ -797,26 +789,17 @@ pub(crate) async fn run_preflight_for_spec(
         }
     };
 
-    let available_types: Vec<String> =
-        match query_available_instance_types(api, &effective_conn, &region, None, None, None).await
-        {
-            Ok(available) => {
-                let list: Vec<String> = available.into_iter().map(|(id, _)| id).collect();
-                if list.is_empty() {
-                    t.check(
-                        "machine",
-                        false,
-                        format!("no PostPaid ECS instance types available in {region}"),
-                    );
-                    return t;
-                }
-                list
-            }
-            Err(e) => {
-                t.check("machine", false, e.to_string());
-                return t;
-            }
-        };
+    let Some(existing_vpc_info) = check_existing_vpc(api, &effective_conn, &region, &mut t).await
+    else {
+        return t;
+    };
+    let target_zone = existing_vpc_info
+        .as_ref()
+        .map(|info| info.zone_id.as_str())
+        .filter(|z| !z.is_empty());
+    let existing_vpc_pair = existing_vpc_info
+        .as_ref()
+        .map(|info| (info.vpc_id.as_str(), info.vswitch_id.as_str()));
 
     let spec_explicit = spec.machine_type.trim();
     let explicit_type = if spec.machine_type_explicit {
@@ -842,10 +825,39 @@ pub(crate) async fn run_preflight_for_spec(
     };
 
     let target_type = if let Some(ref custom_type) = explicit_type {
+        let available_types: Vec<String> = match query_available_instance_types(
+            api,
+            &effective_conn,
+            &region,
+            None,
+            None,
+            target_zone,
+        )
+        .await
+        {
+            Ok(available) => {
+                let list: Vec<String> = available.into_iter().map(|(id, _)| id).collect();
+                if list.is_empty() {
+                    let scope = format_scope(&region, target_zone);
+                    t.check(
+                        "machine",
+                        false,
+                        format!("no PostPaid ECS instance types available in {scope}"),
+                    );
+                    return t;
+                }
+                list
+            }
+            Err(e) => {
+                t.check("machine", false, e.to_string());
+                return t;
+            }
+        };
         let Some(validated) = validate_explicit_instance_type(
             api,
             &effective_conn,
             &region,
+            target_zone,
             &available_types,
             custom_type,
             &mut t,
@@ -871,57 +883,49 @@ pub(crate) async fn run_preflight_for_spec(
             );
             return t;
         }
-        let meta_map =
-            describe_instance_types_batch(api, &effective_conn, &region, &available_types).await;
-        let cands: Vec<(String, Vec<String>)> = available_types
-            .iter()
-            .cloned()
-            .map(|id| (id, Vec::new()))
-            .collect();
-        let (picked, est_usd) = if let Some((id, meta, _)) = select_best_dynamic_candidate(
-            &spec.family,
-            target_vcpus,
-            target_mem_mb,
-            effective_conn.max_size,
-            &cands,
-            &meta_map,
-        ) {
-            (id, meta.usd_per_hour)
-        } else if let Some(max) = effective_conn.max_size {
+        let sel = match try_resolve_dynamic_instance_type_for_spec(
+            api,
+            &effective_conn,
+            &region,
+            spec,
+            target_zone,
+        )
+        .await
+        {
+            Ok(s) => s,
+            Err(e) => {
+                t.check("machine", false, e.to_string());
+                return t;
+            }
+        };
+        if let Some(max) = effective_conn.max_size
+            && !max.fits(sel.vcpus, sel.memory_mb)
+        {
             t.check(
                 "machine",
                 false,
                 format!(
-                    "no available PostPaid ECS instance type in {region} fits --max-size {max}"
+                    "instance type {:?} ({} vCPU, {} GB) exceeds --max-size {max}",
+                    sel.instance_type,
+                    sel.vcpus,
+                    sel.memory_mb.div_ceil(1024)
                 ),
             );
             return t;
-        } else {
-            pick_dynamic_baseline(
-                &spec.family,
-                target_vcpus,
-                target_mem_mb,
-                default_instance_type_for(&spec.family),
-                None,
-                &available_types,
-                &cands,
-                &meta_map,
-            )
-        };
+        }
+        let scope = format_scope(&region, target_zone);
         t.check(
             "machine",
             true,
             format!(
-                "{} instance types in {region}; baseline {picked} (~${est_usd:.3}/h)",
-                available_types.len(),
+                "selected {} in {scope} ({} vCPU, {} GB, ~${:.3}/h)",
+                sel.instance_type,
+                sel.vcpus,
+                sel.memory_mb.div_ceil(1024),
+                sel.usd_per_hour,
             ),
         );
-        picked
-    };
-
-    let Some(existing_vpc_pair) = check_existing_vpc(api, &effective_conn, &region, &mut t).await
-    else {
-        return t;
+        sel.instance_type
     };
 
     let mut normalized_spec = spec.clone();
