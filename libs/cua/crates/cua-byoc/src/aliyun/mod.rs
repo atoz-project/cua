@@ -237,7 +237,15 @@ impl AliyunEcs {
             .instance_type
     }
 
-    fn validate_family_runtime(spec: &ProvisionSpec) -> Result<()> {
+    /// Runs read-only preflight (`DryRun=true`, zero allocation) for a specific
+    /// [`ProvisionSpec`], validating the exact image and instance type the
+    /// create will use (including per-create `cloud_image_id` and
+    /// `machine_type` overrides).
+    pub async fn preflight_provision(&self, conn: &Connection, spec: &ProvisionSpec) -> Tested {
+        preflight::run_preflight_for_spec(self, conn, spec).await
+    }
+
+    pub(crate) fn validate_family_runtime(spec: &ProvisionSpec) -> Result<()> {
         match spec.family.as_str() {
             "windows" => {
                 if !spec.runtime.is_empty() && spec.runtime != "native" {
@@ -519,7 +527,13 @@ impl CloudApi for AliyunEcs {
             )
         };
 
-        let resolved_image = image::resolve_image_id(self, &effective_conn, spec).await?;
+        let resolved_image = image::resolve_image_id_for_instance_type(
+            self,
+            &effective_conn,
+            spec,
+            Some(&instance_type),
+        )
+        .await?;
 
         Ok(PreparedProvision {
             sizing: Some(ResolvedSizing {

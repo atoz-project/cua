@@ -95,6 +95,19 @@ fn parse_size_and_owner(img: &Value, default_owner: Option<&str>) -> (Option<u32
     (size_gb, owner_alias)
 }
 
+fn is_gpu_linux(img: &Value) -> bool {
+    ["ImageId", "ImageName", "OSName", "OSNameEn", "Description"]
+        .into_iter()
+        .filter_map(|k| img[k].as_str())
+        .any(|raw| {
+            let lower = raw.to_ascii_lowercase();
+            lower.contains("with_gpu_driver")
+                || lower.contains("gpu_driver")
+                || lower.contains("nvidia")
+                || lower.contains("cuda")
+        })
+}
+
 pub(crate) fn pick_official_image(arr: &[Value], is_windows: bool) -> Option<&Value> {
     arr.iter()
         .filter(|img| {
@@ -119,16 +132,20 @@ pub(crate) fn pick_official_image(arr: &[Value], is_windows: bool) -> Option<&Va
                 let ea = is_windows && is_en_image(a);
                 let eb = is_windows && is_en_image(b);
                 ea.cmp(&eb).then_with(|| {
-                    a["CreationTime"]
-                        .as_str()
-                        .unwrap_or("")
-                        .cmp(b["CreationTime"].as_str().unwrap_or(""))
-                        .then_with(|| {
-                            a["ImageId"]
-                                .as_str()
-                                .unwrap_or("")
-                                .cmp(b["ImageId"].as_str().unwrap_or(""))
-                        })
+                    let ga = !is_windows && !is_gpu_linux(a);
+                    let gb = !is_windows && !is_gpu_linux(b);
+                    ga.cmp(&gb).then_with(|| {
+                        a["CreationTime"]
+                            .as_str()
+                            .unwrap_or("")
+                            .cmp(b["CreationTime"].as_str().unwrap_or(""))
+                            .then_with(|| {
+                                a["ImageId"]
+                                    .as_str()
+                                    .unwrap_or("")
+                                    .cmp(b["ImageId"].as_str().unwrap_or(""))
+                            })
+                    })
                 })
             })
         })
@@ -216,9 +233,23 @@ pub(crate) async fn resolve_official_image(
     region: &str,
     target_os: &str,
 ) -> Result<ResolvedCloudImage> {
+    resolve_official_image_for_instance_type(api, conn, region, target_os, None).await
+}
+
+/// Looks up the newest available official Alibaba Cloud system image for `target_os`,
+/// optionally filtered server-side by `InstanceType` (`ActionType=CreateEcs`) so
+/// ECS returns only images compatible with the target instance type.
+pub(crate) async fn resolve_official_image_for_instance_type(
+    api: &AliyunEcs,
+    conn: &Connection,
+    region: &str,
+    target_os: &str,
+    instance_type: Option<&str>,
+) -> Result<ResolvedCloudImage> {
     let profile_hint = api.profile_hint(conn);
     let ecs = api.ecs_endpoint(region);
     let is_windows = target_os.eq_ignore_ascii_case("windows");
+    let instance_type_filter = instance_type.map(str::trim).filter(|s| !s.is_empty());
 
     let query_images = |image_name: Option<&'static str>| {
         let mut params = vec![
@@ -234,6 +265,10 @@ pub(crate) async fn resolve_official_image(
         ];
         if let Some(pat) = image_name {
             params.push(("ImageName".into(), pat.into()));
+        }
+        if let Some(it) = instance_type_filter {
+            params.push(("InstanceType".into(), it.to_string()));
+            params.push(("ActionType".into(), "CreateEcs".into()));
         }
         let ecs = ecs.clone();
         async move {
@@ -267,14 +302,19 @@ pub(crate) async fn resolve_official_image(
     };
 
     let Some(img) = chosen_val else {
-        return Err(Error::Cloud(format!(
-            "aliyun-ecs: no official {} system image found in region {region}",
-            if is_windows {
-                "Windows Server"
-            } else {
-                "Ubuntu 24.04"
-            },
-        )));
+        let os_label = if is_windows {
+            "Windows Server"
+        } else {
+            "Ubuntu 24.04"
+        };
+        return Err(Error::Cloud(match instance_type_filter {
+            Some(it) => format!(
+                "aliyun-ecs: no official {os_label} system image supporting {it} found in region {region}"
+            ),
+            None => {
+                format!("aliyun-ecs: no official {os_label} system image found in region {region}")
+            }
+        }));
     };
     let image_id = img["ImageId"]
         .as_str()
@@ -299,6 +339,25 @@ pub(crate) async fn resolve_image_id(
     api: &AliyunEcs,
     conn: &Connection,
     spec: &ProvisionSpec,
+) -> Result<ResolvedCloudImage> {
+    let instance_type_hint = (!spec.machine_type.trim().is_empty())
+        .then_some(spec.machine_type.trim())
+        .or_else(|| {
+            conn.instance_type
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        });
+    resolve_image_id_for_instance_type(api, conn, spec, instance_type_hint).await
+}
+
+/// Resolves Cloud Image ID in precedence order within `spec.region_or(conn)`,
+/// forwarding `instance_type` to official-image discovery when falling back.
+pub(crate) async fn resolve_image_id_for_instance_type(
+    api: &AliyunEcs,
+    conn: &Connection,
+    spec: &ProvisionSpec,
+    instance_type: Option<&str>,
 ) -> Result<ResolvedCloudImage> {
     let region = spec.region_or(conn);
     let target_os = if spec.family == "windows" {
@@ -326,7 +385,8 @@ pub(crate) async fn resolve_image_id(
             img.source = "connection-default";
             img
         } else {
-            resolve_official_image(api, conn, region, target_os).await?
+            resolve_official_image_for_instance_type(api, conn, region, target_os, instance_type)
+                .await?
         }
     };
     let requested_or_default = if spec.disk_gb > 0 {
@@ -431,5 +491,41 @@ mod tests {
 
         let only_core = vec![images[0].clone(), images[1].clone()];
         assert!(pick_official_image(&only_core, true).is_none());
+    }
+
+    #[test]
+    fn pick_official_linux_image_prefers_standard_over_newer_gpu_cuda_image() {
+        let images = vec![
+            serde_json::json!({
+                "ImageId": "ubuntu_24_04_x64_20G_alibase_20250101.vhd",
+                "ImageName": "ubuntu_24_04_x64_20G_alibase_20250101.vhd",
+                "Status": "Available",
+                "CreationTime": "2025-01-01T00:00:00Z"
+            }),
+            serde_json::json!({
+                "ImageId": "ubuntu_24_04_x64_20G_alibase_20260901.vhd",
+                "ImageName": "ubuntu_24_04_x64_20G_alibase_20260901.vhd",
+                "Status": "Available",
+                "CreationTime": "2026-09-01T00:00:00Z"
+            }),
+            serde_json::json!({
+                "ImageId": "ubuntu_24_04_x64_100G_with_gpu_driver_and_cuda_alibase_20261113.vhd",
+                "ImageName": "ubuntu_24_04_x64_100G_with_gpu_driver_and_cuda_alibase_20261113.vhd",
+                "Status": "Available",
+                "CreationTime": "2026-11-13T00:00:00Z"
+            }),
+        ];
+        let picked = pick_official_image(&images, false).unwrap();
+        assert_eq!(
+            picked["ImageId"].as_str(),
+            Some("ubuntu_24_04_x64_20G_alibase_20260901.vhd")
+        );
+
+        let only_gpu = vec![images[2].clone()];
+        let picked_gpu = pick_official_image(&only_gpu, false).unwrap();
+        assert_eq!(
+            picked_gpu["ImageId"].as_str(),
+            Some("ubuntu_24_04_x64_100G_with_gpu_driver_and_cuda_alibase_20261113.vhd")
+        );
     }
 }

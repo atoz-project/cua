@@ -281,9 +281,18 @@ pub struct FakeImage {
     pub region_id: String,
     pub creation_time: String,
     pub size_gb: u32,
+    /// Optional allowlist of ECS instance types supported by this image.
+    /// `None` means all instance types are supported.
+    pub supported_instance_types: Option<Vec<String>>,
 }
 
 impl FakeImage {
+    pub fn supports_instance_type(&self, instance_type: &str) -> bool {
+        self.supported_instance_types
+            .as_ref()
+            .is_none_or(|allowed| allowed.iter().any(|t| t == instance_type))
+    }
+
     pub fn to_api_json(&self) -> Value {
         let mut item = json!({
             "ImageId": self.image_id,
@@ -327,6 +336,7 @@ pub struct FakeAliyun {
     pub instance_type_details: BTreeMap<String, Value>,
     pub instance_types_page_size: Option<usize>,
     pub ignore_instance_types_filter: bool,
+    pub ignore_describe_images_instance_type: bool,
     pub available_zones_override: Option<Vec<Value>>,
     pub images: Vec<FakeImage>,
     pub vpcs: BTreeMap<String, FakeVpc>,
@@ -419,6 +429,7 @@ impl Default for FakeAliyun {
             region_id: String::new(),
             creation_time: created.into(),
             size_gb: size,
+            supported_instance_types: None,
         })
         .collect();
         let instance_types = [
@@ -447,6 +458,7 @@ impl Default for FakeAliyun {
             instance_type_details: BTreeMap::new(),
             instance_types_page_size: None,
             ignore_instance_types_filter: false,
+            ignore_describe_images_instance_type: false,
             available_zones_override: None,
             images,
             vpcs: BTreeMap::new(),
