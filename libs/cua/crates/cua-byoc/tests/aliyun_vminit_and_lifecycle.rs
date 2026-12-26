@@ -5593,3 +5593,54 @@ async fn r6_relay_provenance_queue_local_binding_and_persistence_recovery() {
         }
     }
 }
+#[tokio::test]
+async fn failed_create_reports_allocated_origin_and_initializing_rollback_converges() {
+    let _env_lock = ENV_LOCK.lock().await;
+    let _env = EnvGuard::clear();
+    let fix = ForbiddenDeleteFixture::start().await;
+    {
+        let mut f = fix.s.lock().unwrap();
+        f.forbidden_actions.remove("ecs:DeleteInstance");
+        f.on_run_instance = None;
+        f.boot_fail = Some(BootFailMode::StopImmediately);
+        f.delete_instance_error = Some((
+            400,
+            "IncorrectInstanceStatus.Initializing".into(),
+            "instance is initializing".into(),
+        ));
+    }
+
+    let mut opts = windows_options("allocated-origin");
+    opts.ready_timeout = Duration::from_millis(80);
+    let err = fix.sbx.create(opts).await.unwrap_err();
+    let store = cua_byoc::Store::new(fix.home.path());
+    let record = store
+        .resources()
+        .unwrap()
+        .into_iter()
+        .find(|r| r.sandbox == "aliyun-ecs:allocated-origin")
+        .expect("exact allocated ID must remain recorded for cleanup");
+    assert!(!record.id.is_empty());
+    assert_eq!(record.state, "failed");
+    assert_eq!(record.region, "cn-hangzhou");
+    let message = err.to_string();
+    assert!(
+        message.contains(&format!("instance {}", record.id))
+            && message.contains("cn-hangzhou")
+            && message.contains("123456789012"),
+        "create error must expose exact ID and origin: {message}"
+    );
+    assert!(fix.s.lock().unwrap().instances.contains_key(&record.id));
+
+    {
+        let mut f = fix.s.lock().unwrap();
+        f.delete_instance_error = None;
+        f.instances.get_mut(&record.id).unwrap().status = "Running".into();
+    }
+    fix.clouds()
+        .sweep(Some("aliyun-ecs"), false, false)
+        .await
+        .unwrap();
+    assert!(!fix.s.lock().unwrap().instances.contains_key(&record.id));
+    assert!(!store.resources().unwrap().iter().any(|r| r.id == record.id));
+}

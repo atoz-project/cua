@@ -90,16 +90,51 @@ pub(crate) fn runtime() -> &'static tokio::runtime::Runtime {
     })
 }
 
+struct AbortOnDrop(tokio::task::AbortHandle);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
 /// Runs `fut` on the SDK runtime and awaits it from any executor.
 pub(crate) async fn run<T, F>(fut: F) -> crate::Result<T>
 where
     T: Send + 'static,
     F: Future<Output = crate::Result<T>> + Send + 'static,
 {
-    runtime()
-        .spawn(fut)
-        .await
+    let task = runtime().spawn(fut);
+    let _abort = AbortOnDrop(task.abort_handle());
+    task.await
         .map_err(|e| CuaError::Internal(format!("SDK task failed: {e}")))?
+}
+#[cfg(test)]
+mod run_tests {
+    #[tokio::test]
+    async fn dropping_run_aborts_spawned_future() {
+        struct DropSignal(Option<tokio::sync::oneshot::Sender<()>>);
+        impl Drop for DropSignal {
+            fn drop(&mut self) {
+                let _ = self.0.take().unwrap().send(());
+            }
+        }
+
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+        let (dropped_tx, dropped_rx) = tokio::sync::oneshot::channel();
+        let outer = tokio::spawn(super::run(async move {
+            let _drop = DropSignal(Some(dropped_tx));
+            let _ = started_tx.send(());
+            std::future::pending::<crate::Result<()>>().await
+        }));
+        started_rx.await.unwrap();
+        outer.abort();
+        assert!(outer.await.unwrap_err().is_cancelled());
+        tokio::time::timeout(std::time::Duration::from_secs(1), dropped_rx)
+            .await
+            .expect("dropping the exported future must abort its spawned operation")
+            .unwrap();
+    }
 }
 
 /// A not-found message as [`CuaError::NotFound`] carries it: its display

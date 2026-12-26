@@ -542,6 +542,14 @@ fn with_evidence(e: Error, evidence: Option<String>) -> Error {
         other => other,
     }
 }
+fn with_allocation_origin(e: Error, origin: &str) -> Error {
+    match e {
+        Error::InvalidArgument(m) => Error::InvalidArgument(format!("{m}\n{origin}")),
+        Error::Timeout(m) => Error::Timeout(format!("{m}\n{origin}")),
+        Error::Cloud(m) => Error::Cloud(format!("{m}\n{origin}")),
+        other => other,
+    }
+}
 
 pub(crate) fn is_dead(state: &str) -> bool {
     matches!(
@@ -1062,7 +1070,14 @@ impl cua_sandbox_core::Provider for CloudSandboxes {
             secrets.extend(owned_secrets.iter().map(String::as_str));
             let evidence = self.keep_boot_log(&conn, &all[0], &secrets).await;
             self.rollback(&conn, &owner, &all[..1], &machine).await;
-            return Err(with_evidence(e, evidence));
+            let origin = format!(
+                "allocated {} instance {} in region {} (account {})",
+                self.api.name(),
+                rec.id,
+                rec.region,
+                conn.account
+            );
+            return Err(with_allocation_origin(with_evidence(e, evidence), &origin));
         }
         rec.state = "running".into();
         self.store.record(rec.clone()).map_err(Self::io)?;
@@ -1329,5 +1344,25 @@ mod tests {
         assert_eq!(status_of("stopped"), Status::Suspended);
         assert_eq!(status_of("gone"), Status::Unknown("gone".into()));
         assert!(is_dead("terminated") && !is_dead("pending"));
+    }
+    #[test]
+    fn allocation_origin_preserves_error_category_and_sources() {
+        let err = with_allocation_origin(
+            Error::InvalidArgument("bad relay URL".into()),
+            "allocated aliyun-ecs instance i-test in region cn-hangzhou (account acct)",
+        );
+        assert!(
+            matches!(&err, Error::InvalidArgument(m) if m.contains("bad relay URL") && m.contains("instance i-test")),
+            "{err:?}"
+        );
+
+        let err = with_allocation_origin(
+            Error::Io(std::io::Error::other("disk failed")),
+            "allocated origin",
+        );
+        assert!(
+            matches!(&err, Error::Io(e) if e.to_string() == "disk failed"),
+            "{err:?}"
+        );
     }
 }
