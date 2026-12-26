@@ -74,9 +74,9 @@ pub enum MetadataFetch {
     /// Network, timeout, 5xx, 429, or truncated-read failure safe to retry within budget.
     TransientError(String),
     /// IMDSv2 delivery channel is unavailable or unsupported on this endpoint
-    /// (e.g., HTTP 403/404/405 on token PUT or redirect). Stops early IMDS
-    /// retries without downgrading to IMDSv1 and without poisoning independent
-    /// delivery channels such as Vminit stdin.
+    /// (e.g., HTTP 403/404/405 on token PUT, redirect, or framed empty/invalid token).
+    /// Stops early IMDS retries without downgrading to IMDSv1 and without poisoning
+    /// independent delivery channels such as Vminit stdin.
     ChannelUnavailable(String),
     /// Non-retryable invalid payload from the endpoint (e.g. oversized or non-UTF-8 body).
     PermanentError(String),
@@ -154,15 +154,33 @@ impl AliyunImdsClient {
         };
         match resp.status {
             200 => {
-                let tok = String::from_utf8(resp.body)
-                    .map_err(|_| MetadataFetch::TransientError("imds_token_non_utf8".into()))?;
+                let body_was_empty = resp.body.is_empty();
+                let tok = String::from_utf8(resp.body).map_err(|_| {
+                    if resp.body_framed {
+                        MetadataFetch::ChannelUnavailable("imds_token_non_utf8".into())
+                    } else {
+                        MetadataFetch::TransientError("imds_token_non_utf8".into())
+                    }
+                })?;
                 let tok = tok.trim().to_string();
-                if tok.is_empty() || tok.chars().any(|c| c.is_control()) {
-                    return Err(MetadataFetch::TransientError("imds_token_invalid".into()));
+                if tok.is_empty() {
+                    if !resp.body_framed && body_was_empty {
+                        return Err(MetadataFetch::TransientError("imds_token_empty".into()));
+                    }
+                    return Err(MetadataFetch::ChannelUnavailable("imds_token_empty".into()));
+                }
+                if tok.chars().any(|c| c.is_control()) {
+                    return Err(MetadataFetch::ChannelUnavailable(
+                        "imds_token_invalid".into(),
+                    ));
                 }
                 self.cached_token = Some(tok.clone());
                 Ok(tok)
             }
+            300..=399 => Err(MetadataFetch::ChannelUnavailable(format!(
+                "imds_redirect_forbidden_http_{}",
+                resp.status
+            ))),
             429 | 500..=599 => Err(MetadataFetch::TransientError(format!(
                 "imds_token_http_{}",
                 resp.status
@@ -274,6 +292,7 @@ impl MetadataSource for AliyunImdsClient {
 struct HttpResponse {
     status: u16,
     body: Vec<u8>,
+    body_framed: bool,
 }
 
 enum HttpErr {
@@ -347,7 +366,11 @@ fn read_http_response<R: Read>(reader: &mut R, max_body: usize) -> Result<HttpRe
 
     if chunked {
         let body = read_chunked_body(reader, &mut rest, max_body)?;
-        return Ok(HttpResponse { status, body });
+        return Ok(HttpResponse {
+            status,
+            body,
+            body_framed: true,
+        });
     }
 
     if let Some(len) = content_length {
@@ -364,7 +387,11 @@ fn read_http_response<R: Read>(reader: &mut R, max_body: usize) -> Result<HttpRe
             rest.extend_from_slice(&buf[..n]);
         }
         rest.truncate(len);
-        return Ok(HttpResponse { status, body: rest });
+        return Ok(HttpResponse {
+            status,
+            body: rest,
+            body_framed: true,
+        });
     }
 
     // No Content-Length and not chunked: read until EOF (Connection: close), bounded.
@@ -380,7 +407,11 @@ fn read_http_response<R: Read>(reader: &mut R, max_body: usize) -> Result<HttpRe
         }
         rest.extend_from_slice(&buf[..n]);
     }
-    Ok(HttpResponse { status, body: rest })
+    Ok(HttpResponse {
+        status,
+        body: rest,
+        body_framed: false,
+    })
 }
 
 fn find_header_end(buf: &[u8]) -> Option<usize> {

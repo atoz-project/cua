@@ -1350,8 +1350,9 @@ fn fetch_and_parse_metadata(
                 }
             }
             MetadataFetch::ChannelUnavailable(reason) => {
-                // Delivery channel unavailable (e.g. IMDSv2 403/404/405): do NOT downgrade
-                // to IMDSv1 and do NOT write sticky Rejected so Vminit stdin can take over.
+                // Delivery channel unavailable (e.g. IMDSv2 403/404/405, redirect, or
+                // framed empty/invalid token): do NOT downgrade to IMDSv1 and do NOT
+                // write sticky Rejected so Vminit stdin can take over.
                 ctx.log(
                     "imds_channel_unavailable",
                     &[("attempts", &attempts.to_string()), ("reason", &reason)],
