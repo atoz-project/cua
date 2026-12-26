@@ -2900,8 +2900,9 @@ async fn windows_direct_vm_static_mode_and_failed_boot_redaction_rollback() {
     {
         let relay = relay.clone();
         let mock_url = mock_spacesd.url();
+        let cloud = Arc::downgrade(&s);
         let mut f = s.lock().unwrap();
-        f.on_run_instance = Some(Arc::new(move |_id, params| {
+        f.on_run_instance = Some(Arc::new(move |id, params| {
             let mut mid = None;
             for i in 1..=10 {
                 if params.get(&format!("Tag.{i}.Key")).map(String::as_str)
@@ -2913,8 +2914,37 @@ async fn windows_direct_vm_static_mode_and_failed_boot_redaction_rollback() {
             if let Some(mid) = mid {
                 let ud = decode_b64_str(params.get("UserData").unwrap());
                 let env_tok = decode_ps_put(&ud, "env-token").unwrap();
-                relay.tunnel(&mid, &mock_url);
-                relay.set_static_online(&mid, true, Some(&env_tok));
+                // ECS can briefly report Stopped between Pending and Starting.
+                // Keep the relay offline until the metadata lookup and the first
+                // liveness check have both received that status.
+                let cloud = cloud.upgrade().unwrap();
+                let id = id.to_owned();
+                let start = {
+                    let mut f = cloud.lock().unwrap();
+                    f.instances.get_mut(&id).unwrap().status = "Stopped".into();
+                    f.calls.len()
+                };
+                let relay = relay.clone();
+                let mock_url = mock_url.clone();
+                tokio::spawn(async move {
+                    loop {
+                        {
+                            let mut f = cloud.lock().unwrap();
+                            if f.calls[start..]
+                                .iter()
+                                .filter(|c| c.action == "DescribeInstances")
+                                .count()
+                                >= 2
+                            {
+                                f.instances.get_mut(&id).unwrap().status = "Running".into();
+                                break;
+                            }
+                        }
+                        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                    }
+                    relay.tunnel(&mid, &mock_url);
+                    relay.set_static_online(&mid, true, Some(&env_tok));
+                });
             }
         }));
     }
@@ -2923,7 +2953,10 @@ async fn windows_direct_vm_static_mode_and_failed_boot_redaction_rollback() {
     o.contrib = Some("aliyun-ecs".into());
     o.name = Some("win-static-1".into());
     o.os = "windows".into();
-    let sb = sandboxes.create(o).await.unwrap();
+    let sb = tokio::time::timeout(std::time::Duration::from_secs(15), sandboxes.create(o))
+        .await
+        .expect("transient Stopped should allow authenticated readiness")
+        .unwrap();
     let run_call = {
         let f = s.lock().unwrap();
         f.calls
@@ -3039,7 +3072,10 @@ async fn windows_direct_vm_static_mode_and_failed_boot_redaction_rollback() {
     o_fail.contrib = Some("aliyun-ecs".into());
     o_fail.name = Some("win-boot-fail".into());
     o_fail.os = "windows".into();
-    let err = sandboxes.create(o_fail).await.unwrap_err();
+    let err = tokio::time::timeout(std::time::Duration::from_secs(30), sandboxes.create(o_fail))
+        .await
+        .expect("persistent Stopped must still trigger rollback")
+        .unwrap_err();
     let _ = fail_rx.try_recv();
     let pw = captured_pw.lock().unwrap().clone().unwrap();
     assert!(

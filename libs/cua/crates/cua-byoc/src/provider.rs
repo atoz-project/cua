@@ -338,17 +338,35 @@ impl CloudSandboxes {
         i
     }
 
-    /// A check the wait runs between polls: fails at once when the machine
-    /// is gone or stopped.
-    async fn alive(&self, conn: &Connection, r: &Resource) -> Result<()> {
-        match self.api.describe(conn, r).await {
-            Ok(Some((state, _))) if is_dead(&state) => Err(Error::Cloud(format!(
+    /// A newly allocated Aliyun Windows instance can report Stopped between
+    /// Pending and Starting. Only its first static-relay check can defer that
+    /// verdict. The relay must still answer an authenticated probe.
+    async fn alive(
+        &self,
+        conn: &Connection,
+        r: &Resource,
+        first_boot_check: Option<tokio::time::Instant>,
+    ) -> Result<()> {
+        match (self.api.describe(conn, r).await, first_boot_check) {
+            (Ok(Some((state, _))), Some(started)) if state == "stopped" => {
+                tracing::info!(
+                    stage = "alive_deferred",
+                    provider = self.api.name(),
+                    machine = %r.machine,
+                    resource = %r.id,
+                    state = "stopped",
+                    elapsed_ms = started.elapsed().as_millis() as u64,
+                    "deferring transient stopped state on first liveness check"
+                );
+                Ok(())
+            }
+            (Ok(Some((state, _))), _) if is_dead(&state) => Err(Error::Cloud(format!(
                 "{}: {} {} is {state} before its sandbox came online (its boot log is saved before cleanup)",
                 self.api.name(),
                 r.resource_type,
                 r.id
             ))),
-            Ok(None) => Err(Error::Cloud(format!(
+            (Ok(None), _) => Err(Error::Cloud(format!(
                 "{}: {} {} is gone before its sandbox came online",
                 self.api.name(),
                 r.resource_type,
@@ -1041,6 +1059,11 @@ impl cua_sandbox_core::Provider for CloudSandboxes {
             all.push(r);
         }
         let budget = spec.timeout.max(ONLINE_WAIT);
+        let mut first_boot_check = (self.api.name() == "aliyun-ecs"
+            && family == "windows"
+            && conn.is_static_relay()
+            && rec.resource_type == "instance")
+            .then(tokio::time::Instant::now);
         let joined = conn_relay
             .wait_online(
                 self.store.home().as_deref(),
@@ -1048,7 +1071,7 @@ impl cua_sandbox_core::Provider for CloudSandboxes {
                 &machine,
                 static_env_token.as_deref(),
                 budget,
-                || self.alive(&conn, &rec),
+                || self.alive(&conn, &rec, first_boot_check.take()),
             )
             .await;
         if let Err(e) = joined {
@@ -1321,7 +1344,7 @@ impl cua_sandbox_core::Provider for CloudSandboxes {
                     &rec.machine,
                     None,
                     ONLINE_WAIT,
-                    || self.alive(&conn, &rec),
+                    || self.alive(&conn, &rec, None),
                 )
                 .await?;
         }
