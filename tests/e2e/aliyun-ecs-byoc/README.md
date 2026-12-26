@@ -46,3 +46,31 @@ python3 tests/e2e/aliyun-ecs-byoc/run.py --lanes hermetic --tier 1 --strict
 # Opt-in live Alibaba Cloud ECS smoke test + post-teardown leak check
 python3 tests/e2e/aliyun-ecs-byoc/run.py --lanes live --profile oauth --region cn-hangzhou
 ```
+
+## Comparing Windows cold starts
+
+A live comparison incurs ECS charges. Use a separate temporary Cua home for each
+build and the same region, zone, instance type, image, disk size, network and
+Static Relay. Use a fresh VM for each measurement. Keep the test relay token
+on stdin when connecting the cloud. Set a finite TTL as a cleanup backstop.
+
+1. Build each revision with `cargo build --locked -p cua-cli --features byoc --bin cua`
+   from `libs/cua`. Use the resulting binary with `--embedded` so an existing
+   daemon cannot run a different revision.
+2. After connecting, time `sb create windows --on aliyun-ecs --runtime native`
+   with a unique name. Keep connection setup and the first `sb exec` outside
+   the timer. Record the revision, elapsed time and the UTC times of
+   `resource_recorded`, `resource_created` and `resource_confirmed` from
+   `<cua home>/cloud/audit.jsonl` for this instance.
+3. Use `sb exec` to verify that Explorer and `cua-spacesd` share the expected
+   interactive session and user. On a prewarmed image, check for exactly one
+   System event 6005 since launch and the reuse and preinstalled binary markers
+   in `C:\ProgramData\cua\logs\boot.log`. Event 6005 marks the event log service
+   starting. It does not timestamp the first probe.
+4. Remove the named sandbox and disconnect the isolated test connection with
+   `--delete`. Query ECS for instances and security groups tagged with the
+   test home's `cua-owner` to verify cleanup, including on failure.
+
+Compare guest and client durations separately to avoid clock skew. Report the
+sample count and the number of WTS attempts. First-probe hits do not exercise
+the retry interval. One pair of launches cannot establish a typical speedup.

@@ -306,28 +306,30 @@ fn build_payloads(boot: &WindowsVmBoot<'_>) -> UserDataPayloads {
 
 fn push_preamble(s: &mut String, boot: &WindowsVmBoot<'_>, p: &UserDataPayloads) {
     s.push_str(&format!(
-        "$provider = {prov}\n\
+        "$bw = [Diagnostics.Stopwatch]::StartNew()\n\
+         $provider = {prov}\n\
          $u = {user}\n\
          $sd = 'C:\\ProgramData\\cua\\spacesd'\n\
-         $sys = Join-Path $sd 'sys'\n\
-         $dd = Join-Path $sd 'data'\n\
+         $sys = \"$sd\\sys\"\n\
+         $dd = \"$sd\\data\"\n\
          $ld = 'C:\\ProgramData\\cua\\logs'\n\
-         $bd = Join-Path $env:ProgramFiles 'Cua\\spacesd'\n\
-         $stg = Join-Path $env:TEMP ('cua-stg-' + [Guid]::NewGuid().ToString('N'))\n\
-         New-Item -ItemType Directory -Force -Path $sd,$sys,$dd,$ld,$bd,$stg | Out-Null\n\
+         $bd = \"$env:ProgramFiles\\Cua\\spacesd\"\n\
+         $stg = \"$env:TEMP\\cua-stg-$([Guid]::NewGuid().ToString('N'))\"\n\
+         New-Item -ItemType Directory -Force -Path $sd,$sys,$dd,$ld,$bd,$stg >$null\n\
          function Log([string]$m) {{\n\
-         \x20 $ln = \"[cua-win-boot] $((Get-Date).ToUniversalTime().ToString('o')) $m\"\n\
-         \x20 Add-Content -LiteralPath (Join-Path $ld 'boot.log') -Value $ln -Encoding UTF8\n\
+         \x20 $ln = \"[cua-win-boot] $((Get-Date).ToUniversalTime().ToString('o')) +$($bw.ElapsedMilliseconds)ms $m\"\n\
+         \x20 try {{ Add-Content \"$ld\\boot.log\" $ln -Encoding UTF8 }} catch {{}}\n\
          \x20 Write-Output $ln\n\
          }}\n\
-         function Dec([string]$b) {{ [Convert]::FromBase64String($b) }}\n\
-         function Put([string]$p,[string]$b) {{ [IO.File]::WriteAllBytes($p,(Dec $b)) }}\n\
-         function PutT([string]$p,[string]$t) {{ [IO.File]::WriteAllText($p,$t) }}\n\
-         function Act([string]$f) {{ New-ScheduledTaskAction -Execute 'powershell.exe' -Argument \"-NoProfile -NonInteractive -ExecutionPolicy Bypass -WindowStyle Hidden -File `\"$f`\"\" }}\n\
+         Log 'userdata start'\n\
+         function Dec($b) {{ [Convert]::FromBase64String($b) }}\n\
+         function Put($p,$b) {{ [IO.File]::WriteAllBytes($p,(Dec $b)) }}\n\
+         function PutT($p,$t) {{ [IO.File]::WriteAllText($p,$t) }}\n\
+         function Act($f) {{ New-ScheduledTaskAction -Execute 'powershell.exe' -Argument \"-NoProfile -NonInteractive -ExecutionPolicy Bypass -WindowStyle Hidden -File `\"$f`\"\" }}\n\
          function ExpPids([int]$s) {{ $eps = [Diagnostics.Process]::GetProcessesByName('explorer'); try {{ return @($eps | Where-Object {{ $_.SessionId -eq $s }} | ForEach-Object {{ $_.Id }}) }} finally {{ $eps | ForEach-Object {{ $_.Dispose() }} }} }}\n\
          function Chk {{ if ($LASTEXITCODE -ne 0) {{ throw \"icacls failed: $LASTEXITCODE\" }} }}\n\
-         function Lock([string]$t) {{ & icacls.exe $t /inheritance:r /grant:r '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-544:(OI)(CI)F' /T | Out-Null; Chk }}\n\
-         function Fetch([string]$u,[string]$o) {{ for ($i=1; $i -le 5; $i++) {{ try {{ Invoke-WebRequest -UseBasicParsing -Uri $u -OutFile $o; return }} catch {{ if ($i -eq 5) {{ throw }}; Start-Sleep -Seconds ($i*5) }} }} }}\n\
+         function Lock($t) {{ & icacls.exe $t /inheritance:r /grant:r '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-544:(OI)(CI)F' /T >$null; Chk }}\n\
+         function Fetch($u,$o) {{ for ($i=1; $i -le 5; $i++) {{ try {{ Invoke-WebRequest -UseBasicParsing -Uri $u -OutFile $o; return }} catch {{ if ($i -eq 5) {{ throw }}; Start-Sleep ($i*5) }} }} }}\n\
          $pwPlain = [Text.Encoding]::UTF8.GetString((Dec {pw}))\n",
         prov = ps_single_quote(boot.provider),
         user = ps_single_quote(&p.desktop_user),
@@ -355,9 +357,9 @@ fn push_stage_lockdown(s: &mut String) {
 /// compiles as `SYSTEM`.
 fn push_user_grant(s: &mut String) {
     s.push_str(
-        "& icacls.exe $sd /grant:r \"$u`:(OI)(CI)M\" /T | Out-Null\n\
+        "& icacls.exe $sd /grant:r \"$u`:(OI)(CI)M\" /T >$null\n\
          Chk\n\
-         & icacls.exe $sys /remove:g \"$u\" /T | Out-Null\n\
+         & icacls.exe $sys /remove:g \"$u\" /T >$null\n\
          Chk\n\
          Lock $sys\n",
     );
@@ -370,25 +372,35 @@ fn push_user_grant(s: &mut String) {
 /// Alibaba Cloud `vminit` runs `UserData` in Session 0 while a pre-warmed
 /// image's Session 1 Winlogon AutoLogon is still launching `userinit.exe` ->
 /// `explorer.exe`, so one probe loses that race and the fallback would
-/// overwrite the pre-warmed `Winlogon` contract and force a reboot. When the
-/// image already auto-logs on a real user, poll until the desktop settles
-/// (15 attempts, 3 s apart); images without a pre-warmed AutoLogon probe once
-/// immediately and pay no extra latency. Each attempt has its own `try/catch`,
-/// so one transient failure costs one attempt instead of the whole poll, and
-/// `explorer.exe` is enumerated through .NET rather than WMI, which is often
-/// still starting when `vminit` runs.
+/// overwrite the pre-warmed `Winlogon` contract and force a reboot. Both
+/// pre-warmed and bare images probe immediately; only images whose `Winlogon`
+/// contract already auto-logs on a real user retry inside a `Stopwatch`-bounded
+/// 42 s settle window with sleeps capped at 500 ms (and bounded by remaining
+/// time so one last probe runs at the boundary, exiting immediately on
+/// success). Bare images probe once and pay no extra delay. Each attempt has
+/// its own `try/catch`, so one transient failure costs one attempt instead of
+/// the whole poll, and `explorer.exe` is enumerated through .NET rather than
+/// WMI, which is often still starting when `vminit` runs.
+///
+/// See `libs/cua/crates/cua-byoc/docs/windows-launch-timing.md` for reading the
+/// `boot.log` timing markers alongside client tracing output.
 fn push_session_discovery(s: &mut String) {
     s.push_str(&format!(
         "PutT (Join-Path $sys 'wts.cs') @'\n{wts}\n'@\n\
          $reuseUser = $null\n\
          try {{\n\
+         \x20 $t0 = $bw.ElapsedMilliseconds\n\
          \x20 Add-Type -Path (Join-Path $sys 'wts.cs') -ErrorAction Stop\n\
-         \x20 $wln = Get-ItemProperty 'HKLM:\\SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\Winlogon' -ErrorAction SilentlyContinue\n\
+         \x20 Log \"wts compiled elapsed_ms=$($bw.ElapsedMilliseconds-$t0)\"\n\
+         \x20 $wln = Get-ItemProperty 'HKLM:\\SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\Winlogon' -EA SilentlyContinue\n\
          \x20 $dun = $wln.DefaultUserName\n\
-         \x20 $tries = 1\n\
-         \x20 if ($wln.AutoAdminLogon -eq '1' -and $dun -and $dun -ine 'defaultuser0') {{ $tries = 15 }}\n\
-         \x20 for ($t = 1; $t -le $tries -and -not $reuseUser; $t++) {{\n\
-         \x20   if ($t -gt 1) {{ Start-Sleep 3 }}\n\
+         \x20 $settleMs = 0\n\
+         \x20 if ($wln.AutoAdminLogon -eq '1' -and $dun -and $dun -ine 'defaultuser0') {{ $settleMs = 42000 }}\n\
+         \x20 $sw = [Diagnostics.Stopwatch]::StartNew()\n\
+         \x20 $tries = 0\n\
+         \x20 Log \"session probe start settle_ms=$settleMs\"\n\
+         \x20 while ($true) {{\n\
+         \x20   $tries++\n\
          \x20   try {{\n\
          \x20     foreach ($s in [CuaWts]::Ids(0)) {{\n\
          \x20       $un = [CuaWts]::User([int]$s)\n\
@@ -396,9 +408,14 @@ fn push_session_discovery(s: &mut String) {
          \x20       $ep = ExpPids $s | Select-Object -First 1\n\
          \x20       if ($ep -and [CuaWts]::HasGroup($ep,'S-1-5-32-544')) {{ $reuseUser = $un; break }}\n\
          \x20     }}\n\
-         \x20   }} catch {{ Log ('session probe attempt failed: ' + $_.Exception.Message) }}\n\
+         \x20   }} catch {{ Log 'session probe attempt failed' }}\n\
+         \x20   if ($reuseUser -or $settleMs -le 0) {{ break }}\n\
+         \x20   $rem = $settleMs - $sw.ElapsedMilliseconds\n\
+         \x20   if ($rem -le 0) {{ break }}\n\
+         \x20   Start-Sleep -Milliseconds ([Math]::Min(500,[int]$rem))\n\
          \x20 }}\n\
-         }} catch {{ Log ('WTS probe failed: ' + $_.Exception.Message) }}\n",
+         \x20 Log \"session probe done outcome=$(if($reuseUser){{'reuse'}}else{{'fallback'}}) attempts=$tries elapsed_ms=$($sw.ElapsedMilliseconds)\"\n\
+         }} catch {{ Log 'WTS probe failed' }}\n",
         wts = wts_cs(),
     ));
 }
@@ -473,11 +490,11 @@ fn push_spacesd_install(s: &mut String, p: &UserDataPayloads) {
     let dl_url_redacted = cua_sandbox_core::byoc::redact_url(&p.dl_url);
     s.push_str(&format!(
         "  $exe = $null\n\
-         \x20 foreach ($cand in @((Join-Path $bd 'cua-spacesd.exe'), (Join-Path $env:LOCALAPPDATA 'cua\\spacesd\\cua-spacesd.exe'))) {{\n\
+         \x20 foreach ($cand in \"$bd\\cua-spacesd.exe\",\"$env:LOCALAPPDATA\\cua\\spacesd\\cua-spacesd.exe\") {{\n\
          \x20   if (Test-Path -LiteralPath $cand) {{ $exe = $cand; break }}\n\
          \x20 }}\n\
          \x20 if (-not $exe) {{\n\
-         \x20   $cmd = Get-Command cua-spacesd.exe -ErrorAction SilentlyContinue | Select-Object -First 1\n\
+         \x20   $cmd = Get-Command cua-spacesd.exe -EA SilentlyContinue | Select-Object -First 1\n\
          \x20   if ($cmd) {{ $exe = $cmd.Source }}\n\
          \x20 }}\n\
          \x20 if (-not $exe) {{\n\
@@ -485,18 +502,18 @@ fn push_spacesd_install(s: &mut String, p: &UserDataPayloads) {
          \x20   $wantSha = {want_sha}\n\
          \x20   Log ('downloading cua-spacesd.exe from ' + {dl_url_redacted})\n\
          \x20   [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12\n\
-         \x20   $dlTmp = Join-Path $stg 'cua-spacesd.exe'\n\
+         \x20   $dlTmp = \"$stg\\cua-spacesd.exe\"\n\
          \x20   Fetch $dlUrl $dlTmp\n\
          \x20   if (-not $wantSha) {{\n\
-         \x20     $sumTmp = Join-Path $stg 'cua-spacesd.exe.sha256'\n\
+         \x20     $sumTmp = \"$stg\\cua-spacesd.exe.sha256\"\n\
          \x20     Fetch \"$dlUrl.sha256\" $sumTmp\n\
-         \x20     $wantSha = (((Get-Content -Raw -LiteralPath $sumTmp).Trim() -split '\\s+')[0]).ToLowerInvariant()\n\
+         \x20     $wantSha = (([IO.File]::ReadAllText($sumTmp).Trim() -split '\\s+')[0]).ToLowerInvariant()\n\
          \x20   }}\n\
          \x20   if ($wantSha -notmatch '^[0-9a-f]{{64}}$') {{ throw 'invalid sha256 checksum format' }}\n\
          \x20   $gotSha = (Get-FileHash -Algorithm SHA256 -LiteralPath $dlTmp).Hash.ToLowerInvariant()\n\
          \x20   if ($gotSha -ne $wantSha) {{ throw \"SHA-256 mismatch: expected $wantSha got $gotSha\" }}\n\
-         \x20   $exe = Join-Path $bd 'cua-spacesd.exe'\n\
-         \x20   Move-Item -LiteralPath $dlTmp -Destination $exe -Force\n\
+         \x20   $exe = \"$bd\\cua-spacesd.exe\"\n\
+         \x20   Move-Item -LiteralPath $dlTmp $exe -Force\n\
          \x20 }} else {{ Log \"using pre-installed $exe\" }}\n\
          \x20 [IO.File]::WriteAllBytes((Join-Path $sd 'bin-path'), [Text.Encoding]::UTF8.GetBytes($exe))\n",
         dl_url_b64 = ps_single_quote(&dl_url_b64),
@@ -509,24 +526,20 @@ fn push_autologon_and_desktop_policy(s: &mut String) {
     s.push_str(
         "  if (-not $reuseUser) {\n\
          \x20 $wl = 'HKLM:\\SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\Winlogon'\n\
-         \x20 Set-ItemProperty -Path $wl -Name 'AutoAdminLogon' -Value '1' -Type String\n\
-         \x20 Set-ItemProperty -Path $wl -Name 'DefaultUserName' -Value $u -Type String\n\
-         \x20 Set-ItemProperty -Path $wl -Name 'DefaultDomainName' -Value $env:COMPUTERNAME -Type String\n\
-         \x20 Set-ItemProperty -Path $wl -Name 'DefaultPassword' -Value $pwPlain -Type String\n\
-         \x20 Set-ItemProperty -Path $wl -Name 'ForceAutoLogon' -Value '1' -Type String\n\
+         \x20 foreach ($kv in @(@('AutoAdminLogon','1'),@('DefaultUserName',$u),@('DefaultDomainName',$env:COMPUTERNAME),@('DefaultPassword',$pwPlain),@('ForceAutoLogon','1'))) { Set-ItemProperty $wl $kv[0] $kv[1] -Type String }\n\
          \x20 Set-ItemProperty -Path $wl -Name 'AutoLogonCount' -Value 1 -Type DWord\n\
          \x20 }\n\
          \x20 $sp = 'HKLM:\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Policies\\System'\n\
          \x20 if (-not (Test-Path -LiteralPath $sp)) { New-Item -Path $sp -Force | Out-Null }\n\
-         \x20 Set-ItemProperty -Path $sp -Name 'DisableLockWorkstation' -Value 1 -Type DWord\n\
+         \x20 Set-ItemProperty $sp DisableLockWorkstation 1 -Type DWord\n\
          \x20 $pp = 'HKLM:\\SOFTWARE\\Policies\\Microsoft\\Windows\\Personalization'\n\
          \x20 if (-not (Test-Path -LiteralPath $pp)) { New-Item -Path $pp -Force | Out-Null }\n\
-         \x20 Set-ItemProperty -Path $pp -Name 'NoLockScreen' -Value 1 -Type DWord\n\
-         \x20 Set-ItemProperty -Path 'HKCU:\\Control Panel\\Desktop' -Name 'ScreenSaveActive' -Value '0' -Type String -ErrorAction SilentlyContinue\n\
-         \x20 & reg.exe add 'HKU\\.DEFAULT\\Control Panel\\Desktop' /v ScreenSaveActive /t REG_SZ /d 0 /f | Out-Null\n\
-         \x20 & powercfg.exe /change standby-timeout-ac 0 | Out-Null\n\
-         \x20 & powercfg.exe /change monitor-timeout-ac 0 | Out-Null\n\
-         \x20 & powercfg.exe /change hibernate-timeout-ac 0 | Out-Null\n",
+         \x20 Set-ItemProperty $pp NoLockScreen 1 -Type DWord\n\
+         \x20 Set-ItemProperty 'HKCU:\\Control Panel\\Desktop' ScreenSaveActive '0' -Type String -EA SilentlyContinue\n\
+         \x20 & reg.exe add 'HKU\\.DEFAULT\\Control Panel\\Desktop' /v ScreenSaveActive /t REG_SZ /d 0 /f >$null\n\
+         \x20 & powercfg.exe /change standby-timeout-ac 0 >$null\n\
+         \x20 & powercfg.exe /change monitor-timeout-ac 0 >$null\n\
+         \x20 & powercfg.exe /change hibernate-timeout-ac 0 >$null\n",
     );
 }
 
@@ -536,35 +549,36 @@ fn push_scheduled_tasks_and_handoff(
     p: &UserDataPayloads,
 ) {
     s.push_str(
-        "  $act = Act (Join-Path $sd 'launch-spacesd.ps1')\n\
+        "  $act = Act \"$sd\\launch-spacesd.ps1\"\n\
          \x20 $trg = New-ScheduledTaskTrigger -AtLogOn -User $u\n\
          \x20 $prn = New-ScheduledTaskPrincipal -UserId $u -LogonType Interactive -RunLevel Highest\n\
          \x20 $set = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -StartWhenAvailable -ExecutionTimeLimit ([TimeSpan]::Zero) -RestartCount 999 -RestartInterval (New-TimeSpan -Minutes 1) -MultipleInstances IgnoreNew\n\
-         \x20 Register-ScheduledTask -TaskName 'cua-spacesd' -Action $act -Trigger $trg -Principal $prn -Settings $set -Force | Out-Null\n\
+         \x20 Register-ScheduledTask -TaskName 'cua-spacesd' -Action $act -Trigger $trg -Principal $prn -Settings $set -Force >$null\n\
+         \x20 $lsm = 'Microsoft-Windows-TerminalServices-LocalSessionManager/Operational'\n\
          \x20 $tc = Get-CimClass -ClassName MSFT_TaskEventTrigger -Namespace 'Root/Microsoft/Windows/TaskScheduler'\n\
          \x20 $et = New-CimInstance -CimClass $tc -ClientOnly\n\
          \x20 $et.Enabled = $true\n\
-         \x20 $et.Subscription = \"<QueryList><Query Id='0' Path='Microsoft-Windows-TerminalServices-LocalSessionManager/Operational'><Select Path='Microsoft-Windows-TerminalServices-LocalSessionManager/Operational'>*[System[(EventID=24)]]</Select></Query></QueryList>\"\n\
-         \x20 $tAct = Act (Join-Path $sys 'tscon-recover.ps1')\n\
+         \x20 $et.Subscription = \"<QueryList><Query Id='0' Path='$lsm'><Select Path='$lsm'>*[System[(EventID=24)]]</Select></Query></QueryList>\"\n\
+         \x20 $tAct = Act \"$sys\\tscon-recover.ps1\"\n\
          \x20 $tPrn = New-ScheduledTaskPrincipal -UserId 'NT AUTHORITY\\SYSTEM' -LogonType ServiceAccount -RunLevel Highest\n\
          \x20 $tSet = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit (New-TimeSpan -Minutes 5) -MultipleInstances Queue\n\
-         \x20 Register-ScheduledTask -TaskName 'cua-tscon-recover' -Action $tAct -Trigger $et -Principal $tPrn -Settings $tSet -Force | Out-Null\n",
+         \x20 Register-ScheduledTask -TaskName 'cua-tscon-recover' -Action $tAct -Trigger $et -Principal $tPrn -Settings $tSet -Force >$null\n",
     );
     if p.has_expire {
         s.push_str(&format!(
             "  PutT 'C:\\ProgramData\\cua\\expires' '{expires}'\n\
              \x20 PutT (Join-Path $sys 'expire-check.ps1') @'\n{exp_script}'@\n\
-             \x20 $eAct = Act (Join-Path $sys 'expire-check.ps1')\n\
+             \x20 $eAct = Act \"$sys\\expire-check.ps1\"\n\
              \x20 $eTrg = New-ScheduledTaskTrigger -AtStartup\n\
              \x20 $eTrg.Repetition = (New-ScheduledTaskTrigger -Once -At (Get-Date) -RepetitionInterval (New-TimeSpan -Minutes 2) -RepetitionDuration (New-TimeSpan -Days 3650)).Repetition\n\
-             \x20 Register-ScheduledTask -TaskName 'cua-expire' -Action $eAct -Trigger $eTrg -Principal $tPrn -Settings $set -Force | Out-Null\n",
+             \x20 Register-ScheduledTask -TaskName 'cua-expire' -Action $eAct -Trigger $eTrg -Principal $tPrn -Settings $set -Force >$null\n",
             expires = boot.expires,
             exp_script = build_expire_ps(),
         ));
     }
     let session_ttl_shutdown = if boot.ttl_secs > 0 {
         let clamped = boot.ttl_secs.clamp(1, MAX_SHUTDOWN_TIMEOUT_SECS);
-        format!("    & shutdown.exe /s /t {clamped} /f /c 'cua: sandbox TTL reached' | Out-Null\n")
+        format!("    & shutdown.exe /s /t {clamped} /f /c 'cua: sandbox TTL reached' >$null\n")
     } else {
         String::new()
     };
@@ -584,7 +598,7 @@ fn push_scheduled_tasks_and_handoff(
          \x20   Start-ScheduledTask -TaskName 'cua-spacesd'\n\
          \x20 }} else {{\n\
          \x20   Log 'scheduling detached reboot after vminit POST_Main archival'\n\
-         \x20   Start-Process -FilePath \"$env:SystemRoot\\System32\\WindowsPowerShell\\v1.0\\powershell.exe\" -ArgumentList '-NoProfile','-NonInteractive','-ExecutionPolicy','Bypass','-File',(Join-Path $sys 'reboot-wait.ps1') -WindowStyle Hidden | Out-Null\n\
+         \x20   Start-Process -FilePath \"$env:SystemRoot\\System32\\WindowsPowerShell\\v1.0\\powershell.exe\" -ArgumentList '-NoProfile','-NonInteractive','-ExecutionPolicy','Bypass','-File',\"$sys\\reboot-wait.ps1\" -WindowStyle Hidden >$null\n\
          \x20 }}\n",
         ttl = session_ttl_shutdown,
     ));
@@ -639,30 +653,34 @@ fn build_launcher_ps(
     has_env_token: bool,
     has_extra_env: bool,
 ) -> String {
-    let mut ps = "$ErrorActionPreference = 'Stop'\n\
-         $sd = 'C:\\ProgramData\\cua\\spacesd'\n\
-         Remove-Item Env:CUA_DRIVER_POLICY_FILE,Env:CUA_DRIVER_SESSION_POLICY_FILE -ErrorAction SilentlyContinue\n\
-         $sid = (Get-Process -Id $PID).SessionId\n\
+    let mut ps = "$ErrorActionPreference='Stop'\n\
+         $sd='C:\\ProgramData\\cua\\spacesd'\n\
+         Remove-Item Env:CUA_DRIVER_POLICY_FILE,Env:CUA_DRIVER_SESSION_POLICY_FILE -EA SilentlyContinue\n\
+         $sid=(Get-Process -Id $PID).SessionId\n\
          if ($sid -lt 1) { throw \"cua-spacesd must run in interactive Session >= 1, got $sid\" }\n\
-         $exe = [IO.File]::ReadAllText((Join-Path $sd 'bin-path'), [Text.Encoding]::UTF8).Trim()\n".to_string();
+         $exe=[IO.File]::ReadAllText((Join-Path $sd 'bin-path'), [Text.Encoding]::UTF8).Trim()\n"
+        .to_string();
     if has_extra_env {
         ps.push_str(
-            "$extra = [IO.File]::ReadAllText((Join-Path $sd 'extra-env.json'), [Text.Encoding]::UTF8) | ConvertFrom-Json\n\
-             foreach ($p in $extra.PSObject.Properties) { [Environment]::SetEnvironmentVariable($p.Name, [string]$p.Value, 'Process') }\n",
+            "$extra=[IO.File]::ReadAllText((Join-Path $sd 'extra-env.json'), [Text.Encoding]::UTF8) | ConvertFrom-Json\n\
+             foreach ($p in $extra.PSObject.Properties) { [Environment]::SetEnvironmentVariable($p.Name,[string]$p.Value,'Process') }\n",
         );
     }
     ps.push_str(&format!(
-        "$cuaArgs = @('join','--relay',{relay},'--relay-token-file',(Join-Path $sd 'relay-token'),'--machine-id',{mid},'--host-policy',(Join-Path $sd 'host-policy.json'),'--data-dir',(Join-Path $sd 'data'))\n",
+        "$cuaArgs=@('join','--relay',{relay},'--relay-token-file',\"$sd\\relay-token\",'--machine-id',{mid},'--host-policy',\"$sd\\host-policy.json\",'--data-dir',\"$sd\\data\")\n",
         relay = ps_single_quote(relay_url),
         mid = ps_single_quote(machine_id),
     ));
     if has_jwks {
-        ps.push_str("$cuaArgs += @('--relay-jwks',(Join-Path $sd 'jwks.json'))\n");
+        ps.push_str("$cuaArgs+=@('--relay-jwks',\"$sd\\jwks.json\")\n");
     }
     if has_env_token {
-        ps.push_str("$cuaArgs += @('--token-file',(Join-Path $sd 'env-token'))\n");
+        ps.push_str("$cuaArgs+=@('--token-file',\"$sd\\env-token\")\n");
     }
-    ps.push_str("& $exe @cuaArgs\n");
+    ps.push_str(
+        "try{Add-Content 'C:\\ProgramData\\cua\\logs\\boot.log' \"[cua-win-boot] $((Get-Date).ToUniversalTime().ToString('o')) task start sid=$sid\" -Encoding UTF8}catch{}\n\
+         & $exe @cuaArgs\n",
+    );
     ps
 }
 
@@ -672,11 +690,8 @@ fn build_launcher_ps(
 fn build_tscon_ps() -> String {
     "$ErrorActionPreference = 'Stop'\n\
      $sid = $null\n\
-     $ev = Get-WinEvent -LogName 'Microsoft-Windows-TerminalServices-LocalSessionManager/Operational' -FilterXPath '*[System[(EventID=24)]]' -MaxEvents 1 -ErrorAction SilentlyContinue\n\
-     if ($ev) {\n\
-     \x20 $xml = [xml]$ev.ToXml()\n\
-     \x20 $sid = $xml.Event.UserData.EventXML.SessionID\n\
-     }\n\
+     $ev = Get-WinEvent -LogName 'Microsoft-Windows-TerminalServices-LocalSessionManager/Operational' -FilterXPath '*[System[(EventID=24)]]' -MaxEvents 1 -EA SilentlyContinue\n\
+     if ($ev) { $sid = ([xml]$ev.ToXml()).Event.UserData.EventXML.SessionID }\n\
      if (-not $sid -or [int]$sid -lt 1) {\n\
      \x20 try {\n\
      \x20   Add-Type -Path (Join-Path $PSScriptRoot 'wts.cs') -ErrorAction Stop\n\
@@ -695,7 +710,7 @@ fn build_reboot_wait_ps() -> String {
      for ($i = 0; $i -lt 120 -and (Test-Path -LiteralPath 'C:\\ProgramData\\aliyun\\vminit\\POST_Main'); $i++) {\n\
      \x20 Start-Sleep -Milliseconds 500\n\
      }\n\
-     & \"$env:SystemRoot\\System32\\shutdown.exe\" /r /t 0 /f /c 'cua: reboot for AutoLogon' | Out-Null\n"
+     & \"$env:SystemRoot\\System32\\shutdown.exe\" /r /t 0 /f /c 'cua: reboot for AutoLogon' >$null\n"
     .into()
 }
 
@@ -703,7 +718,7 @@ fn build_expire_ps() -> String {
     "$ErrorActionPreference = 'Stop'\n\
      $f = 'C:\\ProgramData\\cua\\expires'\n\
      if (-not (Test-Path -LiteralPath $f)) { exit 0 }\n\
-     $exp = [long]((Get-Content -Raw -LiteralPath $f).Trim())\n\
+     $exp = [long]([IO.File]::ReadAllText($f).Trim())\n\
      if ($exp -gt 0 -and [DateTimeOffset]::UtcNow.ToUnixTimeSeconds() -ge $exp) {\n\
      \x20 & shutdown.exe /s /t 0 /f /c 'cua: sandbox TTL reached'\n\
      }\n"

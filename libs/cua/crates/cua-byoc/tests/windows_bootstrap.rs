@@ -701,17 +701,22 @@ fn prewarmed_autologon_image_settles_before_overwriting_winlogon() {
         "$wln.AutoAdminLogon -eq '1'",
         "$wln.DefaultUserName",
         "-ine 'defaultuser0'",
-        "$tries = 15",
-        "Start-Sleep 3",
+        "$settleMs = 0",
+        "$settleMs = 42000",
+        "$sw = [Diagnostics.Stopwatch]::StartNew()",
+        "if ($reuseUser -or $settleMs -le 0) { break }",
+        "$rem = $settleMs - $sw.ElapsedMilliseconds",
+        "if ($rem -le 0) { break }",
+        "Start-Sleep -Milliseconds ([Math]::Min(500,[int]$rem))",
     ] {
         assert!(ps.contains(want), "settle loop missing {want}: {ps}");
     }
     assert!(
-        ps.contains("$tries = 1"),
-        "images without a pre-warmed AutoLogon must probe once with no delay: {ps}"
+        !ps.contains("Start-Sleep 3"),
+        "legacy 3s sleep must be replaced by 500ms bounded sleeps: {ps}"
     );
 
-    let settle = ps.find("for ($t = 1; $t -le $tries").expect("settle loop");
+    let settle = ps.find("while ($true) {").expect("settle loop");
     let settle_end = settle + ps[settle..].find("\n} catch {").unwrap();
     let settle_body = &ps[settle..settle_end];
     for want in ["[CuaWts]::Ids(0)", "ExpPids $s"] {
@@ -720,6 +725,19 @@ fn prewarmed_autologon_image_settles_before_overwriting_winlogon() {
             "every settle attempt must re-probe {want}: {settle_body}"
         );
     }
+    // Immediate first probe before any sleep, immediate exit on success or bare
+    // image ($settleMs -le 0), and a final boundary probe after the last clamped
+    // sleep.
+    let inner_probe = settle_body.find("[CuaWts]::Ids(0)").unwrap();
+    let exit_guard = settle_body
+        .find("if ($reuseUser -or $settleMs -le 0) { break }")
+        .unwrap();
+    let rem_guard = settle_body.find("if ($rem -le 0) { break }").unwrap();
+    let sleep = settle_body.find("Start-Sleep -Milliseconds").unwrap();
+    assert!(
+        inner_probe < exit_guard && exit_guard < rem_guard && rem_guard < sleep,
+        "probe -> success/bare exit -> remaining check -> bounded sleep ordering violated: {settle_body}"
+    );
 }
 
 #[test]
@@ -737,7 +755,7 @@ fn discovery_poll_isolates_each_attempt_and_skips_wmi() {
         "the WQL explorer filter must be gone: {ps}"
     );
 
-    let loop_open = ps.find("for ($t = 1; $t -le $tries").expect("settle loop");
+    let loop_open = ps.find("while ($true) {").expect("settle loop");
     let loop_close = loop_open
         + ps[loop_open..]
             .find("\n} catch {")
@@ -746,7 +764,7 @@ fn discovery_poll_isolates_each_attempt_and_skips_wmi() {
     for want in [
         "ExpPids $s | Select-Object -First 1",
         "[CuaWts]::HasGroup($ep,'S-1-5-32-544')",
-        "Log ('session probe attempt failed: ' + $_.Exception.Message)",
+        "Log 'session probe attempt failed'",
     ] {
         assert!(body.contains(want), "settle attempt missing {want}: {body}");
     }
@@ -772,6 +790,85 @@ fn discovery_poll_isolates_each_attempt_and_skips_wmi() {
             helper_body.contains(want),
             "ExpPids missing {want}: {helper_body}"
         );
+    }
+}
+
+#[test]
+fn guest_boot_log_stage_markers_distinguish_dispatch_and_task_start_without_secrets() {
+    let j = static_join();
+    let env = BTreeMap::from([("CUA_ENV_TOKEN".into(), "env_secret_timing_99".into())]);
+    let pw = "WinPass!Timing99";
+    let ps = windows_user_data(&boot_cfg(&j, &env, 8 * 3600, None, pw));
+
+    // Monotonic boot stopwatch + UTC ISO-8601 prefix in boot.log.
+    assert!(ps.contains("$bw = [Diagnostics.Stopwatch]::StartNew()"));
+    assert!(ps.contains("(Get-Date).ToUniversalTime().ToString('o')"));
+    assert!(ps.contains("+$($bw.ElapsedMilliseconds)ms"));
+    assert!(ps.contains(r#"try { Add-Content "$ld\boot.log" $ln -Encoding UTF8 } catch {}"#));
+
+    // Ordered guest UserData timing markers (reusing existing reuse/fallback/dispatch lines).
+    let markers = [
+        "Log 'userdata start'",
+        "Log \"wts compiled elapsed_ms=$($bw.ElapsedMilliseconds-$t0)\"",
+        "Log \"session probe start settle_ms=$settleMs\"",
+        "Log \"session probe done outcome=$(if($reuseUser){'reuse'}else{'fallback'}) attempts=$tries elapsed_ms=$($sw.ElapsedMilliseconds)\"",
+        "Log \"reusing active local-admin desktop session $u\"",
+        "Log \"ensuring active local admin account $u\"",
+        "Log 'starting cua-spacesd in the active desktop session'",
+        "Start-ScheduledTask -TaskName 'cua-spacesd'",
+        "Log 'scheduling detached reboot after vminit POST_Main archival'",
+    ];
+    let mut prev = 0usize;
+    for marker in markers {
+        let pos = ps
+            .find(marker)
+            .unwrap_or_else(|| panic!("missing guest timing marker {marker:?}"));
+        assert!(
+            pos >= prev,
+            "guest timing marker out of order: {marker:?} at {pos} < {prev}"
+        );
+        prev = pos;
+    }
+
+    // Event 6005 is external Windows Event Log evidence, never queried by UserData.
+    assert!(
+        !ps.contains("6005"),
+        "UserData must treat Windows Event 6005 as external evidence: {ps}"
+    );
+
+    // Interactive task start in Session >= 1 is logged separately from Session 0 dispatch.
+    let launcher = decode_put(&ps, "launch-spacesd.ps1").expect("launcher script");
+    let task_start = launcher
+        .find("task start sid=$sid")
+        .expect("launcher must record interactive task start");
+    let exec_line = launcher
+        .find("& $exe @cuaArgs")
+        .expect("launcher must invoke cua-spacesd");
+    assert!(
+        task_start < exec_line,
+        "task start marker must precede cua-spacesd launch: {launcher}"
+    );
+    assert!(
+        launcher.contains("try{Add-Content 'C:\\ProgramData\\cua\\logs\\boot.log'")
+            && launcher.contains("}catch{}"),
+        "task start boot.log append must be best-effort so it never aborts spacesd launch: {launcher}"
+    );
+
+    // New timing lines must not leak secrets, usernames ($dun), or URLs.
+    for new_marker in [
+        "Log 'userdata start'",
+        "Log \"wts compiled",
+        "Log \"session probe start",
+        "Log \"session probe done",
+    ] {
+        let idx = ps.find(new_marker).unwrap();
+        let line = &ps[idx..idx + ps[idx..].find('\n').unwrap()];
+        for forbidden in ["$dun", "$pwPlain", "$dlUrl", pw, &j.machine_token] {
+            assert!(
+                !line.contains(forbidden),
+                "new timing log line leaked {forbidden:?}: {line}"
+            );
+        }
     }
 }
 

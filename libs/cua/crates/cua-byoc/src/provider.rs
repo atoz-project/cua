@@ -246,17 +246,35 @@ impl CloudSandboxes {
         i
     }
 
-    /// A check the wait runs between polls: fails at once when the machine
-    /// is gone or stopped.
-    async fn alive(&self, conn: &Connection, r: &Resource) -> Result<()> {
-        match self.api.describe(conn, r).await {
-            Ok(Some((state, _))) if is_dead(&state) => Err(Error::Cloud(format!(
+    /// A newly allocated Aliyun Windows instance can report Stopped between
+    /// Pending and Starting. Only its first static-relay check can defer that
+    /// verdict. The relay must still answer an authenticated probe.
+    async fn alive(
+        &self,
+        conn: &Connection,
+        r: &Resource,
+        first_boot_check: Option<tokio::time::Instant>,
+    ) -> Result<()> {
+        match (self.api.describe(conn, r).await, first_boot_check) {
+            (Ok(Some((state, _))), Some(started)) if state == "stopped" => {
+                tracing::info!(
+                    stage = "alive_deferred",
+                    provider = self.api.name(),
+                    machine = %r.machine,
+                    resource = %r.id,
+                    state = "stopped",
+                    elapsed_ms = started.elapsed().as_millis() as u64,
+                    "deferring transient stopped state on first liveness check"
+                );
+                Ok(())
+            }
+            (Ok(Some((state, _))), _) if is_dead(&state) => Err(Error::Cloud(format!(
                 "{}: {} {} is {state} before its sandbox came online (its boot log is saved before cleanup)",
                 self.api.name(),
                 r.resource_type,
                 r.id
             ))),
-            Ok(None) => Err(Error::Cloud(format!(
+            (Ok(None), _) => Err(Error::Cloud(format!(
                 "{}: {} {} is gone before its sandbox came online",
                 self.api.name(),
                 r.resource_type,
@@ -510,7 +528,13 @@ impl cua_sandbox_core::Provider for CloudSandboxes {
     }
 
     async fn create(&self, spec: &ProviderCreate) -> Result<ProviderInstance> {
+        let create_started = tokio::time::Instant::now();
         let conn = self.connection()?;
+        let relay_mode = if conn.is_static_relay() {
+            "static"
+        } else {
+            "account"
+        };
         let family = create_family(spec);
         if let Some(url) = conn.spacesd_download_url.as_deref() {
             crate::target::normalize_spacesd_download_url(url)?;
@@ -653,7 +677,9 @@ impl cua_sandbox_core::Provider for CloudSandboxes {
                 spent,
             )?;
         }
+        let prep_started = tokio::time::Instant::now();
         let prep = self.api.prepare_provision(&conn, &provision).await?;
+        let prepare_provision_ms = prep_started.elapsed().as_millis() as u64;
         prep.apply_to(&mut provision);
         if !provision.machine_type.is_empty() {
             machine_type = provision.machine_type.clone();
@@ -682,6 +708,7 @@ impl cua_sandbox_core::Provider for CloudSandboxes {
             eff_usd,
             spent,
         )?;
+        let join_started = tokio::time::Instant::now();
         let (join, static_env_token) = conn_relay
             .prepare_join(
                 &self.store,
@@ -692,6 +719,7 @@ impl cua_sandbox_core::Provider for CloudSandboxes {
                 spec.env.get("CUA_ENV_TOKEN").map(String::as_str),
             )
             .await?;
+        let prepare_join_ms = join_started.elapsed().as_millis() as u64;
         let mut guest_env = spec.env.clone();
         if let Some(tok) = &static_env_token {
             guest_env.insert("CUA_ENV_TOKEN".into(), tok.clone());
@@ -782,7 +810,60 @@ impl cua_sandbox_core::Provider for CloudSandboxes {
                 provision.command = spec.command.clone();
             }
         }
-        let made = match self.api.provision(&conn, &provision).await {
+        let runtime_label = rec
+            .extra
+            .get(detail::RUNTIME)
+            .map(String::as_str)
+            .unwrap_or("platform");
+        let pre_launch_ms = create_started.elapsed().as_millis() as u64;
+        tracing::info!(
+            stage = "pre_launch",
+            provider = self.api.name(),
+            family,
+            runtime = runtime_label,
+            relay_mode,
+            machine = %machine,
+            prepare_provision_ms,
+            prepare_join_ms,
+            elapsed_ms = pre_launch_ms,
+            "sandbox create pre-launch work finished"
+        );
+        let provision_started = tokio::time::Instant::now();
+        let made = self.api.provision(&conn, &provision).await;
+        let provision_ms = provision_started.elapsed().as_millis() as u64;
+        tracing::info!(
+            stage = "provision",
+            provider = self.api.name(),
+            family,
+            relay_mode,
+            machine = %machine,
+            resource = made.as_ref().ok().and_then(|items| items.first()).map(|r| r.id.as_str()),
+            elapsed_ms = provision_ms,
+            total_ms = create_started.elapsed().as_millis() as u64,
+            outcome = if made.is_ok() { "ok" } else { "error" },
+            "sandbox cloud provision finished"
+        );
+        let log_complete = |outcome: &str,
+                            resource: Option<&str>,
+                            wait_online_ms: Option<u64>,
+                            rollback: Option<std::time::Duration>| {
+            tracing::info!(
+                stage = "create_complete",
+                provider = self.api.name(),
+                family,
+                relay_mode,
+                machine = %machine,
+                resource,
+                pre_launch_ms,
+                provision_ms,
+                wait_online_ms,
+                rollback_ms = rollback.map(|d| d.as_millis() as u64),
+                total_ms = create_started.elapsed().as_millis() as u64,
+                outcome,
+                "sandbox create finished"
+            );
+        };
+        let made = match made {
             Ok(m) => m,
             Err(e) => {
                 self.store.audit(audit::of_resource(
@@ -792,7 +873,9 @@ impl cua_sandbox_core::Provider for CloudSandboxes {
                     "failed",
                     &e.to_string(),
                 ));
+                let rollback_started = tokio::time::Instant::now();
                 self.rollback(&conn, &owner, &[rec], &machine).await;
+                log_complete("error", None, None, Some(rollback_started.elapsed()));
                 return Err(e);
             }
         };
@@ -817,6 +900,12 @@ impl cua_sandbox_core::Provider for CloudSandboxes {
             all.push(r);
         }
         let budget = spec.timeout.max(ONLINE_WAIT);
+        let wait_started = tokio::time::Instant::now();
+        let mut first_boot_check = (self.api.name() == "aliyun-ecs"
+            && family == "windows"
+            && conn.is_static_relay()
+            && rec.resource_type == "instance")
+            .then_some(wait_started);
         let joined = conn_relay
             .wait_online(
                 self.store.home().as_deref(),
@@ -824,12 +913,18 @@ impl cua_sandbox_core::Provider for CloudSandboxes {
                 &machine,
                 static_env_token.as_deref(),
                 budget,
-                || self.alive(&conn, &rec),
+                || self.alive(&conn, &rec, first_boot_check.take()),
             )
             .await;
+        let wait_online_ms = wait_started.elapsed().as_millis() as u64;
         if let Err(e) = joined {
+            let outcome = match &e {
+                Error::Timeout(_) => "timeout",
+                _ => "error",
+            };
             // The evidence first: the rollback deletes the machine and its
             // log with it.
+            let rollback_started = tokio::time::Instant::now();
             let owned_secrets = conn
                 .spacesd_download_url
                 .as_deref()
@@ -846,6 +941,12 @@ impl cua_sandbox_core::Provider for CloudSandboxes {
             secrets.extend(owned_secrets.iter().map(String::as_str));
             let evidence = self.keep_boot_log(&conn, &all[0], &secrets).await;
             self.rollback(&conn, &owner, &all[..1], &machine).await;
+            log_complete(
+                outcome,
+                Some(&rec.id),
+                Some(wait_online_ms),
+                Some(rollback_started.elapsed()),
+            );
             return Err(with_evidence(e, evidence));
         }
         rec.state = "running".into();
@@ -857,6 +958,7 @@ impl cua_sandbox_core::Provider for CloudSandboxes {
             "ok",
             "joined the relay",
         ));
+        log_complete("ok", Some(&rec.id), Some(wait_online_ms), None);
         Ok(self.instance(&rec, Status::Running, &conn))
     }
 
@@ -1006,7 +1108,7 @@ impl cua_sandbox_core::Provider for CloudSandboxes {
                     &rec.machine,
                     None,
                     ONLINE_WAIT,
-                    || self.alive(&conn, &rec),
+                    || self.alive(&conn, &rec, None),
                 )
                 .await?;
         }
