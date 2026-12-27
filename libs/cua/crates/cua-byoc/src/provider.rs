@@ -339,49 +339,63 @@ impl CloudSandboxes {
     }
 
     /// A newly allocated Aliyun Windows instance can report Stopped between
-    /// Pending and Starting. Only its first static-relay check can defer that
-    /// verdict. The relay must still answer an authenticated probe.
+    /// Pending and Starting. Only the first observed Stopped consumes the single
+    /// deferral; Pending, Running and transient describe errors do not. The relay
+    /// must still report online (Account) or answer an authenticated probe (Static).
     async fn alive(
         &self,
         conn: &Connection,
         r: &Resource,
-        first_boot_check: Option<tokio::time::Instant>,
+        first_stopped_grace: Option<Arc<FirstStoppedGrace>>,
     ) -> Result<()> {
-        match (self.api.describe(conn, r).await, first_boot_check) {
-            (Ok(Some((state, _))), Some(started)) if state == "stopped" => {
-                tracing::info!(
-                    stage = "alive_deferred",
-                    provider = self.api.name(),
-                    machine = %r.machine,
-                    resource = %r.id,
-                    state = "stopped",
-                    elapsed_ms = started.elapsed().as_millis() as u64,
-                    "deferring transient stopped state on first liveness check"
-                );
+        match self.api.describe(conn, r).await {
+            Ok(Some((state, _))) => {
+                if state == "stopped"
+                    && let Some(grace) = first_stopped_grace.as_ref()
+                    && !grace.used.swap(true, Ordering::Relaxed)
+                {
+                    tracing::info!(
+                        stage = "alive_deferred",
+                        provider = self.api.name(),
+                        machine = %r.machine,
+                        resource = %r.id,
+                        state = "stopped",
+                        elapsed_ms = grace.started.elapsed().as_millis() as u64,
+                        "deferring transient stopped state on first liveness check"
+                    );
+                    return Ok(());
+                }
+                if is_dead(&state) {
+                    return Err(Error::Cloud(format!(
+                        "{}: {} {} is {state} before its sandbox came online (its boot log is saved before cleanup)",
+                        self.api.name(),
+                        r.resource_type,
+                        r.id
+                    )));
+                }
                 Ok(())
             }
-            (Ok(Some((state, _))), _) if is_dead(&state) => Err(Error::Cloud(format!(
-                "{}: {} {} is {state} before its sandbox came online (its boot log is saved before cleanup)",
-                self.api.name(),
-                r.resource_type,
-                r.id
-            ))),
-            (Ok(None), _) => Err(Error::Cloud(format!(
+            Ok(None) => Err(Error::Cloud(format!(
                 "{}: {} {} is gone before its sandbox came online",
                 self.api.name(),
                 r.resource_type,
                 r.id
             ))),
             // A transient API error is not a verdict on the machine.
-            _ => Ok(()),
+            Err(_) => Ok(()),
         }
     }
 
-    async fn rollback_delete_concrete(&self, scoped: &Connection, owner: &str, r: &Resource) {
+    async fn rollback_delete_concrete(
+        &self,
+        scoped: &Connection,
+        owner: &str,
+        r: &Resource,
+    ) -> bool {
         match self.api.delete(scoped, r, owner).await {
             Ok(()) => {
                 let _ = self.store.mark_confirmed_deleted(r, &scoped.account);
-                let _ = self.store.forget(r);
+                let forgotten = self.store.forget(r).is_ok();
                 self.store.audit(audit::of_resource(
                     "resource_deleted",
                     r,
@@ -389,6 +403,7 @@ impl CloudSandboxes {
                     "ok",
                     "the create failed",
                 ));
+                forgotten
             }
             Err(e) => {
                 self.store.audit(audit::of_resource(
@@ -401,9 +416,8 @@ impl CloudSandboxes {
                 tracing::warn!(resource = %r.id, "rollback left it for the sweeper: {e}");
                 let mut failed = r.clone();
                 failed.set_failed_create(None);
-                if !self.refresh_record(scoped, owner, &failed).await {
-                    let _ = self.store.record(failed);
-                }
+                self.refresh_record(scoped, owner, &failed).await
+                    || self.store.record(failed).is_ok()
             }
         }
     }
@@ -431,8 +445,16 @@ impl CloudSandboxes {
     }
 
     /// Deletes what a failed create made (best effort; what could not be
-    /// deleted or verified stays recorded, for the sweeper).
-    async fn rollback(&self, conn: &Connection, owner: &str, made: &[Resource], machine: &str) {
+    /// deleted or verified stays recorded, for the sweeper). Returns whether
+    /// every target was confirmed gone or durably recorded under its identity.
+    async fn rollback(
+        &self,
+        conn: &Connection,
+        owner: &str,
+        made: &[Resource],
+        machine: &str,
+    ) -> bool {
+        let mut all_settled = true;
         for r in made {
             let scoped = crate::sweep::scoped_connection(conn, r);
             if r.id.is_empty() {
@@ -452,9 +474,13 @@ impl CloudSandboxes {
                 .await
                 {
                     crate::sweep::PendingDisposition::ConfirmedAbsent => {
-                        let _ = self.store.forget(r);
+                        if self.store.forget(r).is_err() {
+                            all_settled = false;
+                        }
                     }
-                    crate::sweep::PendingDisposition::InGrace => {}
+                    crate::sweep::PendingDisposition::InGrace => {
+                        all_settled = false;
+                    }
                     crate::sweep::PendingDisposition::Owned(matched) => {
                         // Persist cleanup intent before issuing async deletion so a crash
                         // mid-delete leaves the bound record eligible for sweep cleanup,
@@ -468,20 +494,53 @@ impl CloudSandboxes {
                                 Some(found.cloud_state()),
                                 &format!("could not bind pending record to {}: {e}", found.id),
                             );
+                            all_settled = false;
                             continue;
                         }
-                        self.rollback_delete_concrete(&scoped, owner, &found).await;
+                        if !self.rollback_delete_concrete(&scoped, owner, &found).await {
+                            all_settled = false;
+                        }
                     }
                     crate::sweep::PendingDisposition::Keep { state, reason, .. } => {
                         self.retain_pending_rollback(r, state.as_deref(), &reason);
+                        all_settled = false;
                     }
                 }
                 continue;
             }
-            self.rollback_delete_concrete(&scoped, owner, r).await;
+            if !self.rollback_delete_concrete(&scoped, owner, r).await {
+                all_settled = false;
+            }
         }
         if !machine.is_empty() {
             self.forget_connection_machine(conn, machine).await;
+        }
+        all_settled
+    }
+
+    /// Rolls back the allocated primary instance returned by `provision` after a
+    /// post-allocation store or readiness failure, keeping concrete IDs on
+    /// rollback targets and retained records. Shared VPC/security-group rows in
+    /// `made` are not torn down here (same `all[..1]` scope as readiness rollback).
+    /// Drops the superseded empty-ID pending row only when the concrete target
+    /// was durably settled (confirmed deleted and forgotten, or retained under
+    /// its concrete failed identity).
+    async fn rollback_allocated(
+        &self,
+        conn: &Connection,
+        owner: &str,
+        pending: &Resource,
+        made: &[Resource],
+        machine: &str,
+    ) {
+        if made.is_empty() {
+            let _ = self
+                .rollback(conn, owner, std::slice::from_ref(pending), machine)
+                .await;
+            return;
+        }
+        if self.rollback(conn, owner, &made[..1], machine).await {
+            let _ = self.store.forget(pending);
         }
     }
 
@@ -560,11 +619,51 @@ fn with_evidence(e: Error, evidence: Option<String>) -> Error {
         other => other,
     }
 }
+struct FirstStoppedGrace {
+    started: tokio::time::Instant,
+    used: AtomicBool,
+}
+
+/// Transient `Stopped` between `Pending` and `Starting` is an Aliyun Windows boot
+/// property, not a relay-mode property: Account and Static relay VMs get the same
+/// single grace, while relay readiness itself is never relaxed.
+fn allows_first_stopped_grace(api_name: &str, family: &str, resource_type: &str) -> bool {
+    api_name == "aliyun-ecs" && family == "windows" && resource_type == "instance"
+}
+
+#[derive(Debug)]
+struct IoOrigin {
+    source: std::io::Error,
+    origin: String,
+}
+
+impl std::fmt::Display for IoOrigin {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}\n{}", self.source, self.origin)
+    }
+}
+
+impl std::error::Error for IoOrigin {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.source)
+    }
+}
+
 fn with_allocation_origin(e: Error, origin: &str) -> Error {
     match e {
         Error::InvalidArgument(m) => Error::InvalidArgument(format!("{m}\n{origin}")),
         Error::Timeout(m) => Error::Timeout(format!("{m}\n{origin}")),
         Error::Cloud(m) => Error::Cloud(format!("{m}\n{origin}")),
+        Error::Io(e) => {
+            let kind = e.kind();
+            Error::Io(std::io::Error::new(
+                kind,
+                IoOrigin {
+                    source: e,
+                    origin: origin.to_string(),
+                },
+            ))
+        }
         other => other,
     }
 }
@@ -1019,7 +1118,7 @@ impl cua_sandbox_core::Provider for CloudSandboxes {
                         let _ = self.store.record(rec.clone());
                     }
                 }
-                self.rollback(&conn, &owner, &[rec], &machine).await;
+                let _ = self.rollback(&conn, &owner, &[rec], &machine).await;
                 return Err(e);
             }
         };
@@ -1042,28 +1141,60 @@ impl cua_sandbox_core::Provider for CloudSandboxes {
                 r.extra
                     .insert(model::RESOURCE_ACCOUNT.into(), conn.account.trim().into());
             }
-            if i == 0 && r.provider == "aliyun-ecs" && r.resource_type == "instance" {
-                self.store
-                    .upgrade_pending(&pending_rec, r.clone())
-                    .map_err(Self::io)?;
-            } else {
-                self.store.record(r.clone()).map_err(Self::io)?;
-            }
-            self.store.audit(audit::of_resource(
-                "resource_created",
-                &r,
-                "user",
-                "ok",
-                "the cloud created it",
-            ));
             all.push(r);
         }
+        let concrete_ids = if all.is_empty() {
+            rec.id.clone()
+        } else {
+            all.iter()
+                .map(|r| r.id.as_str())
+                .collect::<Vec<_>>()
+                .join(",")
+        };
+        let origin = format!(
+            "allocated {} instance {} in region {} (account {})",
+            self.api.name(),
+            concrete_ids,
+            rec.region,
+            conn.account
+        );
+        let persisted = (|| -> std::io::Result<()> {
+            for (i, r) in all.iter().enumerate() {
+                if i == 0 && r.provider == "aliyun-ecs" && r.resource_type == "instance" {
+                    self.store.upgrade_pending(&pending_rec, r.clone())?;
+                } else {
+                    self.store.record(r.clone())?;
+                }
+                self.store.audit(audit::of_resource(
+                    "resource_created",
+                    r,
+                    "user",
+                    "ok",
+                    "the cloud created it",
+                ));
+            }
+            Ok(())
+        })();
+        if let Err(e) = persisted {
+            self.store.audit(audit::of_resource(
+                "resource_created",
+                &rec,
+                "user",
+                "failed",
+                &format!("could not persist allocated resource {}: {e}", rec.id),
+            ));
+            self.rollback_allocated(&conn, &owner, &pending_rec, &all, &machine)
+                .await;
+            return Err(with_allocation_origin(Self::io(e), &origin));
+        }
         let budget = spec.timeout.max(ONLINE_WAIT);
-        let mut first_boot_check = (self.api.name() == "aliyun-ecs"
-            && family == "windows"
-            && conn.is_static_relay()
-            && rec.resource_type == "instance")
-            .then(tokio::time::Instant::now);
+        let first_stopped_grace =
+            allows_first_stopped_grace(self.api.name(), family, &rec.resource_type).then(|| {
+                Arc::new(FirstStoppedGrace {
+                    started: tokio::time::Instant::now(),
+                    used: AtomicBool::new(false),
+                })
+            });
         let joined = conn_relay
             .wait_online(
                 self.store.home().as_deref(),
@@ -1071,7 +1202,7 @@ impl cua_sandbox_core::Provider for CloudSandboxes {
                 &machine,
                 static_env_token.as_deref(),
                 budget,
-                || self.alive(&conn, &rec, first_boot_check.take()),
+                || self.alive(&conn, &rec, first_stopped_grace.clone()),
             )
             .await;
         if let Err(e) = joined {
@@ -1091,19 +1222,19 @@ impl cua_sandbox_core::Provider for CloudSandboxes {
             }
             secrets.extend(guest_env.values().map(String::as_str));
             secrets.extend(owned_secrets.iter().map(String::as_str));
-            let evidence = self.keep_boot_log(&conn, &all[0], &secrets).await;
-            self.rollback(&conn, &owner, &all[..1], &machine).await;
-            let origin = format!(
-                "allocated {} instance {} in region {} (account {})",
-                self.api.name(),
-                rec.id,
-                rec.region,
-                conn.account
-            );
+            let evidence = self
+                .keep_boot_log(&conn, all.first().unwrap_or(&rec), &secrets)
+                .await;
+            self.rollback_allocated(&conn, &owner, &pending_rec, &all, &machine)
+                .await;
             return Err(with_allocation_origin(with_evidence(e, evidence), &origin));
         }
         rec.state = "running".into();
-        self.store.record(rec.clone()).map_err(Self::io)?;
+        if let Err(e) = self.store.record(rec.clone()) {
+            self.rollback_allocated(&conn, &owner, &pending_rec, &all, &machine)
+                .await;
+            return Err(with_allocation_origin(Self::io(e), &origin));
+        }
         self.store.audit(audit::of_resource(
             "resource_confirmed",
             &rec,
@@ -1381,11 +1512,421 @@ mod tests {
 
         let err = with_allocation_origin(
             Error::Io(std::io::Error::other("disk failed")),
-            "allocated origin",
+            "allocated aliyun-ecs instance i-io in region cn-hangzhou (account acct)",
         );
+        let Error::Io(io_err) = &err else {
+            panic!("expected Error::Io, got {err:?}");
+        };
+        assert_eq!(io_err.kind(), std::io::ErrorKind::Other);
         assert!(
-            matches!(&err, Error::Io(e) if e.to_string() == "disk failed"),
-            "{err:?}"
+            io_err.to_string().contains("disk failed")
+                && io_err.to_string().contains("instance i-io"),
+            "{io_err}"
         );
+        let source = std::error::Error::source(io_err)
+            .expect("original io error remains in the source chain");
+        assert_eq!(source.to_string(), "disk failed");
+        assert!(source.downcast_ref::<std::io::Error>().is_some());
+    }
+
+    type DescribeOutcome = Result<Option<(String, BTreeMap<String, String>)>>;
+
+    struct ScriptedDescribeApi {
+        name: &'static str,
+        outcomes: std::sync::Mutex<std::collections::VecDeque<DescribeOutcome>>,
+        calls: std::sync::atomic::AtomicUsize,
+    }
+
+    impl ScriptedDescribeApi {
+        fn new(name: &'static str, outcomes: Vec<DescribeOutcome>) -> Self {
+            Self {
+                name,
+                outcomes: std::sync::Mutex::new(outcomes.into()),
+                calls: std::sync::atomic::AtomicUsize::new(0),
+            }
+        }
+
+        fn calls(&self) -> usize {
+            self.calls.load(Ordering::SeqCst)
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl CloudApi for ScriptedDescribeApi {
+        fn name(&self) -> &'static str {
+            self.name
+        }
+        fn title(&self) -> &'static str {
+            "Scripted"
+        }
+        fn tier(&self) -> model::Tier {
+            model::Tier::Vm
+        }
+        fn arches(&self) -> Vec<&'static str> {
+            vec!["amd64"]
+        }
+        fn detect(&self) -> cua_sandbox_core::byoc::CloudCredentials {
+            Default::default()
+        }
+        fn resolve(&self, _t: &crate::api::Target) -> Result<Connection> {
+            unimplemented!()
+        }
+        fn kinds(&self, _c: &Connection) -> Vec<cua_sandbox_core::byoc::CloudKind> {
+            vec![]
+        }
+        async fn test(&self, _c: &Connection) -> crate::api::Tested {
+            unimplemented!()
+        }
+        async fn provision(
+            &self,
+            _c: &Connection,
+            _s: &model::ProvisionSpec,
+        ) -> Result<Vec<Resource>> {
+            unimplemented!()
+        }
+        async fn describe(
+            &self,
+            _c: &Connection,
+            _r: &Resource,
+        ) -> Result<Option<(String, BTreeMap<String, String>)>> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            self.outcomes
+                .lock()
+                .unwrap()
+                .pop_front()
+                .expect("scripted describe outcomes exhausted")
+        }
+        async fn stop(&self, _c: &Connection, _r: &Resource, _o: &str) -> Result<()> {
+            Ok(())
+        }
+        async fn start(&self, _c: &Connection, _r: &Resource, _o: &str) -> Result<()> {
+            Ok(())
+        }
+        async fn delete(&self, _c: &Connection, _r: &Resource, _o: &str) -> Result<()> {
+            Ok(())
+        }
+        async fn list_owned(&self, _c: &Connection, _o: &str) -> Result<Vec<Resource>> {
+            Ok(vec![])
+        }
+    }
+
+    fn state_ok(s: &str) -> Result<Option<(String, BTreeMap<String, String>)>> {
+        Ok(Some((s.to_string(), BTreeMap::new())))
+    }
+
+    fn stopped_grace_err(id: &str) -> String {
+        format!(
+            "aliyun-ecs: instance {id} is stopped before its sandbox came online (its boot log is saved before cleanup)"
+        )
+    }
+
+    fn test_sandboxes(api: Arc<dyn CloudApi>, home: &std::path::Path) -> CloudSandboxes {
+        CloudSandboxes::new(
+            api,
+            Arc::new(Store::new(home)),
+            RelayAccess::new(
+                "http://127.0.0.1:1",
+                Arc::new(cua_host::relay::StaticToken("tok".into())),
+            ),
+        )
+    }
+
+    fn test_instance(id: &str) -> Resource {
+        Resource {
+            provider: "aliyun-ecs".into(),
+            resource_type: "instance".into(),
+            id: id.into(),
+            name: id.into(),
+            region: "cn-hangzhou".into(),
+            state: "running".into(),
+            machine: "m-test".into(),
+            ..Default::default()
+        }
+    }
+
+    fn new_grace() -> Arc<FirstStoppedGrace> {
+        Arc::new(FirstStoppedGrace {
+            started: tokio::time::Instant::now(),
+            used: AtomicBool::new(false),
+        })
+    }
+
+    #[tokio::test]
+    async fn first_stopped_grace_consumed_only_by_first_observed_stopped() {
+        let home = tempfile::tempdir().unwrap();
+
+        // Pending -> error -> Pending -> Stopped -> Running: the single grace
+        // survives every non-Stopped observation and defers the first Stopped.
+        let grace = new_grace();
+        let api = Arc::new(ScriptedDescribeApi::new(
+            "aliyun-ecs",
+            vec![
+                state_ok("pending"),
+                Err(Error::Cloud("transient describe 503".into())),
+                state_ok("pending"),
+                state_ok("stopped"),
+                state_ok("running"),
+            ],
+        ));
+        let sb = test_sandboxes(api.clone(), home.path());
+        let conn = Connection {
+            provider: "aliyun-ecs".into(),
+            region: "cn-hangzhou".into(),
+            ..Default::default()
+        };
+        let r = test_instance("i-grace");
+        for expected_used in [false, false, false, true, true] {
+            sb.alive(&conn, &r, Some(grace.clone())).await.unwrap();
+            assert_eq!(
+                grace.used.load(Ordering::Relaxed),
+                expected_used,
+                "unexpected grace consumption after call {}",
+                api.calls()
+            );
+        }
+        assert_eq!(api.calls(), 5);
+
+        // Pending -> Stopped -> Running directly.
+        let grace2 = new_grace();
+        let api2 = Arc::new(ScriptedDescribeApi::new(
+            "aliyun-ecs",
+            vec![
+                state_ok("pending"),
+                state_ok("stopped"),
+                state_ok("running"),
+            ],
+        ));
+        let sb2 = test_sandboxes(api2, home.path());
+        sb2.alive(&conn, &r, Some(grace2.clone())).await.unwrap();
+        assert!(!grace2.used.load(Ordering::Relaxed));
+        sb2.alive(&conn, &r, Some(grace2.clone())).await.unwrap();
+        assert!(grace2.used.load(Ordering::Relaxed));
+        sb2.alive(&conn, &r, Some(grace2.clone())).await.unwrap();
+
+        // Stopped -> Running -> Stopped: grace is not re-armed after recovery.
+        let grace3 = new_grace();
+        let api3 = Arc::new(ScriptedDescribeApi::new(
+            "aliyun-ecs",
+            vec![
+                state_ok("stopped"),
+                state_ok("running"),
+                state_ok("stopped"),
+            ],
+        ));
+        let sb3 = test_sandboxes(api3, home.path());
+        sb3.alive(&conn, &r, Some(grace3.clone())).await.unwrap();
+        sb3.alive(&conn, &r, Some(grace3.clone())).await.unwrap();
+        let err = sb3
+            .alive(&conn, &r, Some(grace3.clone()))
+            .await
+            .unwrap_err();
+        let Error::Cloud(m) = &err else {
+            panic!("expected Error::Cloud, got {err:?}")
+        };
+        assert_eq!(m, &stopped_grace_err("i-grace"));
+    }
+
+    #[tokio::test]
+    async fn persistent_stopped_fails_on_second_stopped_and_disabled_grace_is_immediate() {
+        let home = tempfile::tempdir().unwrap();
+        let grace = new_grace();
+        let api = Arc::new(ScriptedDescribeApi::new(
+            "aliyun-ecs",
+            vec![
+                state_ok("pending"),
+                Err(Error::Cloud("transient describe timeout".into())),
+                state_ok("stopped"),
+                state_ok("stopped"),
+            ],
+        ));
+        let sb = test_sandboxes(api.clone(), home.path());
+        let conn = Connection {
+            provider: "aliyun-ecs".into(),
+            region: "cn-hangzhou".into(),
+            ..Default::default()
+        };
+        let r = test_instance("i-grace");
+        sb.alive(&conn, &r, Some(grace.clone())).await.unwrap();
+        sb.alive(&conn, &r, Some(grace.clone())).await.unwrap();
+        assert!(!grace.used.load(Ordering::Relaxed));
+        sb.alive(&conn, &r, Some(grace.clone())).await.unwrap();
+        assert!(grace.used.load(Ordering::Relaxed));
+        let err = sb.alive(&conn, &r, Some(grace.clone())).await.unwrap_err();
+        let Error::Cloud(m) = &err else {
+            panic!("expected Error::Cloud, got {err:?}")
+        };
+        assert_eq!(m, &stopped_grace_err("i-grace"));
+
+        // No grace (start path, or non-eligible family/provider): immediate Stopped refusal.
+        let api_no = Arc::new(ScriptedDescribeApi::new(
+            "aliyun-ecs",
+            vec![state_ok("stopped")],
+        ));
+        let sb_no = test_sandboxes(api_no, home.path());
+        let err = sb_no.alive(&conn, &r, None).await.unwrap_err();
+        let Error::Cloud(m) = &err else {
+            panic!("expected Error::Cloud, got {err:?}")
+        };
+        assert_eq!(m, &stopped_grace_err("i-grace"));
+
+        // Non-Stopped terminal states and disappearance are never deferred by grace.
+        let grace_term = new_grace();
+        let api_term = Arc::new(ScriptedDescribeApi::new(
+            "aliyun-ecs",
+            vec![state_ok("terminated"), Ok(None)],
+        ));
+        let sb_term = test_sandboxes(api_term, home.path());
+        let err = sb_term
+            .alive(&conn, &r, Some(grace_term.clone()))
+            .await
+            .unwrap_err();
+        let Error::Cloud(m) = &err else {
+            panic!("expected Error::Cloud, got {err:?}")
+        };
+        assert_eq!(
+            m,
+            "aliyun-ecs: instance i-grace is terminated before its sandbox came online (its boot log is saved before cleanup)"
+        );
+        let err = sb_term
+            .alive(&conn, &r, Some(grace_term.clone()))
+            .await
+            .unwrap_err();
+        let Error::Cloud(m) = &err else {
+            panic!("expected Error::Cloud, got {err:?}")
+        };
+        assert_eq!(
+            m,
+            "aliyun-ecs: instance i-grace is gone before its sandbox came online"
+        );
+        assert!(!grace_term.used.load(Ordering::Relaxed));
+
+        assert!(allows_first_stopped_grace(
+            "aliyun-ecs",
+            "windows",
+            "instance"
+        ));
+        assert!(!allows_first_stopped_grace(
+            "aliyun-ecs",
+            "linux",
+            "instance"
+        ));
+        assert!(!allows_first_stopped_grace(
+            "aliyun-ecs",
+            "windows",
+            "sandbox"
+        ));
+        assert!(!allows_first_stopped_grace("aws", "windows", "instance"));
+    }
+
+    #[tokio::test]
+    async fn account_and_static_relay_connections_share_deliberate_grace_semantics() {
+        use crate::relay::ConnectionRelay;
+
+        let relay_srv = cua_host::testing::FakeRelay::start().await;
+        relay_srv.add_account("acct-tok", "user-1", Some("ada@example.com"));
+        let relay_access = RelayAccess::new(
+            relay_srv.url.clone(),
+            Arc::new(cua_host::relay::StaticToken("acct-tok".into())),
+        );
+        let acct_conn = Connection {
+            provider: "aliyun-ecs".into(),
+            region: "cn-hangzhou".into(),
+            account: "acct-1".into(),
+            ..Default::default()
+        };
+        assert!(!acct_conn.is_static_relay());
+        assert!(matches!(
+            ConnectionRelay::for_connection(&acct_conn, &relay_access).unwrap(),
+            ConnectionRelay::Account(_)
+        ));
+
+        // Account relay readiness is never relaxed by instance grace: once the relay
+        // reports online, wait_online completes on poll 1 without running alive at all.
+        let mid = "m-acct-grace";
+        relay_access.register(mid, "test-vm").await.unwrap();
+        assert_eq!(relay_access.online(mid).await.unwrap(), Some(false));
+        relay_srv.set_online(mid, true, "0.16.5");
+        assert_eq!(relay_access.online(mid).await.unwrap(), Some(true));
+        let grace_online = new_grace();
+        let home0 = tempfile::tempdir().unwrap();
+        let sb0 = test_sandboxes(
+            Arc::new(ScriptedDescribeApi::new("aliyun-ecs", vec![])),
+            home0.path(),
+        );
+        ConnectionRelay::for_connection(&acct_conn, &relay_access)
+            .unwrap()
+            .wait_online(
+                None,
+                "aliyun-ecs",
+                mid,
+                None,
+                Duration::from_secs(30),
+                || {
+                    let sb = &sb0;
+                    let conn = &acct_conn;
+                    let r = test_instance("i-acct");
+                    let grace = grace_online.clone();
+                    async move { sb.alive(conn, &r, Some(grace)).await }
+                },
+            )
+            .await
+            .unwrap();
+        assert!(!grace_online.used.load(Ordering::Relaxed));
+
+        let home = tempfile::tempdir().unwrap();
+        let r = test_instance("i-acct");
+
+        // Both Account and Static connections apply the identical alive grace state
+        // machine: Pending and transient errors do not consume it; the first Stopped
+        // is deferred once; a later Stopped fails with the exact refusal error.
+        for relay_mode in [None, Some(cua_sandbox_core::byoc::RelayMode::Static)] {
+            let mut conn = acct_conn.clone();
+            conn.relay_mode = relay_mode;
+            if relay_mode.is_some() {
+                assert!(conn.is_static_relay());
+            } else {
+                assert!(!conn.is_static_relay());
+            }
+
+            let grace = new_grace();
+            let api = Arc::new(ScriptedDescribeApi::new(
+                "aliyun-ecs",
+                vec![
+                    state_ok("pending"),
+                    Err(Error::Cloud("transient describe 503".into())),
+                    state_ok("stopped"),
+                    state_ok("running"),
+                ],
+            ));
+            let sb = test_sandboxes(api, home.path());
+            sb.alive(&conn, &r, Some(grace.clone())).await.unwrap();
+            assert!(!grace.used.load(Ordering::Relaxed));
+            sb.alive(&conn, &r, Some(grace.clone())).await.unwrap();
+            assert!(!grace.used.load(Ordering::Relaxed));
+            sb.alive(&conn, &r, Some(grace.clone())).await.unwrap();
+            assert!(grace.used.load(Ordering::Relaxed));
+            sb.alive(&conn, &r, Some(grace.clone())).await.unwrap();
+
+            let grace2 = new_grace();
+            let api2 = Arc::new(ScriptedDescribeApi::new(
+                "aliyun-ecs",
+                vec![
+                    state_ok("pending"),
+                    state_ok("stopped"),
+                    state_ok("stopped"),
+                ],
+            ));
+            let sb2 = test_sandboxes(api2, home.path());
+            sb2.alive(&conn, &r, Some(grace2.clone())).await.unwrap();
+            sb2.alive(&conn, &r, Some(grace2.clone())).await.unwrap();
+            let err = sb2
+                .alive(&conn, &r, Some(grace2.clone()))
+                .await
+                .unwrap_err();
+            let Error::Cloud(m) = &err else {
+                panic!("expected Error::Cloud, got {err:?}");
+            };
+            assert_eq!(m, &stopped_grace_err("i-acct"));
+        }
     }
 }

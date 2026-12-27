@@ -109,6 +109,20 @@ where
     task.await
         .map_err(|e| CuaError::Internal(format!("SDK task failed: {e}")))?
 }
+
+/// Runs cloud lifecycle work (create, delete, provider rollback) on the SDK
+/// runtime to a terminal state even when the caller drops the returned future.
+/// Dropping a Tokio `JoinHandle` detaches rather than aborts, so inline provider
+/// rollback and state persistence still run.
+pub(crate) async fn run_detached<T, F>(fut: F) -> crate::Result<T>
+where
+    T: Send + 'static,
+    F: Future<Output = crate::Result<T>> + Send + 'static,
+{
+    let task = runtime().spawn(fut);
+    task.await
+        .map_err(|e| CuaError::Internal(format!("SDK task failed: {e}")))?
+}
 #[cfg(test)]
 mod run_tests {
     #[tokio::test]
@@ -134,6 +148,47 @@ mod run_tests {
             .await
             .expect("dropping the exported future must abort its spawned operation")
             .unwrap();
+    }
+
+    #[tokio::test]
+    async fn dropping_run_detached_lets_spawned_future_finish() {
+        struct DropSignal(Option<tokio::sync::oneshot::Sender<bool>>);
+        impl Drop for DropSignal {
+            fn drop(&mut self) {
+                let _ = self.0.take().unwrap().send(true);
+            }
+        }
+
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+        let (done_tx, done_rx) = tokio::sync::oneshot::channel();
+        let (dropped_tx, dropped_rx) = tokio::sync::oneshot::channel();
+        let outer = tokio::spawn(super::run_detached(async move {
+            let mut drop_signal = DropSignal(Some(dropped_tx));
+            let _ = started_tx.send(());
+            let _ = release_rx.await;
+            if let Some(tx) = drop_signal.0.take() {
+                let _ = tx.send(false);
+            }
+            let _ = done_tx.send(42_u32);
+            Ok(42_u32)
+        }));
+        started_rx.await.unwrap();
+        outer.abort();
+        assert!(outer.await.unwrap_err().is_cancelled());
+        let _ = release_tx.send(());
+        let value = tokio::time::timeout(std::time::Duration::from_secs(2), done_rx)
+            .await
+            .expect("dropping run_detached must keep the lifecycle future running to completion")
+            .unwrap();
+        assert_eq!(value, 42);
+        assert!(
+            !tokio::time::timeout(std::time::Duration::from_secs(2), dropped_rx)
+                .await
+                .expect("lifecycle future must drop after completing")
+                .unwrap(),
+            "lifecycle future completed normally rather than being cancelled"
+        );
     }
 }
 

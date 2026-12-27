@@ -1,7 +1,7 @@
 //! Daemon-agnostic sandboxes: one API over the embedded runtime and the
 //! daemon client.
 
-use super::{Backend, SpacesdClient, ms, run};
+use super::{Backend, SpacesdClient, ms, run, run_detached};
 use crate::types::{ExitInfo, ImageFormat, ProcessOutput, Screenshot};
 use crate::{CuaError, Result};
 use cua_daemon_core::{CreateRequest, SandboxRecord};
@@ -1096,6 +1096,27 @@ impl Sandboxes {
         options: SandboxCreateOptions,
         progress: Option<cua_sandbox_core::progress::Sink>,
     ) -> Result<Arc<Sandbox>> {
+        if options.to_request()?.provider == Some(CoreProvider::Contrib) {
+            // Dropping the caller's future must not abort provider create mid-flight
+            // (which skips CloudSandboxes rollback and leaks instances). Keep the
+            // whole create, overlay compensation, and inline rollback running on
+            // the SDK runtime; explicit cancel_create still cancels via its token.
+            let sandboxes = Sandboxes {
+                backend: self.backend.clone(),
+            };
+            return run_detached(async move {
+                sandboxes.create_recorded_inner(options, progress).await
+            })
+            .await;
+        }
+        self.create_recorded_inner(options, progress).await
+    }
+
+    async fn create_recorded_inner(
+        &self,
+        options: SandboxCreateOptions,
+        progress: Option<cua_sandbox_core::progress::Sink>,
+    ) -> Result<Arc<Sandbox>> {
         let overlays = options.overlays.clone();
         for o in &overlays {
             o.validate()?;
@@ -1236,7 +1257,7 @@ impl Sandboxes {
             .split_once(':')
             .map(|(l, _)| l.to_string())
             .unwrap_or_default();
-        let r = run(async move { delete(&backend, &name).await }).await;
+        let r = run_detached(async move { delete(&backend, &name).await }).await;
         super::telemetry::sandbox_deleted(&location, &r);
         r
     }
@@ -2106,7 +2127,7 @@ impl Sandbox {
     pub async fn delete(&self) -> Result<()> {
         let backend = self.backend.clone();
         let name = self.info.id.clone();
-        let r = run(async move { delete(&backend, &name).await }).await;
+        let r = run_detached(async move { delete(&backend, &name).await }).await;
         super::telemetry::sandbox_deleted(&self.info.location, &r);
         r
     }
@@ -3371,5 +3392,590 @@ impl Sandboxes {
             seen: Arc::default(),
             stream: Arc::new(tokio::sync::Mutex::new(stream)),
         }))
+    }
+}
+
+#[cfg(test)]
+mod byoc_drop_tests {
+    use super::*;
+    use axum::body::Bytes;
+    use axum::http::{HeaderMap, Method, StatusCode, Uri};
+    use axum::response::IntoResponse;
+    use cua_byoc::RelayAccess;
+    use cua_byoc::aliyun_ecs::{AliyunEcs, TokenStore};
+    use cua_byoc::api::Target;
+    use cua_byoc::model;
+    use cua_byoc::testing::fake_aliyun::{FakeImage, MemStore, S, dispatch_locked};
+    use cua_host::testing::FakeRelay;
+    use cua_sandbox_core::byoc::ConnectRequest;
+    use cua_spacesd_client::testing::{MockAuth, MockServer};
+    use serde_json::json;
+    use std::collections::BTreeMap;
+    use std::time::Duration;
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum B2Mode {
+        RunRetryDrop,
+        WaitOnlineThenOnline,
+        WaitOnlineFatal,
+        DeleteDrop,
+    }
+
+    struct DropCtl {
+        run_attempts: usize,
+        attempt2_entered_tx: tokio::sync::watch::Sender<bool>,
+        attempt2_release_rx: tokio::sync::watch::Receiver<bool>,
+        delete_gate_armed: bool,
+        delete_entered_tx: tokio::sync::watch::Sender<bool>,
+        delete_release_rx: tokio::sync::watch::Receiver<bool>,
+        alloc: Option<String>,
+        mid: Option<String>,
+    }
+
+    struct B2Fixture {
+        _home: tempfile::TempDir,
+        cloud: S,
+        relay: Arc<FakeRelay>,
+        store: cua_byoc::Store,
+        sandboxes: Arc<Sandboxes>,
+        ctl: Arc<std::sync::Mutex<DropCtl>>,
+        attempt2_entered_rx: tokio::sync::watch::Receiver<bool>,
+        attempt2_release_tx: tokio::sync::watch::Sender<bool>,
+        delete_entered_rx: tokio::sync::watch::Receiver<bool>,
+        delete_release_tx: tokio::sync::watch::Sender<bool>,
+        _mock_spacesd: MockServer,
+    }
+
+    fn parse_form(raw: &[u8]) -> Vec<(String, String)> {
+        fn decode(part: &[u8]) -> String {
+            let mut out = Vec::with_capacity(part.len());
+            let mut i = 0;
+            while i < part.len() {
+                if part[i] == b'+' {
+                    out.push(b' ');
+                    i += 1;
+                } else if part[i] == b'%' && i + 2 < part.len() {
+                    let hex = std::str::from_utf8(&part[i + 1..i + 3]).unwrap_or("");
+                    match u8::from_str_radix(hex, 16) {
+                        Ok(b) => {
+                            out.push(b);
+                            i += 3;
+                        }
+                        Err(_) => {
+                            out.push(part[i]);
+                            i += 1;
+                        }
+                    }
+                } else {
+                    out.push(part[i]);
+                    i += 1;
+                }
+            }
+            String::from_utf8_lossy(&out).into_owned()
+        }
+        raw.split(|b| *b == b'&')
+            .filter(|p| !p.is_empty())
+            .map(|pair| {
+                let eq = pair.iter().position(|b| *b == b'=');
+                match eq {
+                    Some(i) => (decode(&pair[..i]), decode(&pair[i + 1..])),
+                    None => (decode(pair), String::new()),
+                }
+            })
+            .collect()
+    }
+
+    fn b2_options(name: &str) -> SandboxCreateOptions {
+        let mut o = SandboxCreateOptions::new("aliyun-ecs", "windows");
+        o.name = Some(name.to_string());
+        o.kind = Some("vm".into());
+        o.runtime = Some("native".into());
+        o.disk_gb = Some(100);
+        o.ready_timeout_ms = Some(45_000);
+        o
+    }
+
+    fn instance_rows(store: &cua_byoc::Store) -> Vec<cua_byoc::model::Resource> {
+        store
+            .resources()
+            .unwrap()
+            .into_iter()
+            .filter(|r| r.resource_type == "instance")
+            .collect()
+    }
+
+    async fn b2_fixture(mode: B2Mode) -> B2Fixture {
+        let home = tempfile::tempdir().unwrap();
+        let store = cua_byoc::Store::new(home.path());
+        let cloud: S = Arc::default();
+        cloud.lock().unwrap().add_image(FakeImage {
+            image_id: "m-2zeeqpoalo73r1psdqjb".into(),
+            image_name: "siren-chrome-win11".into(),
+            owner_alias: "self".into(),
+            os_type: "windows".into(),
+            arch: "x86_64".into(),
+            status: "Available".into(),
+            creation_time: "2026-10-31T17:14:23Z".into(),
+            size_gb: 100,
+            ..Default::default()
+        });
+
+        let relay = Arc::new(FakeRelay::start().await);
+        relay.add_account("acct-tok", "user-1", Some("ada@example.com"));
+        let mock_spacesd = MockServer::start(MockAuth::default()).await;
+        let mock_url = mock_spacesd.url();
+
+        let (attempt2_entered_tx, attempt2_entered_rx) = tokio::sync::watch::channel(false);
+        let (attempt2_release_tx, attempt2_release_rx) = tokio::sync::watch::channel(false);
+        let (delete_entered_tx, delete_entered_rx) = tokio::sync::watch::channel(false);
+        let (delete_release_tx, delete_release_rx) = tokio::sync::watch::channel(false);
+
+        let ctl = Arc::new(std::sync::Mutex::new(DropCtl {
+            run_attempts: 0,
+            attempt2_entered_tx,
+            attempt2_release_rx,
+            delete_gate_armed: false,
+            delete_entered_tx,
+            delete_release_rx,
+            alloc: None,
+            mid: None,
+        }));
+
+        let s_proxy = cloud.clone();
+        let ctl_proxy = ctl.clone();
+        let relay_hook = relay.clone();
+        let app = axum::Router::new().fallback(
+            move |method: Method, uri: Uri, headers: HeaderMap, body: Bytes| {
+                let s_proxy = s_proxy.clone();
+                let ctl_proxy = ctl_proxy.clone();
+                let relay_hook = relay_hook.clone();
+                let mock_url = mock_url.clone();
+                async move {
+                    let mut params: BTreeMap<String, String> = BTreeMap::new();
+                    if let Some(q) = uri.query() {
+                        for (k, v) in parse_form(q.as_bytes()) {
+                            params.insert(k, v);
+                        }
+                    }
+                    for (k, v) in parse_form(&body) {
+                        params.insert(k, v);
+                    }
+                    let action = headers
+                        .get("x-acs-action")
+                        .and_then(|v| v.to_str().ok())
+                        .map(str::to_string)
+                        .or_else(|| params.get("Action").cloned())
+                        .unwrap_or_default();
+                    let is_dry = params.get("DryRun").map(String::as_str) == Some("true")
+                        || String::from_utf8_lossy(&body).contains("DryRun=true")
+                        || uri.query().is_some_and(|q| q.contains("DryRun=true"));
+
+                    let run_step = if action == "RunInstances" && !is_dry {
+                        let mut c = ctl_proxy.lock().unwrap();
+                        c.run_attempts += 1;
+                        Some((
+                            c.run_attempts,
+                            c.attempt2_entered_tx.clone(),
+                            c.attempt2_release_rx.clone(),
+                        ))
+                    } else {
+                        None
+                    };
+                    if let Some((attempt, entered_tx, mut rel_rx)) = run_step {
+                        if mode == B2Mode::RunRetryDrop && attempt == 1 {
+                            return (
+                                StatusCode::SERVICE_UNAVAILABLE,
+                                axum::Json(json!({
+                                    "Code": "ServiceUnavailable",
+                                    "Message": "injected pre-allocation RunInstances 503",
+                                    "RequestId": "b2-run-503-1"
+                                })),
+                            )
+                                .into_response();
+                        }
+                        if mode == B2Mode::RunRetryDrop && attempt == 2 {
+                            let _ = entered_tx.send(true);
+                            let _ = rel_rx.wait_for(|v| *v).await;
+                        }
+                    }
+
+                    let delete_step = {
+                        let c = ctl_proxy.lock().unwrap();
+                        (mode == B2Mode::DeleteDrop
+                            && action == "DeleteInstance"
+                            && c.delete_gate_armed)
+                            .then(|| (c.delete_entered_tx.clone(), c.delete_release_rx.clone()))
+                    };
+                    if let Some((entered_tx, mut rel_rx)) = delete_step {
+                        let _ = entered_tx.send(true);
+                        let _ = rel_rx.wait_for(|v| *v).await;
+                    }
+
+                    let before_keys: std::collections::BTreeSet<String> =
+                        if action == "RunInstances" {
+                            s_proxy.lock().unwrap().instances.keys().cloned().collect()
+                        } else {
+                            Default::default()
+                        };
+                    let (resp, hooks) = {
+                        let mut f = s_proxy.lock().unwrap();
+                        dispatch_locked(&mut f, &method, &uri, &headers, &body)
+                    };
+                    hooks.fire();
+
+                    if action == "RunInstances" && !is_dry && resp.status().is_success() {
+                        let new_id = {
+                            let f = s_proxy.lock().unwrap();
+                            f.instances
+                                .keys()
+                                .find(|k| !before_keys.contains(*k))
+                                .cloned()
+                        };
+                        if let Some(new_id) = new_id {
+                            let mut mid = None;
+                            for i in 1..=20 {
+                                if params.get(&format!("Tag.{i}.Key")).map(String::as_str)
+                                    == Some(model::tag::MACHINE)
+                                {
+                                    mid = params.get(&format!("Tag.{i}.Value")).cloned();
+                                }
+                            }
+                            let mid = mid.expect("RunInstances carries machine tag");
+                            {
+                                let mut c = ctl_proxy.lock().unwrap();
+                                c.alloc = Some(new_id);
+                                c.mid = Some(mid.clone());
+                            }
+                            relay_hook.tunnel(&mid, &mock_url);
+                            if !matches!(
+                                mode,
+                                B2Mode::WaitOnlineThenOnline | B2Mode::WaitOnlineFatal
+                            ) {
+                                relay_hook.set_online(&mid, true, "0.16.5");
+                            }
+                        }
+                    }
+
+                    resp.into_response()
+                }
+            },
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy_url = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let tok: Arc<dyn TokenStore> = Arc::new(MemStore::default());
+        tok.save("LTAI_TEST_AK:secret123").unwrap();
+        let api = Arc::new(
+            AliyunEcs::with_endpoints(&proxy_url, &proxy_url, &proxy_url, tok, None)
+                .with_poll(Duration::from_millis(5)),
+        );
+        let relay_access = RelayAccess::new(
+            relay.url.clone(),
+            Arc::new(cua_host::relay::StaticToken("acct-tok".into())),
+        );
+        let core_sbx = cua_byoc::install_with(
+            cua_sandbox_core::Sandboxes::builder().state_dir(home.path().join("sandboxes")),
+            home.path(),
+            vec![api],
+            relay_access,
+        )
+        .build();
+        core_sbx
+            .clouds()
+            .unwrap()
+            .connect_with(&ConnectRequest {
+                target: Target {
+                    provider: "aliyun-ecs".into(),
+                    region: Some("cn-hangzhou".into()),
+                    token: Some("LTAI_TEST_AK:secret123".into()),
+                    windows_image_id: Some("m-2zeeqpoalo73r1psdqjb".into()),
+                    relay_url: Some(relay.url.clone()),
+                    ..Default::default()
+                },
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+
+        let providers = core_sbx.contrib_providers();
+        let rt = {
+            let _guard = super::super::runtime().enter();
+            cua_daemon_core::Runtime::new(cua_daemon_core::RuntimeConfig {
+                state_dir: Some(home.path().join("sandboxes")),
+                spaces_home: Some(home.path().to_path_buf()),
+                providers: Some(providers),
+                ..Default::default()
+            })
+            .unwrap()
+        };
+        // Embedded `Runtime` has no background cloud auto-sweep: only inline provider
+        // rollback (or drop-to-discard compensation) can clean a failed create here.
+        let sandboxes = super::super::Cua::from_runtime(rt).sandboxes();
+
+        B2Fixture {
+            _home: home,
+            cloud,
+            relay,
+            store,
+            sandboxes,
+            ctl,
+            attempt2_entered_rx,
+            attempt2_release_tx,
+            delete_entered_rx,
+            delete_release_tx,
+            _mock_spacesd: mock_spacesd,
+        }
+    }
+
+    async fn wait_for<F, Fut>(budget: Duration, what: &str, mut check: F)
+    where
+        F: FnMut() -> Fut,
+        Fut: std::future::Future<Output = bool>,
+    {
+        let deadline = tokio::time::Instant::now() + budget;
+        loop {
+            if check().await {
+                return;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "timed out waiting for {what}"
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+
+    async fn alloc_and_mid(ctl: &std::sync::Mutex<DropCtl>) -> Option<(String, String)> {
+        let c = ctl.lock().unwrap();
+        c.alloc.clone().zip(c.mid.clone())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn dropped_embedded_create_during_run_instances_retry_still_converges() {
+        let _env = super::super::test_env::EnvGuard::isolated();
+        let fix = b2_fixture(B2Mode::RunRetryDrop).await;
+        let name = "b2-run-retry-drop";
+        let sandboxes = fix.sandboxes.clone();
+        let task = tokio::spawn(async move { sandboxes.create(b2_options(name)).await });
+
+        let mut entered_rx = fix.attempt2_entered_rx.clone();
+        tokio::time::timeout(Duration::from_secs(15), entered_rx.wait_for(|v| *v))
+            .await
+            .expect("RunInstances retry attempt 2 must be reached")
+            .unwrap();
+        assert_eq!(fix.ctl.lock().unwrap().run_attempts, 2);
+        assert!(
+            fix.cloud.lock().unwrap().instances.is_empty(),
+            "attempt 2 is still gated before allocating"
+        );
+        assert!(
+            instance_rows(&fix.store).iter().all(|r| r.id.is_empty()),
+            "no concrete instance persisted before retry completes"
+        );
+
+        task.abort();
+        assert!(task.await.is_err_and(|e| e.is_cancelled()));
+        fix.attempt2_release_tx.send(true).unwrap();
+
+        let alloc = {
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(40);
+            loop {
+                let concrete: Vec<_> = instance_rows(&fix.store)
+                    .into_iter()
+                    .filter(|r| !r.id.is_empty() && r.state == "running")
+                    .collect();
+                if concrete.len() == 1 && fix.sandboxes.get(name.to_string()).await.is_ok() {
+                    break concrete[0].id.clone();
+                }
+                assert!(
+                    tokio::time::Instant::now() < deadline,
+                    "dropped RunInstances retry create never converged to running"
+                );
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        };
+        assert_eq!(fix.ctl.lock().unwrap().run_attempts, 2);
+        assert!(fix.cloud.lock().unwrap().instances.contains_key(&alloc));
+        assert_eq!(fix.cloud.lock().unwrap().count_calls("DeleteInstance"), 0);
+        let audit = fix.store.audit_entries(500).unwrap();
+        assert!(
+            audit
+                .iter()
+                .any(|a| a.action == "resource_confirmed" && a.outcome == "ok" && a.id == alloc),
+            "expected resource_confirmed for {alloc}: {audit:?}"
+        );
+        assert!(
+            !audit.iter().any(|a| a.action == "resource_deleted"),
+            "dropped create must not delete the allocated instance: {audit:?}"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn dropped_embedded_create_during_wait_online_then_online_converges_without_sweep() {
+        let _env = super::super::test_env::EnvGuard::isolated();
+        let fix = b2_fixture(B2Mode::WaitOnlineThenOnline).await;
+        let name = "b2-wait-online";
+        let sandboxes = fix.sandboxes.clone();
+        let task = tokio::spawn(async move { sandboxes.create(b2_options(name)).await });
+
+        wait_for(
+            Duration::from_secs(15),
+            "persisted concrete pending instance",
+            || {
+                let ctl = &fix.ctl;
+                let store = &fix.store;
+                let relay = &fix.relay;
+                async move {
+                    let Some((alloc, mid)) = alloc_and_mid(ctl).await else {
+                        return false;
+                    };
+                    let persisted = instance_rows(store)
+                        .iter()
+                        .any(|r| r.id == alloc && r.state == "pending");
+                    let offline = relay.machine(&mid).is_some_and(|m| !m.online);
+                    persisted && offline
+                }
+            },
+        )
+        .await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let (alloc, mid) = alloc_and_mid(&fix.ctl).await.unwrap();
+
+        task.abort();
+        assert!(task.await.is_err_and(|e| e.is_cancelled()));
+        fix.relay.set_online(&mid, true, "0.16.5");
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(40);
+        loop {
+            let running = instance_rows(&fix.store)
+                .iter()
+                .any(|r| r.id == alloc && r.state == "running");
+            if running && fix.sandboxes.get(name.to_string()).await.is_ok() {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "dropped wait_online create never came online after drop"
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(fix.cloud.lock().unwrap().instances.contains_key(&alloc));
+        assert_eq!(fix.cloud.lock().unwrap().count_calls("DeleteInstance"), 0);
+        let audit = fix.store.audit_entries(500).unwrap();
+        assert!(
+            audit
+                .iter()
+                .any(|a| a.action == "resource_confirmed" && a.outcome == "ok" && a.id == alloc),
+            "expected resource_confirmed after detached wait_online: {audit:?}"
+        );
+        assert!(!audit.iter().any(|a| a.action == "resource_deleted"));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn dropped_embedded_create_during_wait_online_fatal_rolls_back_inline_without_sweep() {
+        let _env = super::super::test_env::EnvGuard::isolated();
+        let fix = b2_fixture(B2Mode::WaitOnlineFatal).await;
+        let name = "b2-wait-online-fatal";
+        let sandboxes = fix.sandboxes.clone();
+        let task = tokio::spawn(async move { sandboxes.create(b2_options(name)).await });
+
+        wait_for(
+            Duration::from_secs(15),
+            "persisted concrete pending instance",
+            || {
+                let ctl = &fix.ctl;
+                let store = &fix.store;
+                let relay = &fix.relay;
+                async move {
+                    let Some((alloc, mid)) = alloc_and_mid(ctl).await else {
+                        return false;
+                    };
+                    let persisted = instance_rows(store)
+                        .iter()
+                        .any(|r| r.id == alloc && r.state == "pending");
+                    let offline = relay.machine(&mid).is_some_and(|m| !m.online);
+                    persisted && offline
+                }
+            },
+        )
+        .await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let (alloc, _mid) = alloc_and_mid(&fix.ctl).await.unwrap();
+
+        task.abort();
+        assert!(task.await.is_err_and(|e| e.is_cancelled()));
+        fix.relay.fail_reads(&[401; 32]);
+
+        wait_for(
+            Duration::from_secs(30),
+            "inline provider rollback after fatal wait_online error",
+            || async {
+                let deleted_in_cloud = !fix.cloud.lock().unwrap().instances.contains_key(&alloc);
+                let no_instance_rows = instance_rows(&fix.store).is_empty();
+                let rollback_ok = fix.store.audit_entries(500).unwrap().iter().any(|a| {
+                    a.action == "resource_deleted"
+                        && a.actor == "rollback"
+                        && a.outcome == "ok"
+                        && a.id == alloc
+                });
+                deleted_in_cloud && no_instance_rows && rollback_ok
+            },
+        )
+        .await;
+
+        assert_eq!(fix.cloud.lock().unwrap().count_calls("DeleteInstance"), 1);
+        assert_eq!(instance_rows(&fix.store).len(), 0);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn dropped_embedded_delete_finishes_cloud_delete_and_forgets_store() {
+        let _env = super::super::test_env::EnvGuard::isolated();
+        let fix = b2_fixture(B2Mode::DeleteDrop).await;
+        let name = "b2-delete-drop";
+        let sb = tokio::time::timeout(
+            Duration::from_secs(45),
+            fix.sandboxes.create(b2_options(name)),
+        )
+        .await
+        .expect("initial create timed out")
+        .expect("initial create failed");
+        let alloc = {
+            let rows = instance_rows(&fix.store);
+            assert_eq!(
+                rows.len(),
+                1,
+                "expected one instance row after create: {rows:?}"
+            );
+            rows[0].id.clone()
+        };
+        assert!(fix.cloud.lock().unwrap().instances.contains_key(&alloc));
+
+        fix.ctl.lock().unwrap().delete_gate_armed = true;
+        let sandboxes = fix.sandboxes.clone();
+        let task = tokio::spawn(async move { sandboxes.delete(name.to_string()).await });
+        let mut entered_rx = fix.delete_entered_rx.clone();
+        tokio::time::timeout(Duration::from_secs(10), entered_rx.wait_for(|v| *v))
+            .await
+            .expect("DeleteInstance must reach the gated handler")
+            .unwrap();
+        assert!(fix.cloud.lock().unwrap().instances.contains_key(&alloc));
+
+        task.abort();
+        assert!(task.await.is_err_and(|e| e.is_cancelled()));
+        fix.delete_release_tx.send(true).unwrap();
+
+        wait_for(
+            Duration::from_secs(20),
+            "cloud delete and store forget",
+            || async {
+                !fix.cloud.lock().unwrap().instances.contains_key(&alloc)
+                    && instance_rows(&fix.store).iter().all(|r| r.id != alloc)
+            },
+        )
+        .await;
+        assert_eq!(fix.cloud.lock().unwrap().count_calls("DeleteInstance"), 1);
+        assert!(fix.sandboxes.get(name.to_string()).await.is_err());
+        drop(sb);
     }
 }

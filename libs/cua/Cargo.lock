@@ -3187,11 +3187,13 @@ name = "cua-sdk"
 version = "0.31.903"
 dependencies = [
  "async-trait",
+ "axum",
  "base64 0.22.1",
  "bytes",
  "cua-agent-setup",
  "cua-agents",
  "cua-auth",
+ "cua-byoc",
  "cua-cluster",
  "cua-create-failure",
  "cua-daemon",

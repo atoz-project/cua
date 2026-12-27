@@ -30,6 +30,10 @@ fn is_permission_denied(code: &str) -> bool {
     )
 }
 
+fn matches_expected_request(cand: &Resource, expected_request: Option<&str>) -> bool {
+    expected_request.is_some_and(|req| cand.create_request_id() == Some(req))
+}
+
 pub(crate) fn require_non_empty_id(r: &Resource, verb: &str) -> Result<()> {
     if r.id.trim().is_empty() {
         return Err(Error::InvalidArgument(format!(
@@ -1093,6 +1097,31 @@ impl AliyunEcs {
                 }
             }
 
+            // Positive foreign provenance (a different `cua-request` token, a different
+            // `cua-machine` tag, or another Cua owner's `cua-owner` label) that our
+            // atomic RunInstances tag set could not have written proves a row belongs
+            // to a different create. Provenance-free untagged rows (which a 503 or
+            // timeout can leave behind before tags apply) and rows matching our
+            // request or machine tags remain evidence about this create. Legacy
+            // records without a correlation token keep the conservative guards.
+            let our_owner_label = model::label_value(owner);
+            let proves_unrelated = |cand: &Resource| -> bool {
+                if expected_request.is_none()
+                    || matches_expected_request(cand, expected_request.as_deref())
+                    || (expected_machine.is_some()
+                        && cand.machine_id() == expected_machine.as_deref())
+                {
+                    return false;
+                }
+                cand.create_request_id().is_some()
+                    || cand.machine_id().is_some()
+                    || cand
+                        .tags
+                        .get(tag::OWNER)
+                        .map(String::as_str)
+                        .is_some_and(|o| !o.is_empty() && o != our_owner_label.as_str())
+            };
+
             if let Some(ref machine) = expected_machine {
                 let mut exact_matches = Vec::new();
                 let mut machine_conflicts = Vec::new();
@@ -1148,22 +1177,23 @@ impl AliyunEcs {
                     }
                     return Ok(PendingVerification::OwnershipChanged { state: found.state });
                 }
-                if let Some(untagged) = untagged_name_matches.into_iter().next() {
-                    if expected_request.as_deref().is_some_and(|req| {
-                        untagged
-                            .create_request_id()
-                            .is_some_and(|other| other != req)
-                    }) {
-                        return Ok(PendingVerification::Ambiguous(format!(
-                            "untagged instance {} in {region} shares pending name {expected_name} but belongs to a different creation request",
-                            untagged.id
-                        )));
-                    }
+                // A row with proven foreign provenance belongs to another create
+                // and never turns this pending create into OwnershipChanged or
+                // Ambiguous; it is left untouched and absence still converges.
+                let correlated_untagged: Vec<Resource> = untagged_name_matches
+                    .into_iter()
+                    .filter(|cand| !proves_unrelated(cand))
+                    .collect();
+                if let Some(untagged) = correlated_untagged.into_iter().next() {
                     return Ok(PendingVerification::OwnershipChanged {
                         state: untagged.state,
                     });
                 }
-                if !other_machine_name_matches.is_empty() {
+                let related_other_machine: Vec<&Resource> = other_machine_name_matches
+                    .iter()
+                    .filter(|c| !proves_unrelated(c))
+                    .collect();
+                if !related_other_machine.is_empty() {
                     return Ok(PendingVerification::Ambiguous(format!(
                         "another instance with a different machine ID in {region} shares pending name {expected_name}"
                     )));
@@ -1198,13 +1228,17 @@ impl AliyunEcs {
                 .await?;
             let all_in_region =
                 Self::parse_unique_instances(&all_raw, region, &verified_account)?;
-            // Mutable tags (like a replaced `cua-machine`) cannot prove that a
-            // live instance in the origin region is unrelated to an uncertain
-            // missing-ID create.
-            if !all_in_region.is_empty() {
+            // Unrelated instances with proven foreign provenance never manufacture
+            // Ambiguous here; correlated rows and provenance-free untagged rows
+            // (catching renames, replaced tags, or untagged post-503 creations) do.
+            let correlated_unfiltered: Vec<&Resource> = all_in_region
+                .iter()
+                .filter(|c| !proves_unrelated(c))
+                .collect();
+            if !correlated_unfiltered.is_empty() {
                 return Ok(PendingVerification::Ambiguous(format!(
-                    "filtered name/machine queries missed in {region}, but {} instance(s) still exist",
-                    all_in_region.len()
+                    "filtered name/machine queries missed in {region}, but {} instance(s) correlate with pending creation {expected_name}",
+                    correlated_unfiltered.len()
                 )));
             }
 
@@ -1229,10 +1263,14 @@ impl AliyunEcs {
                     .await?;
                 let conn_by_name =
                     Self::parse_unique_instances(&conn_by_name_raw, conn_region, &verified_account)?;
-                if !conn_by_name.is_empty() {
+                let conn_name_correlated: Vec<&Resource> = conn_by_name
+                    .iter()
+                    .filter(|c| !proves_unrelated(c))
+                    .collect();
+                if !conn_name_correlated.is_empty() {
                     return Ok(PendingVerification::Ambiguous(format!(
                         "pending record {expected_name} is recorded in {region}, but {} matching instance(s) exist in connection region {conn_region}; refusing to confirm absence or delete",
-                        conn_by_name.len()
+                        conn_name_correlated.len()
                     )));
                 }
                 if let Some(ref machine) = expected_machine {
@@ -1274,10 +1312,14 @@ impl AliyunEcs {
                     .await?;
                 let conn_all =
                     Self::parse_unique_instances(&conn_all_raw, conn_region, &verified_account)?;
-                if !conn_all.is_empty() {
+                let conn_all_correlated: Vec<&Resource> = conn_all
+                    .iter()
+                    .filter(|c| !proves_unrelated(c))
+                    .collect();
+                if !conn_all_correlated.is_empty() {
                     return Ok(PendingVerification::Ambiguous(format!(
-                        "pending record {expected_name} is recorded in {region}, which is empty, while {} instance(s) still exist in connection region {conn_region}; refusing to confirm absence",
-                        conn_all.len()
+                        "pending record {expected_name} is recorded in {region}, which is empty, while {} correlated instance(s) exist in connection region {conn_region}; refusing to confirm absence",
+                        conn_all_correlated.len()
                     )));
                 }
             }

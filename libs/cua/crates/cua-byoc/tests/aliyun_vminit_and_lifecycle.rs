@@ -5644,3 +5644,1226 @@ async fn failed_create_reports_allocated_origin_and_initializing_rollback_conver
     assert!(!fix.s.lock().unwrap().instances.contains_key(&record.id));
     assert!(!store.resources().unwrap().iter().any(|r| r.id == record.id));
 }
+
+fn r7_seed_vm(
+    f: &mut cua_byoc::testing::fake_aliyun::FakeAliyun,
+    id: &str,
+    name: &str,
+    region: &str,
+    tags: &[(&str, &str)],
+) {
+    let mut t = BTreeMap::new();
+    for (k, v) in tags {
+        t.insert((*k).to_string(), (*v).to_string());
+    }
+    f.seed_instance(FakeInstance {
+        instance_id: id.into(),
+        instance_name: name.into(),
+        region_id: region.into(),
+        status: "Running".into(),
+        tags: t,
+        ..Default::default()
+    });
+}
+
+async fn r7_pending_with_own_instance_removed(
+    fix: &ForbiddenDeleteFixture,
+    store: &cua_byoc::Store,
+    name: &str,
+) -> Resource {
+    {
+        let mut f = fix.s.lock().unwrap();
+        f.forbidden_actions.remove("ecs:DeleteInstance");
+        f.omit_run_instance_ids = true;
+        f.describe_instances_omit_total_count = true;
+    }
+    assert!(fix.sbx.create(windows_options(name)).await.is_err());
+    let pending = store
+        .resources()
+        .unwrap()
+        .into_iter()
+        .find(|r| r.resource_type == "instance" && r.id.is_empty())
+        .unwrap();
+    {
+        let mut f = fix.s.lock().unwrap();
+        f.instances.clear();
+        f.describe_instances_omit_total_count = false;
+        f.describe_instances_response = None;
+        f.calls.clear();
+    }
+    pending
+}
+
+fn r7_store_replace(store: &cua_byoc::Store, before: &Resource, after: Resource) {
+    store.forget(before).unwrap();
+    store.record(after).unwrap();
+}
+
+#[tokio::test]
+async fn r7_pending_unrelated_instances_converge_and_are_never_deleted() {
+    use cua_byoc::api::PendingVerification;
+
+    let _env_lock = ENV_LOCK.lock().await;
+    let _env = EnvGuard::clear();
+
+    for case in [
+        "foreign-request-token-only",
+        "foreign-owner-label-only",
+        "same-name-other-machine-other-request",
+        "same-name-foreign-owner-untagged-machine",
+        "conn-region-unrelated-only",
+    ] {
+        for mode in ["manual-sweep", "disconnect", "auto-sweep-then-disconnect"] {
+            let fix = ForbiddenDeleteFixture::start().await;
+            let store = cua_byoc::Store::new(fix.home.path());
+            let label = format!("r7-{case}-{mode}");
+            let mut pending = r7_pending_with_own_instance_removed(&fix, &store, &label).await;
+            let req_token = pending.tags.get("cua-request").cloned().unwrap();
+            assert!(!req_token.is_empty());
+            assert!(!pending.machine.is_empty());
+
+            let before_replace = pending.clone();
+            let mut seeded_unrelated: Vec<String> = Vec::new();
+            let seed_orphan = mode != "disconnect";
+            {
+                let mut f = fix.s.lock().unwrap();
+                match case {
+                    "foreign-request-token-only" => {
+                        r7_seed_vm(
+                            &mut f,
+                            "i-foreign-req",
+                            "other-team-vm",
+                            "cn-hangzhou",
+                            &[("cua-request", "req-other-create-token")],
+                        );
+                        seeded_unrelated.push("i-foreign-req".into());
+                    }
+                    "foreign-owner-label-only" => {
+                        r7_seed_vm(
+                            &mut f,
+                            "i-foreign-owner",
+                            "foreign-owner-vm",
+                            "cn-hangzhou",
+                            &[
+                                ("cua-managed", "true"),
+                                ("cua-owner", "someone-else-owner-label"),
+                            ],
+                        );
+                        seeded_unrelated.push("i-foreign-owner".into());
+                    }
+                    "same-name-other-machine-other-request" => {
+                        r7_seed_vm(
+                            &mut f,
+                            "i-same-name",
+                            &pending.name,
+                            "cn-hangzhou",
+                            &[
+                                ("cua-machine", "m-unrelated-machine"),
+                                ("cua-request", "req-unrelated-token"),
+                            ],
+                        );
+                        seeded_unrelated.push("i-same-name".into());
+                    }
+                    "same-name-foreign-owner-untagged-machine" => {
+                        r7_seed_vm(
+                            &mut f,
+                            "i-same-name-owner",
+                            &pending.name,
+                            "cn-hangzhou",
+                            &[("cua-owner", "someone-else-owner-label")],
+                        );
+                        seeded_unrelated.push("i-same-name-owner".into());
+                    }
+                    "conn-region-unrelated-only" => {
+                        pending.region = "cn-beijing".into();
+                        r7_seed_vm(
+                            &mut f,
+                            "i-conn-other-token",
+                            &pending.name,
+                            "cn-hangzhou",
+                            &[("cua-request", "req-conn-other")],
+                        );
+                        r7_seed_vm(
+                            &mut f,
+                            "i-conn-foreign-machine",
+                            "different-conn-vm",
+                            "cn-hangzhou",
+                            &[("cua-machine", "m-conn-foreign")],
+                        );
+                        seeded_unrelated.push("i-conn-other-token".into());
+                        seeded_unrelated.push("i-conn-foreign-machine".into());
+                    }
+                    _ => unreachable!(),
+                }
+                if seed_orphan {
+                    let origin_region = pending.region.clone();
+                    r7_seed_vm(
+                        &mut f,
+                        "i-orphan",
+                        "expired-orphan-vm",
+                        &origin_region,
+                        &[
+                            ("cua-managed", "true"),
+                            ("cua-owner", fix.owner_tag.as_str()),
+                            ("cua-machine", "m-expired-orphan"),
+                            ("cua-expires", "1"),
+                        ],
+                    );
+                }
+            }
+            pending.created = model::now();
+            r7_store_replace(&store, &before_replace, pending.clone());
+
+            let conn = store.connection("aliyun-ecs").unwrap().unwrap();
+            let v = fix
+                .api
+                .verify_pending(&conn, &pending, &fix.owner)
+                .await
+                .unwrap();
+            assert_eq!(v, PendingVerification::Absent, "{case}: {v:?}");
+
+            if mode == "disconnect" {
+                let err = fix
+                    .clouds()
+                    .disconnect("aliyun-ecs", false)
+                    .await
+                    .unwrap_err();
+                assert!(err.to_string().contains("unverified:"), "{case}: {err}");
+                assert!(store.connection("aliyun-ecs").unwrap().is_some());
+            } else {
+                let s1 = fix
+                    .clouds()
+                    .sweep(Some("aliyun-ecs"), false, false)
+                    .await
+                    .unwrap();
+                assert!(
+                    s1.resources
+                        .iter()
+                        .any(|r| r.resource.resource_type == "instance" && r.action == "keep"),
+                    "{case}/{mode}: missing pending keep row: {s1:?}"
+                );
+                assert!(
+                    store
+                        .resources()
+                        .unwrap()
+                        .iter()
+                        .any(|r| r.resource_type == "instance" && r.id.is_empty()),
+                    "{case}/{mode}: pending record removed during grace"
+                );
+                assert!(
+                    fix.s.lock().unwrap().instances.contains_key("i-orphan"),
+                    "{case}/{mode}: grace must still protect orphans while pending is unresolved"
+                );
+                assert_eq!(fix.s.lock().unwrap().count_calls("DeleteInstance"), 0);
+            }
+            {
+                let f = fix.s.lock().unwrap();
+                for id in &seeded_unrelated {
+                    assert!(
+                        f.instances.contains_key(id),
+                        "{case}: {id} deleted in grace"
+                    );
+                }
+            }
+
+            let before_age = pending.clone();
+            pending.created = 1;
+            r7_store_replace(&store, &before_age, pending.clone());
+
+            match mode {
+                "manual-sweep" => {
+                    let s2 = fix
+                        .clouds()
+                        .sweep(Some("aliyun-ecs"), false, false)
+                        .await
+                        .unwrap();
+                    assert!(
+                        s2.resources
+                            .iter()
+                            .any(|r| r.resource.resource_type == "instance"
+                                && r.action == "forgotten"
+                                && r.resource.state == "gone"),
+                        "{case}: aged unrelated pending must be forgotten: {s2:?}"
+                    );
+                    assert!(
+                        s2.resources
+                            .iter()
+                            .any(|r| r.resource.id == "i-orphan" && r.action == "deleted"),
+                        "{case}: orphan sweep must unwedge once pending resolves: {s2:?}"
+                    );
+                    let f = fix.s.lock().unwrap();
+                    assert!(
+                        !f.instances.contains_key("i-orphan"),
+                        "{case}: expired orphan must be deleted"
+                    );
+                    assert_eq!(
+                        f.count_calls("DeleteInstance"),
+                        1,
+                        "{case}: only orphan deleted"
+                    );
+                    for id in &seeded_unrelated {
+                        assert!(
+                            f.instances.contains_key(id),
+                            "{case}: unrelated {id} must survive sweep"
+                        );
+                        assert!(
+                            !s2.resources
+                                .iter()
+                                .any(|r| r.resource.id == *id && r.action == "deleted"),
+                            "{case}: unrelated {id} reported deleted"
+                        );
+                    }
+                    assert!(
+                        store
+                            .resources()
+                            .unwrap()
+                            .iter()
+                            .all(|r| !(r.resource_type == "instance" && r.id.is_empty())),
+                        "{case}: no empty-ID record left in store"
+                    );
+                }
+                "disconnect" => {
+                    fix.clouds()
+                        .disconnect("aliyun-ecs", false)
+                        .await
+                        .unwrap_or_else(|e| {
+                            panic!("{case}: disconnect must converge after grace: {e}")
+                        });
+                    assert!(store.connection("aliyun-ecs").unwrap().is_none());
+                    let f = fix.s.lock().unwrap();
+                    assert_eq!(f.count_calls("DeleteInstance"), 0, "{case}");
+                    for id in &seeded_unrelated {
+                        assert!(f.instances.contains_key(id), "{case}: {id} deleted");
+                    }
+                }
+                "auto-sweep-then-disconnect" => {
+                    let auto = fix.clouds().auto_sweep().await.unwrap();
+                    assert!(
+                        auto.resources
+                            .iter()
+                            .any(|r| r.resource.id == "i-orphan" && r.action == "deleted"),
+                        "{case}: auto-sweep must unwedge orphans on ConfirmedAbsent: {auto:?}"
+                    );
+                    assert_eq!(
+                        fix.s.lock().unwrap().count_calls("DeleteInstance"),
+                        1,
+                        "{case}: only orphan deleted by auto-sweep"
+                    );
+                    fix.clouds()
+                        .disconnect("aliyun-ecs", false)
+                        .await
+                        .unwrap_or_else(|e| {
+                            panic!("{case}: disconnect after auto-sweep must succeed: {e}")
+                        });
+                    assert!(store.connection("aliyun-ecs").unwrap().is_none());
+                    let f = fix.s.lock().unwrap();
+                    assert_eq!(f.count_calls("DeleteInstance"), 1, "{case}");
+                    for id in &seeded_unrelated {
+                        assert!(f.instances.contains_key(id), "{case}: {id} deleted");
+                    }
+                }
+                _ => unreachable!(),
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn r7_unallocated_pending_with_unrelated_vm_converges_without_grace_wait() {
+    use cua_byoc::api::PendingVerification;
+
+    let _env_lock = ENV_LOCK.lock().await;
+    let _env = EnvGuard::clear();
+
+    let fix = ForbiddenDeleteFixture::start().await;
+    let store = cua_byoc::Store::new(fix.home.path());
+    let mut pending = r7_pending_with_own_instance_removed(&fix, &store, "r7-unallocated").await;
+    {
+        let mut f = fix.s.lock().unwrap();
+        r7_seed_vm(
+            &mut f,
+            "i-noncua",
+            "unrelated-box",
+            "cn-hangzhou",
+            &[("env", "prod")],
+        );
+        r7_seed_vm(
+            &mut f,
+            "i-same-name-noncua",
+            &pending.name,
+            "cn-hangzhou",
+            &[],
+        );
+        f.calls.clear();
+    }
+    let before = pending.clone();
+    pending
+        .extra
+        .insert("create_allocation".into(), "unallocated".into());
+    pending.created = model::now();
+    r7_store_replace(&store, &before, pending.clone());
+
+    let conn = store.connection("aliyun-ecs").unwrap().unwrap();
+    let v = fix
+        .api
+        .verify_pending(&conn, &pending, &fix.owner)
+        .await
+        .unwrap();
+    assert_eq!(v, PendingVerification::Absent);
+    fix.clouds().disconnect("aliyun-ecs", false).await.unwrap();
+    assert!(store.connection("aliyun-ecs").unwrap().is_none());
+    let f = fix.s.lock().unwrap();
+    assert_eq!(f.count_calls("DeleteInstance"), 0);
+    assert!(f.instances.contains_key("i-noncua"));
+    assert!(f.instances.contains_key("i-same-name-noncua"));
+}
+
+#[tokio::test]
+async fn r7_pending_verification_preserves_correlated_legacy_and_region_guards() {
+    use cua_byoc::api::PendingVerification;
+
+    let _env_lock = ENV_LOCK.lock().await;
+    let _env = EnvGuard::clear();
+
+    for case in [
+        "legacy-no-request-noncua",
+        "machine-tag-other-request",
+        "unfiltered-correlated-request-only",
+        "same-name-other-machine-same-request",
+        "conn-region-correlated-by-name",
+        "conn-region-correlated-in-unfiltered",
+        "provenance-free-untagged-in-origin",
+        "same-name-provenance-free-untagged",
+    ] {
+        let fix = ForbiddenDeleteFixture::start().await;
+        let store = cua_byoc::Store::new(fix.home.path());
+        let mut pending =
+            r7_pending_with_own_instance_removed(&fix, &store, &format!("r7-guard-{case}")).await;
+        let req_token = pending.tags.get("cua-request").cloned().unwrap();
+        let expected_machine = pending.tags.get("cua-machine").cloned().unwrap();
+        let expect_ownership_changed = case == "same-name-provenance-free-untagged";
+
+        let before = pending.clone();
+        pending.created = 1;
+        let guard_id = format!("i-guard-{case}");
+        {
+            let mut f = fix.s.lock().unwrap();
+            match case {
+                "legacy-no-request-noncua" => {
+                    pending.tags.remove("cua-request");
+                    pending.extra.remove("create_request");
+                    r7_seed_vm(&mut f, &guard_id, "unrelated-noncua-vm", "cn-hangzhou", &[]);
+                }
+                "machine-tag-other-request" => {
+                    r7_seed_vm(
+                        &mut f,
+                        &guard_id,
+                        "different-name",
+                        "cn-hangzhou",
+                        &[
+                            ("cua-machine", expected_machine.as_str()),
+                            ("cua-request", "req-different-create"),
+                            ("cua-owner", "someone-else-owner-label"),
+                        ],
+                    );
+                }
+                "unfiltered-correlated-request-only" => {
+                    r7_seed_vm(
+                        &mut f,
+                        &guard_id,
+                        "totally-renamed-vm",
+                        "cn-hangzhou",
+                        &[
+                            ("cua-request", req_token.as_str()),
+                            ("cua-owner", "someone-else-owner-label"),
+                        ],
+                    );
+                }
+                "same-name-other-machine-same-request" => {
+                    r7_seed_vm(
+                        &mut f,
+                        &guard_id,
+                        &pending.name,
+                        "cn-hangzhou",
+                        &[
+                            ("cua-machine", "m-other-machine"),
+                            ("cua-request", req_token.as_str()),
+                            ("cua-owner", "someone-else-owner-label"),
+                        ],
+                    );
+                }
+                "conn-region-correlated-by-name" => {
+                    pending.region = "cn-beijing".into();
+                    r7_seed_vm(
+                        &mut f,
+                        &guard_id,
+                        &pending.name,
+                        "cn-hangzhou",
+                        &[
+                            ("cua-request", req_token.as_str()),
+                            ("cua-owner", "someone-else-owner-label"),
+                        ],
+                    );
+                }
+                "conn-region-correlated-in-unfiltered" => {
+                    pending.region = "cn-beijing".into();
+                    r7_seed_vm(
+                        &mut f,
+                        &guard_id,
+                        "renamed-elsewhere",
+                        "cn-hangzhou",
+                        &[
+                            ("cua-request", req_token.as_str()),
+                            ("cua-owner", "someone-else-owner-label"),
+                        ],
+                    );
+                }
+                "provenance-free-untagged-in-origin" => {
+                    r7_seed_vm(
+                        &mut f,
+                        &guard_id,
+                        "unrelated-looking-untagged",
+                        "cn-hangzhou",
+                        &[],
+                    );
+                }
+                "same-name-provenance-free-untagged" => {
+                    r7_seed_vm(&mut f, &guard_id, &pending.name, "cn-hangzhou", &[]);
+                }
+                _ => unreachable!(),
+            }
+            f.calls.clear();
+        }
+        r7_store_replace(&store, &before, pending.clone());
+
+        let conn = store.connection("aliyun-ecs").unwrap().unwrap();
+        let v = fix
+            .api
+            .verify_pending(&conn, &pending, &fix.owner)
+            .await
+            .unwrap();
+        if expect_ownership_changed {
+            assert!(
+                matches!(v, PendingVerification::OwnershipChanged { .. }),
+                "{case}: expected OwnershipChanged guard, got {v:?}"
+            );
+        } else {
+            assert!(
+                matches!(v, PendingVerification::Ambiguous(_)),
+                "{case}: expected Ambiguous guard, got {v:?}"
+            );
+        }
+
+        let swept = fix
+            .clouds()
+            .sweep(Some("aliyun-ecs"), false, false)
+            .await
+            .unwrap();
+        assert!(
+            swept
+                .resources
+                .iter()
+                .any(|r| r.resource.resource_type == "instance" && r.action == "keep")
+                && !swept.resources.iter().any(|r| r.action == "forgotten"),
+            "{case}: aged guarded pending must be kept, not forgotten: {swept:?}"
+        );
+        assert!(
+            store
+                .resources()
+                .unwrap()
+                .iter()
+                .any(|r| r.resource_type == "instance" && r.id.is_empty())
+        );
+        let err = fix
+            .clouds()
+            .disconnect("aliyun-ecs", false)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("unverified:"), "{case}: {err}");
+        assert!(store.connection("aliyun-ecs").unwrap().is_some());
+        let f = fix.s.lock().unwrap();
+        assert!(
+            f.instances.contains_key(&guard_id),
+            "{case}: guard VM alive"
+        );
+        assert_eq!(f.count_calls("DeleteInstance"), 0, "{case}");
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum R7PersistFault {
+    MalformedSandboxJson,
+    ForeignSandboxBinding,
+    PreExistingConcreteRow,
+    TmpDirOnPersist,
+    TmpDirAfterOnline,
+    RollbackDeleteFails,
+}
+
+struct R7PersistCtl {
+    fault: R7PersistFault,
+    home: std::path::PathBuf,
+    tmp_dir: std::path::PathBuf,
+    malformed_path: std::path::PathBuf,
+    malformed_bytes: Vec<u8>,
+    binding_path: std::path::PathBuf,
+    binding_bytes: Vec<u8>,
+    allocated_id: Option<String>,
+    mid_env: Option<(String, Option<String>)>,
+    tmp_fault_armed: bool,
+    fault_injected: bool,
+    delete_healed: bool,
+    failed_delete_attempts: usize,
+}
+
+struct R7PersistFixture {
+    home: tempfile::TempDir,
+    sbx: Sandboxes,
+    s: S,
+    ctl: Arc<std::sync::Mutex<R7PersistCtl>>,
+    store: cua_byoc::Store,
+    _relay: Arc<FakeRelay>,
+    _mock_spacesd: MockServer,
+}
+
+fn r7_decode_ps_put(script: &str, name: &str) -> Option<String> {
+    let put_t = format!("'{name}') @'\n");
+    if let Some(idx) = script.find(&put_t) {
+        let rest = &script[idx + put_t.len()..];
+        let end = rest.find("\n'@")?;
+        return Some(rest[..end].to_string());
+    }
+    let needle = format!("'{name}') '");
+    let idx = script.find(&needle)? + needle.len();
+    let rest = &script[idx..];
+    let end = rest.find('\'')?;
+    Some(decode_b64_str(&rest[..end]))
+}
+
+fn r7_probe_open_dir_err_kind(home: &std::path::Path) -> std::io::ErrorKind {
+    let probe_parent = home.join("probe-open-dir");
+    std::fs::create_dir_all(&probe_parent).unwrap();
+    let probe_dir = probe_parent.join("target-dir");
+    std::fs::create_dir(&probe_dir).unwrap();
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .open(&probe_dir)
+        .unwrap_err()
+        .kind()
+}
+
+fn r7_provider_create(name: &str) -> cua_sandbox_core::ProviderCreate {
+    cua_sandbox_core::ProviderCreate {
+        name: name.into(),
+        image: cua_sandbox_core::ProviderImage {
+            reference: "windows".into(),
+            pinned_ref: "windows".into(),
+            digest: String::new(),
+            kind: cua_sandbox_core::RunKind::Vm,
+            arch: "amd64".into(),
+            spacesd: Some(true),
+        },
+        os: "windows".into(),
+        cpus: 4,
+        memory_mb: 8192,
+        env: Default::default(),
+        command: None,
+        ports: vec![],
+        ttl: None,
+        labels: Default::default(),
+        registry_credentials: None,
+        timeout: Duration::from_secs(60),
+        runtime: cua_sandbox_core::placement::Runtime::Auto,
+        gpu: None,
+        egress: Default::default(),
+        no_network: false,
+        protect: false,
+        disk_gb: Some(100),
+        cloud_image_id: None,
+        instance_type: None,
+    }
+}
+
+async fn r7_persist_fixture(fault: R7PersistFault) -> R7PersistFixture {
+    use axum::body::Bytes;
+    use axum::http::{HeaderMap, Method, StatusCode, Uri};
+    use axum::response::IntoResponse;
+    use cua_byoc::testing::fake_aliyun::dispatch_locked;
+
+    let home = tempfile::tempdir().unwrap();
+    let store = cua_byoc::Store::new(home.path());
+    let sp = store.path();
+    let tmp_dir = sp.parent().unwrap().join(format!(
+        ".{}.{}.tmp",
+        sp.file_name().unwrap().to_str().unwrap(),
+        std::process::id()
+    ));
+    let sandboxes_dir = home.path().join("sandboxes");
+    let malformed_path = sandboxes_dir.join("zz-unrelated-broken.json");
+    let malformed_bytes = b"{ this is not valid sandbox json".to_vec();
+    let binding_path = sandboxes_dir.join("other-local-sandbox.json");
+    let binding_bytes = json!({
+        "name": "other-local-sandbox",
+        "contrib_provider": "aliyun-ecs",
+        "contrib_id": "PLACEHOLDER",
+    })
+    .to_string();
+
+    let s: S = Arc::default();
+    {
+        let mut f = s.lock().unwrap();
+        f.add_image(FakeImage {
+            image_id: "m-2zeeqpoalo73r1psdqjb".into(),
+            image_name: "siren-chrome-win11".into(),
+            owner_alias: "self".into(),
+            os_type: "windows".into(),
+            arch: "x86_64".into(),
+            status: "Available".into(),
+            creation_time: "2026-10-31T17:14:23Z".into(),
+            size_gb: 100,
+            ..Default::default()
+        });
+    }
+
+    let static_mode = fault == R7PersistFault::TmpDirAfterOnline;
+    let relay = Arc::new(FakeRelay::start().await);
+    let static_tok = "r7-static-grace-token";
+    relay.add_static_token(static_tok);
+    if static_mode {
+        relay.set_account_auth(false);
+    } else {
+        relay.add_account("acct-tok", "user-1", Some("ada@example.com"));
+    }
+    let mock_spacesd = MockServer::start(MockAuth::default()).await;
+    let mock_url = mock_spacesd.url();
+
+    let ctl = Arc::new(std::sync::Mutex::new(R7PersistCtl {
+        fault,
+        home: home.path().to_path_buf(),
+        tmp_dir: tmp_dir.clone(),
+        malformed_path: malformed_path.clone(),
+        malformed_bytes: malformed_bytes.clone(),
+        binding_path: binding_path.clone(),
+        binding_bytes: binding_bytes.into_bytes(),
+        allocated_id: None,
+        mid_env: None,
+        tmp_fault_armed: false,
+        fault_injected: false,
+        delete_healed: false,
+        failed_delete_attempts: 0,
+    }));
+
+    let s_proxy = s.clone();
+    let ctl_proxy = ctl.clone();
+    let relay_hook = relay.clone();
+    let app = axum::Router::new().fallback(
+        move |method: Method, uri: Uri, headers: HeaderMap, body: Bytes| {
+            let s_proxy = s_proxy.clone();
+            let ctl_proxy = ctl_proxy.clone();
+            let relay_hook = relay_hook.clone();
+            let mock_url = mock_url.clone();
+            async move {
+                let mut params: BTreeMap<String, String> = uri
+                    .query()
+                    .map(|q| url::form_urlencoded::parse(q.as_bytes()).into_owned())
+                    .into_iter()
+                    .flatten()
+                    .collect();
+                for (k, v) in url::form_urlencoded::parse(&body).into_owned() {
+                    params.insert(k, v);
+                }
+                let action = headers
+                    .get("x-acs-action")
+                    .and_then(|v| v.to_str().ok())
+                    .map(str::to_string)
+                    .or_else(|| params.get("Action").cloned())
+                    .unwrap_or_default();
+                let is_dry = params.get("DryRun").map(String::as_str) == Some("true")
+                    || String::from_utf8_lossy(&body).contains("DryRun=true")
+                    || uri.query().is_some_and(|q| q.contains("DryRun=true"));
+
+                // RollbackDeleteFails: reject DeleteInstance with HTTP 500 until healed.
+                {
+                    let mut c = ctl_proxy.lock().unwrap();
+                    if c.fault == R7PersistFault::RollbackDeleteFails
+                        && action == "DeleteInstance"
+                        && !c.delete_healed
+                    {
+                        c.failed_delete_attempts += 1;
+                        return (
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            axum::Json(json!({
+                                "Code": "InternalError",
+                                "Message": "injected rollback delete outage",
+                                "RequestId": "r7-del-500"
+                            })),
+                        )
+                            .into_response();
+                    }
+                }
+
+                let before_keys: std::collections::BTreeSet<String> = if action == "RunInstances" {
+                    s_proxy.lock().unwrap().instances.keys().cloned().collect()
+                } else {
+                    Default::default()
+                };
+                let (resp, hooks) = {
+                    let mut f = s_proxy.lock().unwrap();
+                    dispatch_locked(&mut f, &method, &uri, &headers, &body)
+                };
+                hooks.fire();
+
+                // Heal tmp directory fault only AFTER DeleteInstance already ran.
+                if action == "DeleteInstance" && resp.status().is_success() {
+                    let c = ctl_proxy.lock().unwrap();
+                    if c.tmp_fault_armed && c.tmp_dir.is_dir() {
+                        let _ = std::fs::remove_dir(&c.tmp_dir);
+                    }
+                }
+
+                if action == "RunInstances" && !is_dry && resp.status().is_success() {
+                    let new_id = {
+                        let f = s_proxy.lock().unwrap();
+                        f.instances
+                            .keys()
+                            .find(|k| !before_keys.contains(*k))
+                            .cloned()
+                    };
+                    if let Some(new_id) = new_id {
+                        let mut mid = None;
+                        for i in 1..=20 {
+                            if params.get(&format!("Tag.{i}.Key")).map(String::as_str)
+                                == Some(model::tag::MACHINE)
+                            {
+                                mid = params.get(&format!("Tag.{i}.Value")).cloned();
+                            }
+                        }
+                        let ud = decode_b64_str(
+                            params.get("UserData").map(String::as_str).unwrap_or(""),
+                        );
+                        let env_tok = r7_decode_ps_put(&ud, "env-token");
+                        let mid = mid.unwrap();
+
+                        enum RunPost {
+                            None,
+                            Malformed,
+                            Binding,
+                            Preexisting,
+                            TmpDir,
+                        }
+                        let post = {
+                            let mut c = ctl_proxy.lock().unwrap();
+                            c.allocated_id = Some(new_id.clone());
+                            c.mid_env = Some((mid.clone(), env_tok));
+                            if c.fault_injected || c.fault == R7PersistFault::TmpDirAfterOnline {
+                                RunPost::None
+                            } else {
+                                c.fault_injected = true;
+                                match c.fault {
+                                    R7PersistFault::MalformedSandboxJson
+                                    | R7PersistFault::RollbackDeleteFails => RunPost::Malformed,
+                                    R7PersistFault::ForeignSandboxBinding => {
+                                        let content = json!({
+                                            "name": "other-local-sandbox",
+                                            "contrib_provider": "aliyun-ecs",
+                                            "contrib_id": new_id,
+                                        })
+                                        .to_string();
+                                        c.binding_bytes = content.into_bytes();
+                                        RunPost::Binding
+                                    }
+                                    R7PersistFault::PreExistingConcreteRow => RunPost::Preexisting,
+                                    R7PersistFault::TmpDirOnPersist => {
+                                        c.tmp_fault_armed = true;
+                                        RunPost::TmpDir
+                                    }
+                                    R7PersistFault::TmpDirAfterOnline => RunPost::None,
+                                }
+                            }
+                        };
+                        match post {
+                            RunPost::None => {}
+                            RunPost::Malformed => {
+                                let (p, b) = {
+                                    let c = ctl_proxy.lock().unwrap();
+                                    (c.malformed_path.clone(), c.malformed_bytes.clone())
+                                };
+                                std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+                                std::fs::write(p, b).unwrap();
+                            }
+                            RunPost::Binding => {
+                                let (p, b) = {
+                                    let c = ctl_proxy.lock().unwrap();
+                                    (c.binding_path.clone(), c.binding_bytes.clone())
+                                };
+                                std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+                                std::fs::write(p, b).unwrap();
+                            }
+                            RunPost::Preexisting => {
+                                std::fs::create_dir_all(sandboxes_dir_for(&ctl_proxy)).unwrap();
+                                cua_byoc::Store::new(&home_dir_of(&ctl_proxy))
+                                    .record(Resource {
+                                        provider: "aliyun-ecs".into(),
+                                        id: new_id.clone(),
+                                        resource_type: "instance".into(),
+                                        name: "preexisting-vm".into(),
+                                        region: "cn-hangzhou".into(),
+                                        state: "running".into(),
+                                        ..Default::default()
+                                    })
+                                    .unwrap();
+                            }
+                            RunPost::TmpDir => {
+                                std::fs::create_dir(&tmp_dir).unwrap();
+                            }
+                        }
+                    }
+                    return resp.into_response();
+                }
+
+                if action == "DescribeInstances" && fault_is_tmp_after_online(&ctl_proxy) {
+                    let info = {
+                        let c = ctl_proxy.lock().unwrap();
+                        if c.tmp_fault_armed {
+                            None
+                        } else {
+                            c.allocated_id.clone().zip(c.mid_env.clone())
+                        }
+                    };
+                    if let Some((alloc, (mid, env_tok))) = info {
+                        let targets_alloc = params
+                            .get("InstanceIds")
+                            .is_some_and(|v| v.contains(alloc.as_str()));
+                        let persisted_concrete = targets_alloc
+                            && cua_byoc::Store::new(&home_dir_of(&ctl_proxy))
+                                .resources()
+                                .unwrap()
+                                .iter()
+                                .any(|r| r.id == alloc);
+                        if persisted_concrete {
+                            // Concrete row is already in state.json (persisted succeeded).
+                            // Arm the store write fault and only now bring the relay online
+                            // so the NEXT wait_online success reaches the final store.record.
+                            {
+                                let mut f = s_proxy.lock().unwrap();
+                                if let Some(inst) = f.instances.get_mut(&alloc) {
+                                    inst.status = "Running".into();
+                                }
+                            }
+                            let tmp = ctl_proxy.lock().unwrap().tmp_dir.clone();
+                            std::fs::create_dir(&tmp).unwrap();
+                            ctl_proxy.lock().unwrap().tmp_fault_armed = true;
+                            let env_tok = env_tok.expect("static mode writes env-token");
+                            relay_hook.tunnel(&mid, &mock_url);
+                            relay_hook.set_static_online(&mid, true, Some(&env_tok));
+                        }
+                    }
+                }
+
+                resp.into_response()
+            }
+        },
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let proxy_url = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+    let tok: Arc<dyn TokenStore> = Arc::new(MemStore::default());
+    tok.save("LTAI_TEST_AK:secret123").unwrap();
+    let api = Arc::new(
+        AliyunEcs::with_endpoints(&proxy_url, &proxy_url, &proxy_url, tok, None)
+            .with_poll(Duration::from_millis(5)),
+    );
+    let relay_access = RelayAccess::new(
+        relay.url.clone(),
+        Arc::new(cua_host::relay::StaticToken(if static_mode {
+            "unused".into()
+        } else {
+            "acct-tok".into()
+        })),
+    );
+    let sbx = cua_byoc::install_with(
+        Sandboxes::builder().state_dir(home.path().join("sandboxes")),
+        home.path(),
+        vec![api],
+        relay_access,
+    )
+    .build();
+
+    let mut target = Target {
+        provider: "aliyun-ecs".into(),
+        region: Some("cn-hangzhou".into()),
+        token: Some("LTAI_TEST_AK:secret123".into()),
+        windows_image_id: Some("m-2zeeqpoalo73r1psdqjb".into()),
+        ..Default::default()
+    };
+    if static_mode {
+        target.relay_url = Some(relay.url.clone());
+        target.relay_mode = Some(cua_sandbox_core::byoc::RelayMode::Static);
+        target.relay_token = Some(static_tok.into());
+    }
+    sbx.clouds()
+        .unwrap()
+        .connect_with(&ConnectRequest {
+            target,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+    R7PersistFixture {
+        home,
+        sbx,
+        s,
+        ctl,
+        store,
+        _relay: relay,
+        _mock_spacesd: mock_spacesd,
+    }
+}
+
+fn sandboxes_dir_for(ctl: &std::sync::Mutex<R7PersistCtl>) -> std::path::PathBuf {
+    ctl.lock().unwrap().home.join("sandboxes")
+}
+
+fn home_dir_of(ctl: &std::sync::Mutex<R7PersistCtl>) -> std::path::PathBuf {
+    ctl.lock().unwrap().home.clone()
+}
+
+fn fault_is_tmp_after_online(ctl: &std::sync::Mutex<R7PersistCtl>) -> bool {
+    ctl.lock().unwrap().fault == R7PersistFault::TmpDirAfterOnline
+}
+
+#[tokio::test]
+async fn r7_post_allocation_store_errors_rollback_and_preserve_concrete_identity() {
+    use std::io::ErrorKind;
+
+    let _env_lock = ENV_LOCK.lock().await;
+    let _env = EnvGuard::clear();
+
+    for (fault, name) in [
+        (R7PersistFault::MalformedSandboxJson, "r7-badjson"),
+        (R7PersistFault::ForeignSandboxBinding, "r7-bind"),
+        (R7PersistFault::PreExistingConcreteRow, "r7-duprow"),
+        (R7PersistFault::TmpDirOnPersist, "r7-tmp1"),
+        (R7PersistFault::TmpDirAfterOnline, "r7-tmp2"),
+        (R7PersistFault::RollbackDeleteFails, "r7-del500"),
+    ] {
+        let expected_kind = match fault {
+            R7PersistFault::MalformedSandboxJson | R7PersistFault::RollbackDeleteFails => {
+                ErrorKind::InvalidData
+            }
+            R7PersistFault::ForeignSandboxBinding | R7PersistFault::PreExistingConcreteRow => {
+                ErrorKind::AlreadyExists
+            }
+            R7PersistFault::TmpDirOnPersist | R7PersistFault::TmpDirAfterOnline => {
+                // Computed from an isolated probe inside the fixture home below.
+                ErrorKind::Other
+            }
+        };
+
+        let fix = r7_persist_fixture(fault).await;
+        let expected_kind = if matches!(
+            fault,
+            R7PersistFault::TmpDirOnPersist | R7PersistFault::TmpDirAfterOnline
+        ) {
+            r7_probe_open_dir_err_kind(fix.home.path())
+        } else {
+            expected_kind
+        };
+
+        let provider = fix.sbx.contrib_provider("aliyun-ecs").unwrap().clone();
+        let spec = r7_provider_create(name);
+        let res = tokio::time::timeout(Duration::from_secs(45), provider.create(&spec))
+            .await
+            .unwrap_or_else(|_| panic!("{fault:?}: create timed out"));
+        let err = res.expect_err(&format!(
+            "{fault:?}: create must fail on injected store error"
+        ));
+        let Error::Io(io_err) = &err else {
+            panic!("{fault:?}: expected cua_sandbox_core::Error::Io, got {err:?}");
+        };
+        assert_eq!(io_err.kind(), expected_kind, "{fault:?}: {io_err}");
+        let msg = io_err.to_string();
+        assert!(
+            msg.contains("allocated aliyun-ecs instance"),
+            "{fault:?}: origin missing in {msg}"
+        );
+        assert!(
+            std::error::Error::source(io_err).is_some(),
+            "{fault:?}: source chain must preserve underlying io error: {io_err}"
+        );
+
+        let alloc = fix
+            .ctl
+            .lock()
+            .unwrap()
+            .allocated_id
+            .clone()
+            .expect("RunInstances allocated an instance");
+        assert!(
+            msg.contains(&alloc),
+            "{fault:?}: concrete identity {alloc} missing from error message: {msg}"
+        );
+
+        let audit = fix.store.audit_entries(200).unwrap();
+        if fault == R7PersistFault::TmpDirAfterOnline {
+            assert!(
+                audit
+                    .iter()
+                    .any(|a| a.action == "resource_created" && a.outcome == "ok" && a.id == alloc),
+                "{fault:?}: persisted succeeded before final record failed: {audit:?}"
+            );
+        } else {
+            assert!(
+                audit.iter().any(|a| a.action == "resource_created"
+                    && a.outcome == "failed"
+                    && a.id == alloc
+                    && a.detail.contains(&alloc)),
+                "{fault:?}: failed resource_created audit with concrete id expected: {audit:?}"
+            );
+        }
+
+        if fault == R7PersistFault::RollbackDeleteFails {
+            // Rollback could not delete: the failed record must retain the concrete ID
+            // (never only the empty-ID pending row) and remain sweep-deletable later.
+            assert!(fix.ctl.lock().unwrap().failed_delete_attempts >= 1);
+            assert!(fix.s.lock().unwrap().instances.contains_key(&alloc));
+            assert!(
+                audit.iter().any(|a| a.action == "resource_deleted"
+                    && a.actor == "rollback"
+                    && a.outcome == "failed"),
+                "{fault:?}: failed rollback delete must be audited: {audit:?}"
+            );
+            let rows = fix.store.resources().unwrap();
+            let inst_rows: Vec<_> = rows
+                .iter()
+                .filter(|r| r.resource_type == "instance")
+                .collect();
+            assert_eq!(
+                inst_rows.len(),
+                1,
+                "{fault:?}: expected exactly one retained concrete failed row, got {inst_rows:?}"
+            );
+            let row = inst_rows[0];
+            assert_eq!(row.id, alloc);
+            assert_eq!(row.state, "failed");
+            assert_eq!(
+                row.extra.get("failed_create").map(String::as_str),
+                Some("true")
+            );
+            // Malformed unrelated sandbox JSON was left untouched by rollback.
+            let (mp, mb) = {
+                let c = fix.ctl.lock().unwrap();
+                (c.malformed_path.clone(), c.malformed_bytes.clone())
+            };
+            assert_eq!(std::fs::read(&mp).unwrap(), mb);
+
+            // Now let deletion succeed and run a manual sweep: retained concrete ID converges.
+            fix.ctl.lock().unwrap().delete_healed = true;
+            std::fs::remove_file(&mp).unwrap();
+            let swept = fix
+                .sbx
+                .clouds()
+                .unwrap()
+                .sweep(Some("aliyun-ecs"), false, false)
+                .await
+                .unwrap();
+            assert!(
+                swept.resources.iter().any(|r| r.resource.id == alloc),
+                "{fault:?}: sweep should report the concrete failed instance: {swept:?}"
+            );
+            assert!(!fix.s.lock().unwrap().instances.contains_key(&alloc));
+            assert!(
+                fix.store
+                    .resources()
+                    .unwrap()
+                    .iter()
+                    .all(|r| r.id != alloc && !(r.resource_type == "instance" && r.id.is_empty())),
+                "{fault:?}: store clean after converging sweep"
+            );
+            continue;
+        }
+
+        // All other store faults: provider rollback deleted the allocated VM and forgot records.
+        assert!(
+            audit.iter().any(|a| a.action == "resource_deleted"
+                && a.actor == "rollback"
+                && a.outcome == "ok"
+                && a.id == alloc),
+            "{fault:?}: successful rollback delete with concrete id must be audited: {audit:?}"
+        );
+        {
+            let f = fix.s.lock().unwrap();
+            assert_eq!(
+                f.count_calls("DeleteInstance"),
+                1,
+                "{fault:?}: exactly one DeleteInstance during rollback"
+            );
+            assert!(
+                !f.instances.contains_key(&alloc),
+                "{fault:?}: allocated VM {alloc} must be rolled back"
+            );
+            assert!(
+                f.instances.is_empty(),
+                "{fault:?}: no instances left in fake cloud"
+            );
+        }
+        let remaining: Vec<_> = fix
+            .store
+            .resources()
+            .unwrap()
+            .into_iter()
+            .filter(|r| r.resource_type == "instance")
+            .collect();
+        assert!(
+            remaining.is_empty(),
+            "{fault:?}: no concrete or empty-ID instance rows left after rollback: {remaining:?}"
+        );
+
+        match fault {
+            R7PersistFault::MalformedSandboxJson => {
+                let (p, b) = {
+                    let c = fix.ctl.lock().unwrap();
+                    (c.malformed_path.clone(), c.malformed_bytes.clone())
+                };
+                assert_eq!(
+                    std::fs::read(&p).unwrap(),
+                    b,
+                    "unrelated malformed sandbox file untouched"
+                );
+            }
+            R7PersistFault::ForeignSandboxBinding => {
+                let (p, b) = {
+                    let c = fix.ctl.lock().unwrap();
+                    (c.binding_path.clone(), c.binding_bytes.clone())
+                };
+                assert_eq!(
+                    std::fs::read(&p).unwrap(),
+                    b,
+                    "conflicting sandbox binding file untouched"
+                );
+            }
+            R7PersistFault::TmpDirOnPersist | R7PersistFault::TmpDirAfterOnline => {
+                let tmp = fix.ctl.lock().unwrap().tmp_dir.clone();
+                assert!(!tmp.exists(), "{fault:?}: tmp dir healed during rollback");
+                if fault == R7PersistFault::TmpDirAfterOnline {
+                    assert!(
+                        fix.store
+                            .audit_entries(200)
+                            .unwrap()
+                            .iter()
+                            .any(|a| a.action == "resource_created"
+                                && a.outcome == "ok"
+                                && a.id == alloc),
+                        "TmpDirAfterOnline must fail AFTER persisted succeeded, not during persisted"
+                    );
+                }
+            }
+            R7PersistFault::PreExistingConcreteRow => {}
+            R7PersistFault::RollbackDeleteFails => unreachable!(),
+        }
+    }
+}

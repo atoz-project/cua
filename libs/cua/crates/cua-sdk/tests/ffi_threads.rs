@@ -9,7 +9,7 @@
 //!   in-process fakes (MockServer spacesd with presence), in the embedded
 //!   and daemon topologies;
 //! - static: every `pub async fn` in an exported impl either goes through
-//!   the runtime (`run(`, `env_call!`) or only delegates to
+//!   the runtime (`run(`, `run_detached(`, `env_call!`) or only delegates to
 //!   methods that do, so new methods cannot skip it silently.
 //!
 //! Nothing touches host apps; every wait is bounded.
@@ -434,7 +434,7 @@ fn body_uses_runtime(
     fns: &BTreeMap<String, Vec<String>>,
     seen: &mut HashSet<String>,
 ) -> bool {
-    if body.contains("run(") || body.contains("env_call!") {
+    if body.contains("run(") || body.contains("run_detached(") || body.contains("env_call!") {
         return true;
     }
     // A delegator: it awaits a method (any same-named helper) that does.
@@ -481,7 +481,7 @@ fn every_exported_async_method_goes_through_the_sdk_runtime() {
     assert!(total > 100, "found only {total} exported async methods");
     assert!(
         missing.is_empty(),
-        "exported async methods that bypass the SDK runtime (wrap them in `run`):\n{}",
+        "exported async methods that bypass the SDK runtime (wrap them in `run` or `run_detached`):\n{}",
         missing.join("\n")
     );
 }
