@@ -107,6 +107,8 @@ humantime.workspace = true
 cua-spacesd-client = { workspace = true, features = ["testing"] }
 # Path only: cua-daemon is not published, so the published manifest drops this line.
 cua-daemon = { path = "../cua-daemon", default-features = false, features = ["server", "client", "test-fixtures"] }
+cua-byoc = { workspace = true, features = ["aliyun-ecs", "testing"] }
+axum = { workspace = true, features = ["json"] }
 tempfile.workspace = true
 # Paused time for the keyframe ticker test.
 tokio = { workspace = true, features = ["test-util"] }

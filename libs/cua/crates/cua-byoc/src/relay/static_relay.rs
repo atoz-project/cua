@@ -446,9 +446,24 @@ impl ConnectionRelay {
         machine: &str,
         now: u64,
     ) {
+        Self::cleanup_deleted_machine_for_resource(conn, store, provider, machine, None, now);
+    }
+
+    pub(crate) fn cleanup_deleted_machine_for_resource(
+        conn: &crate::model::Connection,
+        store: &crate::state::Store,
+        provider: &str,
+        machine: &str,
+        deleted_resource_id: Option<&str>,
+        now: u64,
+    ) {
         if conn.is_static_relay() {
             let _ = remove_env_token(store.home().as_deref(), provider, machine);
         } else {
+            let mut extra = BTreeMap::new();
+            if let Some(id) = deleted_resource_id.map(str::trim).filter(|s| !s.is_empty()) {
+                extra.insert("deleted_resource_id".into(), id.to_string());
+            }
             let _ = store.record(crate::model::Resource {
                 provider: provider.into(),
                 id: machine.into(),
@@ -457,6 +472,7 @@ impl ConnectionRelay {
                 machine: machine.into(),
                 created: now,
                 state: "orphaned".into(),
+                extra,
                 ..Default::default()
             });
         }

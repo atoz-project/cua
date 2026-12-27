@@ -2900,8 +2900,9 @@ async fn windows_direct_vm_static_mode_and_failed_boot_redaction_rollback() {
     {
         let relay = relay.clone();
         let mock_url = mock_spacesd.url();
+        let cloud = Arc::downgrade(&s);
         let mut f = s.lock().unwrap();
-        f.on_run_instance = Some(Arc::new(move |_id, params| {
+        f.on_run_instance = Some(Arc::new(move |id, params| {
             let mut mid = None;
             for i in 1..=10 {
                 if params.get(&format!("Tag.{i}.Key")).map(String::as_str)
@@ -2913,8 +2914,37 @@ async fn windows_direct_vm_static_mode_and_failed_boot_redaction_rollback() {
             if let Some(mid) = mid {
                 let ud = decode_b64_str(params.get("UserData").unwrap());
                 let env_tok = decode_ps_put(&ud, "env-token").unwrap();
-                relay.tunnel(&mid, &mock_url);
-                relay.set_static_online(&mid, true, Some(&env_tok));
+                // ECS can briefly report Stopped between Pending and Starting.
+                // Keep the relay offline until the metadata lookup and the first
+                // liveness check have both received that status.
+                let cloud = cloud.upgrade().unwrap();
+                let id = id.to_owned();
+                let start = {
+                    let mut f = cloud.lock().unwrap();
+                    f.instances.get_mut(&id).unwrap().status = "Stopped".into();
+                    f.calls.len()
+                };
+                let relay = relay.clone();
+                let mock_url = mock_url.clone();
+                tokio::spawn(async move {
+                    loop {
+                        {
+                            let mut f = cloud.lock().unwrap();
+                            if f.calls[start..]
+                                .iter()
+                                .filter(|c| c.action == "DescribeInstances")
+                                .count()
+                                >= 2
+                            {
+                                f.instances.get_mut(&id).unwrap().status = "Running".into();
+                                break;
+                            }
+                        }
+                        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                    }
+                    relay.tunnel(&mid, &mock_url);
+                    relay.set_static_online(&mid, true, Some(&env_tok));
+                });
             }
         }));
     }
@@ -2923,7 +2953,10 @@ async fn windows_direct_vm_static_mode_and_failed_boot_redaction_rollback() {
     o.contrib = Some("aliyun-ecs".into());
     o.name = Some("win-static-1".into());
     o.os = "windows".into();
-    let sb = sandboxes.create(o).await.unwrap();
+    let sb = tokio::time::timeout(std::time::Duration::from_secs(15), sandboxes.create(o))
+        .await
+        .expect("transient Stopped should allow authenticated readiness")
+        .unwrap();
     let run_call = {
         let f = s.lock().unwrap();
         f.calls
@@ -3039,7 +3072,10 @@ async fn windows_direct_vm_static_mode_and_failed_boot_redaction_rollback() {
     o_fail.contrib = Some("aliyun-ecs".into());
     o_fail.name = Some("win-boot-fail".into());
     o_fail.os = "windows".into();
-    let err = sandboxes.create(o_fail).await.unwrap_err();
+    let err = tokio::time::timeout(std::time::Duration::from_secs(30), sandboxes.create(o_fail))
+        .await
+        .expect("persistent Stopped must still trigger rollback")
+        .unwrap_err();
     let _ = fail_rx.try_recv();
     let pw = captured_pw.lock().unwrap().clone().unwrap();
     assert!(
@@ -6284,4 +6320,522 @@ async fn dynamic_instance_selection_chunks_repeat_list_by_10_paginates_next_toke
         );
     }
     sb2.delete().await.unwrap();
+}
+
+#[tokio::test]
+async fn r5_direct_provision_missing_id_identity_region_and_malformed_body() {
+    let _env_lock = ENV_LOCK.lock().await;
+    let _env = EnvGuard::set(None, None);
+
+    for case in [
+        "direct-old-name",
+        "direct-both",
+        "direct-unique",
+        "direct-region-row",
+        "direct-well-formed",
+        "direct-blank",
+        "direct-nonobject",
+        "direct-garbled",
+    ] {
+        let (api, s, store) = start(None).await;
+        store.save("LTAI_TEST_AK:secret123").unwrap();
+        let c = conn(&api);
+        let machine = if matches!(case, "direct-old-name" | "direct-both") {
+            ""
+        } else {
+            "cloud-r5-direct"
+        };
+        let spec = ProvisionSpec {
+            name: format!("cua-{case}"),
+            family: "linux".into(),
+            image: HERMETIC_LINUX_IMAGE.into(),
+            kind: "container".into(),
+            machine_type: "ecs.e-c1m2.large".into(),
+            disk_gb: 40,
+            user_data: "#cloud-config\n".into(),
+            tags: model::tags("owner1", "box", machine, 0),
+            ttl_secs: 3600,
+            arch: "amd64".into(),
+            runtime: "docker".into(),
+            ..Default::default()
+        };
+        {
+            let mut f = s.lock().unwrap();
+            f.omit_run_instance_ids = true;
+            f.forbidden_actions.remove("ecs:DeleteInstance");
+            f.run_instances_ok_raw_body = match case {
+                "direct-blank" => Some(String::new()),
+                "direct-nonobject" => Some("[]".into()),
+                "direct-garbled" => Some("{broken".into()),
+                _ => None,
+            };
+            if case == "direct-region-row" {
+                let weak = Arc::downgrade(&s);
+                f.on_run_instance = Some(Arc::new(move |id, _| {
+                    let s = weak.upgrade().unwrap();
+                    let mut f = s.lock().unwrap();
+                    let inst = f.instances[id].clone();
+                    let tags: Vec<_> = inst
+                        .tags
+                        .iter()
+                        .map(|(k, v)| json!({ "TagKey": k, "TagValue": v }))
+                        .collect();
+                    let other = if inst.region_id == "cn-beijing" {
+                        "cn-hangzhou"
+                    } else {
+                        "cn-beijing"
+                    };
+                    let item = json!({
+                        "InstanceId": id,
+                        "InstanceName": inst.instance_name,
+                        "Status": "Running",
+                        "RegionId": other,
+                        "Tags": { "Tag": tags },
+                    });
+                    f.describe_instances_response =
+                        Some(json!({ "TotalCount": 1, "Instances": { "Instance": [item] } }));
+                }));
+            }
+            if matches!(case, "direct-old-name" | "direct-both" | "direct-unique") {
+                f.seed_instance(FakeInstance {
+                    instance_id: "i-older".into(),
+                    instance_name: spec.name.clone(),
+                    region_id: c.region.clone(),
+                    status: "Running".into(),
+                    tags: model::tags("owner1", "old", "old-machine", 0),
+                    ..Default::default()
+                });
+                if case != "direct-both" {
+                    let weak = Arc::downgrade(&s);
+                    f.on_run_instance = Some(Arc::new(move |id, _| {
+                        let s = weak.upgrade().unwrap();
+                        let mut f = s.lock().unwrap();
+                        f.instances.get_mut(id).unwrap().instance_name =
+                            "changed-after-create".into();
+                    }));
+                }
+            }
+        }
+        assert!(api.provision(&c, &spec).await.is_err(), "{case}");
+        let f = s.lock().unwrap();
+        let old_left = f.instances.contains_key("i-older");
+        let new_left = f.instances.keys().any(|id| id != "i-older");
+        match case {
+            "direct-old-name" | "direct-both" => {
+                assert!(old_left, "{case}: older instance must not be deleted");
+                assert_eq!(f.count_calls("DeleteInstance"), 0, "{case}");
+            }
+            "direct-region-row" => {
+                assert!(
+                    new_left,
+                    "{case}: contradictory RegionId row must not delete"
+                );
+                assert_eq!(f.count_calls("DeleteInstance"), 0, "{case}");
+            }
+            "direct-unique" => {
+                assert!(old_left, "{case}: older instance must stay");
+                assert!(
+                    !new_left,
+                    "{case}: uniquely verified new instance must be deleted"
+                );
+                assert_eq!(f.count_calls("DeleteInstance"), 1, "{case}");
+            }
+            "direct-well-formed" | "direct-blank" | "direct-nonobject" | "direct-garbled" => {
+                assert!(
+                    !new_left,
+                    "{case}: missing-ID / malformed 2xx instance must be cleaned up"
+                );
+                assert_eq!(f.count_calls("DeleteInstance"), 1, "{case}");
+            }
+            _ => unreachable!(),
+        }
+    }
+}
+
+#[tokio::test]
+async fn r6_direct_provision_request_correlation_protects_prior_instances() {
+    let _env_lock = ENV_LOCK.lock().await;
+    let _env = EnvGuard::set(None, None);
+
+    for case in [
+        "ended-blank",
+        "ended-no-id",
+        "conflict-blank",
+        "conflict-no-id",
+        "both-visible",
+        "rename-unique",
+    ] {
+        let (api, s, store) = start(None).await;
+        store.save("LTAI_TEST_AK:secret123").unwrap();
+        let c = conn(&api);
+        let mut spec = ProvisionSpec {
+            name: "cua-first-call".into(),
+            family: "linux".into(),
+            image: HERMETIC_LINUX_IMAGE.into(),
+            kind: "container".into(),
+            machine_type: "ecs.e-c1m2.large".into(),
+            disk_gb: 40,
+            user_data: "#cloud-config\n".into(),
+            tags: model::tags("owner1", "prior", "cloud-first", 0),
+            ttl_secs: 3600,
+            arch: "amd64".into(),
+            runtime: "docker".into(),
+            ..Default::default()
+        };
+        let first = api.provision(&c, &spec).await.unwrap()[0].id.clone();
+
+        spec.name = "cua-second-call".into();
+        let reused_machine = if case == "rename-unique" {
+            "cloud-next"
+        } else {
+            "cloud-first"
+        };
+        spec.tags = model::tags("owner1", case, reused_machine, 0);
+        {
+            let mut f = s.lock().unwrap();
+            f.calls.clear();
+            f.omit_run_instance_ids = true;
+            if case.ends_with("-blank") {
+                f.run_instances_ok_raw_body = Some(String::new());
+            }
+            if case.starts_with("ended-") {
+                f.boot_fail =
+                    Some(cua_byoc::testing::fake_aliyun::BootFailMode::TerminateImmediately);
+            } else if case.starts_with("conflict-") || case == "rename-unique" {
+                let weak = Arc::downgrade(&s);
+                f.on_run_instance = Some(Arc::new(move |id, _| {
+                    let s = weak.upgrade().unwrap();
+                    let mut f = s.lock().unwrap();
+                    let next = f.instances.get_mut(id).unwrap();
+                    if case == "rename-unique" {
+                        next.instance_name = "renamed-second".into();
+                    } else {
+                        next.tags.insert("cua-machine".into(), "replacement".into());
+                    }
+                }));
+            }
+        }
+
+        assert!(api.provision(&c, &spec).await.is_err(), "{case}");
+        let f = s.lock().unwrap();
+        let second = f.client_tokens.get(&spec.name).unwrap().clone();
+        assert_ne!(first, second, "{case}");
+        assert!(
+            f.instances.contains_key(&first),
+            "{case}: prior instance must never be deleted"
+        );
+        if case == "rename-unique" {
+            assert!(
+                !f.instances.contains_key(&second),
+                "{case}: uniquely correlated renamed second instance must be deleted"
+            );
+            assert_eq!(f.count_calls("DeleteInstance"), 1, "{case}");
+        } else {
+            assert_eq!(f.count_calls("DeleteInstance"), 0, "{case}");
+            if !case.starts_with("ended-") {
+                assert!(f.instances.contains_key(&second), "{case}");
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn r7_windows_first_stopped_grace_survives_pending_then_stopped_and_persistent_stopped_rolls_back()
+ {
+    use axum::body::Bytes;
+    use axum::http::{HeaderMap, Method, Uri};
+    use axum::response::IntoResponse;
+    use cua_byoc::testing::fake_aliyun::dispatch_locked;
+    use cua_spacesd_client::testing::{MockAuth, MockServer};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    let _env_lock = ENV_LOCK.lock().await;
+    let _env = EnvGuard::set(None, None);
+
+    for case in ["pending-stopped-running", "pending-persistent-stopped"] {
+        let s: S = Arc::default();
+        let home = tempfile::tempdir().unwrap();
+        let relay = Arc::new(FakeRelay::start().await);
+        let static_tok = "static-r7-grace-token";
+        relay.add_static_token(static_tok);
+        relay.set_account_auth(false);
+        let mock_spacesd = MockServer::start(MockAuth::default()).await;
+
+        {
+            let mut f = s.lock().unwrap();
+            f.enforce_cua_managed_tag_condition = true;
+            f.add_image(FakeImage {
+                image_id: "m-2zeeqpoalo73r1psdqjb".into(),
+                image_name: "siren-chrome-win11".into(),
+                owner_alias: "self".into(),
+                os_type: "windows".into(),
+                arch: "x86_64".into(),
+                status: "Available".into(),
+                creation_time: "2026-10-31T17:14:23Z".into(),
+                size_gb: 100,
+                ..Default::default()
+            });
+        }
+
+        let allocated_id = Arc::new(Mutex::new(None::<String>));
+        let machine_info = Arc::new(Mutex::new(None::<(String, String)>));
+        let run_done = Arc::new(AtomicBool::new(false));
+        let post_run_id_describes = Arc::new(AtomicUsize::new(0));
+
+        let s_proxy = s.clone();
+        let alloc_proxy = allocated_id.clone();
+        let info_proxy = machine_info.clone();
+        let run_done_proxy = run_done.clone();
+        let desc_proxy = post_run_id_describes.clone();
+        let relay_hook = relay.clone();
+        let mock_url = mock_spacesd.url();
+        let mode = case;
+
+        let app = axum::Router::new().fallback(
+            move |method: Method, uri: Uri, headers: HeaderMap, body: Bytes| {
+                let s_proxy = s_proxy.clone();
+                let alloc_proxy = alloc_proxy.clone();
+                let info_proxy = info_proxy.clone();
+                let run_done_proxy = run_done_proxy.clone();
+                let desc_proxy = desc_proxy.clone();
+                let relay_hook = relay_hook.clone();
+                let mock_url = mock_url.clone();
+                async move {
+                    let mut params: BTreeMap<String, String> = uri
+                        .query()
+                        .map(|q| url::form_urlencoded::parse(q.as_bytes()).into_owned())
+                        .into_iter()
+                        .flatten()
+                        .collect();
+                    for (k, v) in url::form_urlencoded::parse(&body).into_owned() {
+                        params.insert(k, v);
+                    }
+                    let action = headers
+                        .get("x-acs-action")
+                        .and_then(|v| v.to_str().ok())
+                        .map(str::to_string)
+                        .or_else(|| params.get("Action").cloned())
+                        .unwrap_or_default();
+                    let is_dry = params.contains_key("DryRun");
+
+                    if action == "RunInstances" && !is_dry {
+                        let before_keys: std::collections::BTreeSet<String> =
+                            s_proxy.lock().unwrap().instances.keys().cloned().collect();
+                        let (resp, hooks, new_id) = {
+                            let mut f = s_proxy.lock().unwrap();
+                            let (resp, hooks) =
+                                dispatch_locked(&mut f, &method, &uri, &headers, &body);
+                            let new_id = f
+                                .instances
+                                .keys()
+                                .find(|k| !before_keys.contains(*k))
+                                .cloned();
+                            if let Some(id) = &new_id
+                                && let Some(inst) = f.instances.get_mut(id)
+                            {
+                                inst.status = "Pending".into();
+                            }
+                            (resp, hooks, new_id)
+                        };
+                        hooks.fire();
+                        if resp.status().is_success()
+                            && let Some(new_id) = new_id
+                        {
+                            let mut mid = None;
+                            for i in 1..=16 {
+                                if params.get(&format!("Tag.{i}.Key")).map(String::as_str)
+                                    == Some(model::tag::MACHINE)
+                                {
+                                    mid = params.get(&format!("Tag.{i}.Value")).cloned();
+                                }
+                            }
+                            let ud = decode_b64_str(
+                                params.get("UserData").map(String::as_str).unwrap_or(""),
+                            );
+                            let env_tok = decode_ps_put(&ud, "env-token").unwrap();
+                            let mid = mid.unwrap();
+                            *info_proxy.lock().unwrap() = Some((mid, env_tok));
+                            *alloc_proxy.lock().unwrap() = Some(new_id);
+                            run_done_proxy.store(true, Ordering::SeqCst);
+                        }
+                        return resp.into_response();
+                    }
+
+                    let (resp, hooks, is_target_describe) = {
+                        let mut f = s_proxy.lock().unwrap();
+                        let target = alloc_proxy.lock().unwrap().clone();
+                        let is_target = action == "DescribeInstances"
+                            && target.as_ref().is_some_and(|id| {
+                                params
+                                    .get("InstanceIds")
+                                    .is_some_and(|v| v.contains(id.as_str()))
+                            });
+                        let (resp, hooks) = dispatch_locked(&mut f, &method, &uri, &headers, &body);
+                        (resp, hooks, is_target)
+                    };
+                    hooks.fire();
+
+                    if is_target_describe && run_done_proxy.load(Ordering::SeqCst) {
+                        // `resp` was already serialized by `dispatch_locked` above: status
+                        // and relay mutations below cannot race with what this call saw.
+                        // Sequence: n==0 provision metadata, n==1 alive#1 (poll 1),
+                        // n==2 alive#2 (poll 4, ~6s), n==3 alive#3 (poll 8, ~14s).
+                        let n = desc_proxy.fetch_add(1, Ordering::SeqCst);
+                        if n == 1 {
+                            let mut f = s_proxy.lock().unwrap();
+                            for inst in f.instances.values_mut() {
+                                inst.status = "Stopped".into();
+                            }
+                        } else if n == 2 && mode == "pending-stopped-running" {
+                            let info = info_proxy.lock().unwrap().clone().unwrap();
+                            {
+                                let mut f = s_proxy.lock().unwrap();
+                                for inst in f.instances.values_mut() {
+                                    inst.status = "Running".into();
+                                }
+                            }
+                            relay_hook.tunnel(&info.0, &mock_url);
+                            relay_hook.set_static_online(&info.0, true, Some(&info.1));
+                        }
+                    }
+
+                    resp.into_response()
+                }
+            },
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy_url = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let tok: Arc<dyn TokenStore> = Arc::new(MemStore::default());
+        tok.save("LTAI_TEST_AK:secret123").unwrap();
+        let api = Arc::new(
+            AliyunEcs::with_endpoints(&proxy_url, &proxy_url, &proxy_url, tok, None)
+                .with_poll(std::time::Duration::from_millis(5)),
+        );
+        let sandboxes = cua_byoc::install_with(
+            Sandboxes::builder().state_dir(home.path().join("sandboxes")),
+            home.path(),
+            vec![api.clone()],
+            RelayAccess::new(
+                relay.url.clone(),
+                Arc::new(cua_host::relay::StaticToken("unused".into())),
+            ),
+        )
+        .build();
+        sandboxes
+            .clouds()
+            .unwrap()
+            .connect_with(&ConnectRequest {
+                target: Target {
+                    provider: "aliyun-ecs".into(),
+                    region: Some("cn-hangzhou".into()),
+                    token: Some("LTAI_TEST_AK:secret123".into()),
+                    windows_image_id: Some("m-2zeeqpoalo73r1psdqjb".into()),
+                    relay_url: Some(relay.url.clone()),
+                    relay_mode: Some(cua_sandbox_core::byoc::RelayMode::Static),
+                    relay_token: Some(static_tok.into()),
+                    ..Default::default()
+                },
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+
+        let store = cua_byoc::Store::new(home.path());
+        let mut o = CreateOptions::new(ProviderKind::Contrib, "windows");
+        o.contrib = Some("aliyun-ecs".into());
+        o.name = Some(case.into());
+        o.os = "windows".into();
+        o.disk_gb = Some(100);
+
+        if case == "pending-stopped-running" {
+            let sb = tokio::time::timeout(std::time::Duration::from_secs(30), sandboxes.create(o))
+                .await
+                .expect("Pending -> Stopped (first Stopped grace) -> Running must survive")
+                .unwrap();
+            let client = sb.spacesd().await.unwrap();
+            client.health().await.unwrap();
+
+            let alloc = allocated_id.lock().unwrap().clone().unwrap();
+            {
+                let f = s.lock().unwrap();
+                assert_eq!(
+                    f.count_calls("DeleteInstance"),
+                    0,
+                    "healthy VM must not be deleted"
+                );
+                assert!(f.instances.contains_key(&alloc), "VM {alloc} still exists");
+            }
+            assert_eq!(post_run_id_describes.load(Ordering::SeqCst), 3);
+            let rows = store.resources().unwrap();
+            let row = rows
+                .iter()
+                .find(|r| r.id == alloc && r.resource_type == "instance")
+                .expect("running concrete record persisted");
+            assert_eq!(row.state, "running");
+            assert!(
+                store
+                    .audit_entries(50)
+                    .unwrap()
+                    .iter()
+                    .any(|a| a.action == "resource_confirmed"
+                        && a.outcome == "ok"
+                        && a.id == alloc)
+            );
+        } else {
+            let err = tokio::time::timeout(std::time::Duration::from_secs(40), sandboxes.create(o))
+                .await
+                .expect("persistent Stopped must fail on second Stopped")
+                .expect_err("persistent Stopped must fail");
+            let msg = err.to_string();
+            assert!(
+                msg.contains("is stopped before its sandbox came online (its boot log is saved before cleanup)"),
+                "{case}: {msg}"
+            );
+            assert!(
+                msg.contains("allocated aliyun-ecs instance"),
+                "{case}: {msg}"
+            );
+
+            let alloc = allocated_id.lock().unwrap().clone().unwrap();
+            assert!(
+                msg.contains(&alloc) || msg.contains("allocated aliyun-ecs instance i-"),
+                "origin must name concrete instance, got: {msg}"
+            );
+            {
+                let f = s.lock().unwrap();
+                assert_eq!(f.count_calls("DeleteInstance"), 1, "{case}");
+                assert!(
+                    !f.instances.contains_key(&alloc),
+                    "rolled back VM gone: {case}"
+                );
+                // Prove the VM survived the first Stopped (n==2): DeleteInstance happened
+                // only after the fatal describe (n==3), not at the first Stopped.
+                let del_idx = f
+                    .calls
+                    .iter()
+                    .position(|c| c.action == "DeleteInstance")
+                    .expect("DeleteInstance recorded");
+                let describes_before_delete = f.calls[..del_idx]
+                    .iter()
+                    .filter(|c| {
+                        c.action == "DescribeInstances"
+                            && c.params
+                                .get("InstanceIds")
+                                .is_some_and(|v| v.contains(&alloc))
+                    })
+                    .count();
+                assert!(
+                    describes_before_delete >= 4,
+                    "{case}: metadata + alive#1(Pending) + alive#2(Stopped grace) + alive#3(Stopped fatal) before DeleteInstance"
+                );
+            }
+            let rows = store.resources().unwrap();
+            assert!(
+                rows.iter().all(|r| r.resource_type != "instance"),
+                "{case}: no leaked instance or pending rows after rollback: {rows:?}"
+            );
+        }
+    }
 }

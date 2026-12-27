@@ -325,9 +325,11 @@ pub struct FakeInstanceType {
 pub type BootCallback = Arc<dyn Fn(&FakeInstance, &BTreeMap<String, String>) + Send + Sync>;
 pub type StateCallback = Arc<dyn Fn(&FakeInstance, bool) + Send + Sync>;
 pub type RunHook = Arc<dyn Fn(&str, &BTreeMap<String, String>) + Send + Sync>;
+pub type DeleteErrorHook = Arc<dyn Fn(&str) + Send + Sync>;
 pub type S = Arc<Mutex<FakeAliyun>>;
 
 pub struct FakeAliyun {
+    pub account_id: String,
     pub keys: BTreeMap<String, String>,
     pub regions: Vec<String>,
     pub zones: BTreeMap<String, Vec<String>>,
@@ -362,13 +364,20 @@ pub struct FakeAliyun {
     pub console_error: bool,
     pub require_instance_for_console: bool,
     pub fail_delete: bool,
+    pub delete_instance_error: Option<(u16, String, String)>,
     pub delete_instance_without_removal: bool,
     pub describe_instances_response: Option<Value>,
+    pub describe_instances_fault_region: Option<String>,
+    pub describe_instances_omit_total_count: bool,
+    pub describe_instances_total_count_override: Option<Value>,
     pub fail_run_instances: bool,
+    pub omit_run_instance_ids: bool,
+    pub run_instances_ok_raw_body: Option<String>,
     pub client_tokens: BTreeMap<String, String>,
     pub on_boot: Option<BootCallback>,
     pub on_power: Option<StateCallback>,
     pub on_run_instance: Option<RunHook>,
+    pub on_delete_error: Option<DeleteErrorHook>,
     pub next_id: u64,
 }
 
@@ -450,6 +459,7 @@ impl Default for FakeAliyun {
         .collect();
 
         Self {
+            account_id: "123456789012".into(),
             keys: BTreeMap::from([("LTAI_TEST_AK".into(), "secret123".into())]),
             regions,
             zones,
@@ -484,13 +494,20 @@ impl Default for FakeAliyun {
             console_error: false,
             require_instance_for_console: false,
             fail_delete: false,
+            delete_instance_error: None,
             delete_instance_without_removal: false,
             describe_instances_response: None,
+            describe_instances_fault_region: None,
+            describe_instances_omit_total_count: false,
+            describe_instances_total_count_override: None,
             fail_run_instances: false,
+            omit_run_instance_ids: false,
+            run_instances_ok_raw_body: None,
             client_tokens: BTreeMap::new(),
             on_boot: None,
             on_power: None,
             on_run_instance: None,
+            on_delete_error: None,
             next_id: 1,
         }
     }

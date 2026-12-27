@@ -575,14 +575,129 @@ impl Resource {
         self.expires > 0 && now >= self.expires
     }
 
+    /// The recorded origin account ID, if present.
+    pub(crate) fn account_id(&self) -> Option<&str> {
+        self.extra
+            .get(RESOURCE_ACCOUNT)
+            .map(String::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    }
+
+    /// The per-create correlation token attached to this provision request, if any.
+    pub(crate) fn create_request_id(&self) -> Option<&str> {
+        self.extra
+            .get(CREATE_REQUEST)
+            .or_else(|| self.tags.get(CREATE_REQUEST_TAG))
+            .map(String::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    }
+
+    /// Whether this record's `machine` value was adopted solely from an unverified
+    /// cloud tag during recovery and therefore must never authorize unregistering
+    /// a relay machine without an authoritative local sandbox binding.
+    pub(crate) fn has_untrusted_relay_machine(&self) -> bool {
+        self.extra.get(RELAY_MACHINE_SOURCE).map(String::as_str)
+            == Some(RELAY_MACHINE_SOURCE_CLOUD_TAG)
+    }
+
+    /// The stable creation machine ID from `machine` or the `cua-machine` tag.
+    pub(crate) fn machine_id(&self) -> Option<&str> {
+        let direct = self.machine.trim();
+        if !direct.is_empty() {
+            return Some(direct);
+        }
+        self.tags
+            .get(tag::MACHINE)
+            .map(String::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    }
+
+    /// Whether this record carries failed-create cleanup intent (distinct from
+    /// the last observed cloud state).
+    pub(crate) fn is_failed_create(&self) -> bool {
+        self.state == "failed" || self.extra.get(FAILED_CREATE).map(String::as_str) == Some("true")
+    }
+
+    /// Marks this record as requiring failed-create cleanup without erasing
+    /// any observed cloud state.
+    pub(crate) fn mark_failed_create(&mut self) {
+        self.extra.insert(FAILED_CREATE.into(), "true".into());
+    }
+
+    /// Transitions this record into failed-create cleanup intent while keeping
+    /// any known observed cloud state separate for `status`, `sweep`, and
+    /// running-instance counts.
+    pub(crate) fn set_failed_create(&mut self, observed_cloud_state: Option<&str>) {
+        self.mark_failed_create();
+        if let Some(s) = observed_cloud_state
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && *s != "failed")
+        {
+            self.extra.insert(CLOUD_STATE.into(), s.to_string());
+        } else if !self.id.is_empty()
+            && !self.state.trim().is_empty()
+            && self.state != "failed"
+            && !self.extra.contains_key(CLOUD_STATE)
+        {
+            self.extra.insert(CLOUD_STATE.into(), self.state.clone());
+        }
+        self.state = "failed".into();
+    }
+
+    /// Whether a failed empty-ID create was explicitly refused without
+    /// allocating a cloud instance.
+    pub(crate) fn is_unallocated_create(&self) -> bool {
+        self.extra.get(CREATE_ALLOCATION).map(String::as_str) == Some(ALLOCATION_UNALLOCATED)
+    }
+
+    /// The last observed cloud state for user-visible reports (`status`,
+    /// `sweep`), keeping cleanup intent separate from cloud state.
+    pub(crate) fn cloud_state(&self) -> &str {
+        self.extra
+            .get(CLOUD_STATE)
+            .map(String::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&self.state)
+    }
+
     /// Whether `self` and `other` refer to the same cloud resource: same
     /// provider and type, and the same cloud id (or, while one is pending,
-    /// the same name).
+    /// the same name — except Aliyun ECS concrete and pending instance records
+    /// never alias each other implicitly; only explicit verified pending
+    /// upgrades may replace a pending Aliyun instance record).
     pub fn same_identity(&self, other: &Self) -> bool {
         self.provider == other.provider
             && self.resource_type == other.resource_type
             && if !self.id.is_empty() && !other.id.is_empty() {
                 self.id == other.id
+            } else if self.provider == "aliyun-ecs" && self.resource_type == "instance" {
+                if !self.id.is_empty() || !other.id.is_empty() {
+                    return false;
+                }
+                let region_ok = self.region.trim().is_empty()
+                    || other.region.trim().is_empty()
+                    || self.region.trim() == other.region.trim();
+                let account_ok = match (self.account_id(), other.account_id()) {
+                    (Some(a), Some(b)) => a == b,
+                    _ => true,
+                };
+                if !region_ok || !account_ok {
+                    return false;
+                }
+                let machine_ok = match (self.machine_id(), other.machine_id()) {
+                    (Some(a), Some(b)) => a == b,
+                    (None, None) => true,
+                    (Some(_), None) | (None, Some(_)) => false,
+                };
+                let request_ok = match (self.create_request_id(), other.create_request_id()) {
+                    (Some(a), Some(b)) => a == b,
+                    _ => true,
+                };
+                !self.name.is_empty() && self.name == other.name && machine_ok && request_ok
             } else {
                 !self.name.is_empty() && self.name == other.name
             }
@@ -624,7 +739,7 @@ impl Resource {
             } else {
                 self.zone.clone()
             },
-            state: self.state.clone(),
+            state: self.cloud_state().to_string(),
             created: rfc3339(self.created),
             expires: if self.expires == 0 {
                 String::new()
@@ -637,6 +752,43 @@ impl Resource {
         }
     }
 }
+
+/// The [`Resource::extra`] key that records which cloud account ID the
+/// resource was created in (internal to `cua-byoc`, used to prevent
+/// cross-account deletion or false absence confirmation).
+pub(crate) const RESOURCE_ACCOUNT: &str = "account";
+
+/// The [`Resource::extra`] key marking failed-create cleanup intent separately
+/// from the last observed cloud state.
+pub(crate) const FAILED_CREATE: &str = "failed_create";
+
+/// The [`Resource::extra`] key holding the last observed cloud state when
+/// `Resource::state` carries legacy `"failed"` rollback intent.
+pub(crate) const CLOUD_STATE: &str = "cloud_state";
+
+/// The [`Resource::extra`] key distinguishing an explicitly unallocated failed
+/// create (`"unallocated"`) from an uncertain allocation.
+pub(crate) const CREATE_ALLOCATION: &str = "create_allocation";
+
+/// The cloud tag key carrying a per-request correlation token on `aliyun-ecs`
+/// `RunInstances` calls so rollback/sweep can distinguish this creation from
+/// earlier instances that share owner or reused machine tags.
+pub(crate) const CREATE_REQUEST_TAG: &str = "cua-request";
+
+/// The [`Resource::extra`] key storing the per-request correlation token.
+pub(crate) const CREATE_REQUEST: &str = "create_request";
+
+/// The [`Resource::extra`] key recording how `Resource::machine` was obtained
+/// when recovered from cloud tags rather than created locally.
+pub(crate) const RELAY_MACHINE_SOURCE: &str = "relay_machine_source";
+
+/// Value of [`RELAY_MACHINE_SOURCE`] when `Resource::machine` was populated
+/// solely from a cloud tag during unrecorded-resource recovery.
+pub(crate) const RELAY_MACHINE_SOURCE_CLOUD_TAG: &str = "cloud_tag";
+
+/// Value of [`CREATE_ALLOCATION`] when provisioning failed before or without
+/// allocating a cloud instance (for example validation or HTTP 4xx refusal).
+pub(crate) const ALLOCATION_UNALLOCATED: &str = "unallocated";
 
 /// The [`Resource::extra`] key that says who started it: an agent's name,
 /// or `user`. Records made before it was kept have none.

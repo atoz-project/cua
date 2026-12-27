@@ -185,6 +185,36 @@ pub enum SweepDelete {
     },
 }
 
+/// Outcome of verifying an empty-ID pending resource in its bound origin scope.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PendingVerification {
+    /// Fall back to the provider's standard ownership listing semantics.
+    UseListing,
+    /// Credibly confirmed absent in the bound origin account and region.
+    Absent,
+    /// Uniquely matched to one Cua-owned cloud resource.
+    Owned(Box<Resource>),
+    /// Positively matched to multiple Cua-owned duplicates of one create across
+    /// distinct availability zones (`cua-machine` and `cua-request` both match
+    /// and ownership tags are ours). Each listed instance is a cleanup target.
+    OwnedMany(Vec<Resource>),
+    /// Only provenance-free untagged same-name candidates matched (carrying no
+    /// `cua-*` tags at all). Never authorizes touching any cloud VM; callers
+    /// keep local pending during grace and retire the local record after grace
+    /// without issuing any cloud delete for those rows.
+    UntaggedNameResidue {
+        /// Last observed cloud state of a matching untagged row.
+        state: String,
+    },
+    /// Resource still exists in the cloud, but ownership tags no longer match.
+    OwnershipChanged {
+        /// Last observed cloud state (e.g. `running`, `stopped`).
+        state: String,
+    },
+    /// Scope or identity is ambiguous or incomplete; never delete or forget.
+    Ambiguous(String),
+}
+
 /// One cloud.
 #[async_trait]
 pub trait CloudApi: Send + Sync + 'static {
@@ -367,6 +397,18 @@ pub trait CloudApi: Send + Sync + 'static {
     /// Every resource in `conn`'s account and region tagged
     /// `cua-managed=true` and `cua-owner=<owner>`.
     async fn list_owned(&self, conn: &Connection, owner: &str) -> Result<Vec<Resource>>;
+
+    /// Verifies an empty-ID pending resource in its bound origin scope without
+    /// treating an owner-filtered listing miss as confirmed absence.
+    #[doc(hidden)]
+    async fn verify_pending(
+        &self,
+        _conn: &Connection,
+        _r: &Resource,
+        _owner: &str,
+    ) -> Result<PendingVerification> {
+        Ok(PendingVerification::UseListing)
+    }
 
     /// What it supplies to the elastic pool, how it bills, where and its
     /// limits (`provider-contract.md`). Default: nothing (one sandbox per

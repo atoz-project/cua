@@ -161,6 +161,35 @@ impl Clouds {
             .into_iter()
             .filter(|r| r.provider == provider && r.resource_type == model::RELAY_MACHINE)
         {
+            let exclude_id = (provider != "aliyun-ecs")
+                .then(|| rec.extra.get("deleted_resource_id").map(String::as_str))
+                .flatten();
+            match self
+                .store
+                .is_machine_in_use_excluding(provider, &rec.id, exclude_id)
+            {
+                Ok(true) => {
+                    out.push(CloudSweepItem {
+                        resource: rec.wire(t),
+                        action: "keep".into(),
+                        reason:
+                            "relay machine is still referenced by an active resource or sandbox"
+                                .into(),
+                    });
+                    continue;
+                }
+                Err(e) => {
+                    out.push(CloudSweepItem {
+                        resource: rec.wire(t),
+                        action: "keep".into(),
+                        reason: format!(
+                            "could not verify local relay references ({e}): relay machine left alone"
+                        ),
+                    });
+                    continue;
+                }
+                Ok(false) => {}
+            }
             let mut item = CloudSweepItem {
                 resource: rec.wire(t),
                 action: "delete".into(),
@@ -404,7 +433,7 @@ impl Clouds {
                 .filter(|r| {
                     r.provider == p.name()
                         && matches!(r.resource_type.as_str(), "instance" | "sandbox")
-                        && !matches!(r.state.as_str(), "gone" | "terminated" | "stopped")
+                        && !matches!(r.cloud_state(), "gone" | "terminated" | "stopped")
                 })
                 .count() as u32,
             approval: String::new(),
@@ -547,6 +576,10 @@ impl CloudManager for Clouds {
             .ok()
             .flatten()
             .map(|c| c.effective_relay_mode())
+    }
+
+    fn register_sandbox_state_dir(&self, dir: &Path) {
+        self.store.register_sandbox_state_dir(dir);
     }
 
     async fn status(&self, provider: Option<&str>) -> Result<CloudStatusReport> {

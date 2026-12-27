@@ -5,6 +5,7 @@
 //! retry/backoff, error mapping, hostname helpers, and shared pagination loops.
 
 use std::collections::BTreeMap;
+use std::future::Future;
 use std::time::SystemTime;
 
 use cua_sandbox_core::Error;
@@ -15,6 +16,10 @@ use sha2::{Digest, Sha256};
 use super::AliyunEcs;
 use super::auth::AliyunCredentials;
 use crate::api::{Result, cloud_err, retry_backoff, retryable_status};
+
+tokio::task_local! {
+    static PINNED_CREDS: AliyunCredentials;
+}
 
 /// Alibaba Cloud STS OpenAPI version.
 pub const STS_API_VERSION: &str = "2015-04-01";
@@ -373,7 +378,33 @@ pub(super) fn instance_page(response: &Value) -> Result<(&[Value], u64)> {
     Ok((rows, total))
 }
 
+/// Whether an HTTP status alone proves the server refused the call before
+/// allocating a cloud resource (excludes `408 Request Timeout` and all `5xx`,
+/// including `503 Service Unavailable`, which a gateway or upstream can return
+/// after an instance was already allocated).
+pub(crate) fn is_definitive_non_allocating_status(status: reqwest::StatusCode) -> bool {
+    status.is_client_error() && status != reqwest::StatusCode::REQUEST_TIMEOUT
+}
+
 impl AliyunEcs {
+    /// Resolves credentials once and pins them across all requests executed by
+    /// `fut` so an account check and its subsequent cloud calls cannot split
+    /// across different credentials.
+    pub(crate) async fn with_pinned_credentials<T, F>(
+        &self,
+        profile_hint: Option<&str>,
+        fut: F,
+    ) -> Result<T>
+    where
+        F: Future<Output = Result<T>>,
+    {
+        if PINNED_CREDS.try_with(|_| ()).is_ok() {
+            return fut.await;
+        }
+        let (creds, _) = self.resolve_credentials(profile_hint)?;
+        PINNED_CREDS.scope(creds, fut).await
+    }
+
     pub(crate) async fn call_raw(
         &self,
         endpoint: &str,
@@ -383,9 +414,36 @@ impl AliyunEcs {
         params: &[(String, String)],
         profile_hint: Option<&str>,
     ) -> Result<(reqwest::StatusCode, ApiBody)> {
+        let mut ever_uncertain = false;
+        self.call_raw_tracked(
+            endpoint,
+            method,
+            action,
+            version,
+            params,
+            profile_hint,
+            &mut ever_uncertain,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn call_raw_tracked(
+        &self,
+        endpoint: &str,
+        method: &str,
+        action: &str,
+        version: &str,
+        params: &[(String, String)],
+        profile_hint: Option<&str>,
+        ever_uncertain: &mut bool,
+    ) -> Result<(reqwest::StatusCode, ApiBody)> {
         let is_post = method.eq_ignore_ascii_case("POST");
         let idempotent = method.eq_ignore_ascii_case("GET");
-        let (creds, _) = self.resolve_credentials(profile_hint)?;
+        let creds = match PINNED_CREDS.try_with(Clone::clone) {
+            Ok(c) => c,
+            Err(_) => self.resolve_credentials(profile_hint)?.0,
+        };
         let base = endpoint.trim_end_matches('/');
         let encoded = canonical_query_string(params);
         let (full_url, canonical_query, body_bytes, content_type): (_, _, Vec<u8>, Option<&str>) =
@@ -443,6 +501,7 @@ impl AliyunEcs {
             let resp = match req.send().await {
                 Ok(r) => r,
                 Err(e) => {
+                    *ever_uncertain = true;
                     if idempotent {
                         tries += 1;
                         if let Some(wait) = retry_backoff(tries) {
@@ -455,9 +514,13 @@ impl AliyunEcs {
             };
 
             let status = resp.status();
+            if !is_definitive_non_allocating_status(status) {
+                *ever_uncertain = true;
+            }
             let bytes = match resp.bytes().await {
                 Ok(b) => b,
                 Err(e) => {
+                    *ever_uncertain = true;
                     if idempotent {
                         tries += 1;
                         if let Some(wait) = retry_backoff(tries) {

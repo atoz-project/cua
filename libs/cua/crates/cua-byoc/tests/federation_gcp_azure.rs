@@ -548,6 +548,7 @@ struct Arm {
     lifetime: u64,
     untrusted: bool,
     ops: u32,
+    deny_delete_contains: Option<String>,
 }
 
 type Z = Arc<Mutex<Arm>>;
@@ -702,6 +703,15 @@ async fn azure(
             None => not_found(),
         },
         "DELETE" => {
+            if let Some(ref needle) = st.deny_delete_contains
+                && key.contains(needle.as_str())
+            {
+                return (
+                    StatusCode::FORBIDDEN,
+                    axum::Json(json!({"error": {"code": "AuthorizationFailed", "message": "test refusal"}})),
+                )
+                    .into_response();
+            }
             if st.resources.remove(&key).is_none() {
                 return (StatusCode::NO_CONTENT, "").into_response();
             }
@@ -1476,4 +1486,82 @@ async fn azure_without_the_identity_needs_a_person_again() {
             .starts_with("https://portal.azure.com/")
     );
     assert!(w.store.connection("azure").unwrap().is_none());
+}
+
+#[tokio::test]
+async fn azure_sweep_shared_id_across_resource_types_does_not_forget_security_group() {
+    use cua_byoc::sweep::{SweepOpts, sweep_provider};
+
+    let f = fake_azure(3600).await;
+    f.z.lock().unwrap().deny_delete_contains = Some("/networksecuritygroups/".into());
+    let az = f.azure(Arc::new(FakeIssuer::default()), None);
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::new(dir.path());
+    let c = azure_conn();
+    let owner = store.owner_id().unwrap();
+    let tags = model::tags(&owner, "", "", 0);
+    let id = "cua-azure-shared";
+    for t in ["networkSecurityGroups", "virtualNetworks"] {
+        let path = format!("{RG}/providers/microsoft.network/{t}/{id}").to_ascii_lowercase();
+        f.z.lock().unwrap().resources.insert(
+            path,
+            json!({
+                "name": id,
+                "type": format!("Microsoft.Network/{t}"),
+                "tags": tags,
+                "location": "westus2"
+            }),
+        );
+    }
+    store
+        .record(Resource {
+            provider: "azure".into(),
+            resource_type: "security_group".into(),
+            id: id.into(),
+            name: id.into(),
+            region: c.region.clone(),
+            state: "ready".into(),
+            ..Default::default()
+        })
+        .unwrap();
+
+    let out = sweep_provider(
+        &az,
+        &c,
+        &store,
+        SweepOpts {
+            dry_run: false,
+            all: true,
+            actor: "sweep",
+            forget_missing: true,
+        },
+    )
+    .await
+    .unwrap();
+    assert!(
+        out.iter()
+            .any(|row| row.resource.resource_type == "network" && row.action == "deleted"),
+        "{out:?}"
+    );
+    assert!(
+        out.iter()
+            .any(|row| row.resource.resource_type == "security_group" && row.action == "failed"),
+        "{out:?}"
+    );
+    assert!(
+        store
+            .resources()
+            .unwrap()
+            .iter()
+            .any(|r| r.resource_type == "security_group" && r.id == id),
+        "deleting a network with the same ID must not forget the surviving security_group record"
+    );
+    assert!(
+        f.z.lock()
+            .unwrap()
+            .resources
+            .keys()
+            .any(|p| p.contains("/networksecuritygroups/")),
+        "security group must remain in fake Azure"
+    );
 }

@@ -307,9 +307,7 @@ pub async fn describe_part(
     conn: &Connection,
     r: &Resource,
 ) -> Result<Option<(String, BTreeMap<String, String>)>> {
-    if r.id.is_empty() {
-        return Ok(None);
-    }
+    super::lifecycle::require_non_empty_id(r, "describe")?;
     let region = super::lifecycle::effective_region(conn, r);
     match r.resource_type.as_str() {
         "vpc" => describe_vpc(api, conn, region, &r.id).await,
@@ -481,9 +479,7 @@ pub(crate) async fn delete_part_owned(
     expected_owner: Option<&str>,
 ) -> Result<SweepDelete> {
     existing_vpc::guard_user_network_untouched(conn, r)?;
-    if r.id.is_empty() {
-        return Ok(SweepDelete::Deleted);
-    }
+    super::lifecycle::require_non_empty_id(r, "delete")?;
     if is_network_type(&r.resource_type) {
         let Some((_, tags)) = describe_part(api, conn, r).await? else {
             return Ok(SweepDelete::Deleted);

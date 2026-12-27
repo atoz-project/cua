@@ -557,3 +557,38 @@ async fn empty_token_stdin_does_not_fall_back_to_ambient_credentials_when_sealin
     assert!(fake.with_token.lock().unwrap().is_empty());
     assert!(issuer.conns.lock().unwrap().is_empty());
 }
+
+#[tokio::test]
+async fn aged_pending_modal_record_in_environment_only_connection_forgets_and_disconnects() {
+    let _env_lock = ENV_LOCK.lock().await;
+    let (dir, _fake, sandboxes) = world().await;
+    let clouds = sandboxes.clouds().unwrap();
+    clouds.connect(&target(), false, None).await.unwrap();
+    let store = cua_byoc::Store::new(dir.path());
+    let c = store.connection("modal").unwrap().unwrap();
+    assert!(c.region.is_empty());
+    store
+        .record(cua_byoc::model::Resource {
+            provider: "modal".into(),
+            resource_type: "sandbox".into(),
+            name: "pending-modal".into(),
+            state: "failed".into(),
+            created: 1,
+            project: c.environment.clone(),
+            ..Default::default()
+        })
+        .unwrap();
+
+    let sweep = clouds.sweep(Some("modal"), false, false).await.unwrap();
+    let actions: Vec<&str> = sweep.resources.iter().map(|i| i.action.as_str()).collect();
+    assert_eq!(actions, vec!["forgotten"]);
+    assert!(
+        !store
+            .resources()
+            .unwrap()
+            .iter()
+            .any(|r| r.name == "pending-modal")
+    );
+    let disc = clouds.disconnect("modal", false).await.unwrap();
+    assert!(disc.disconnected);
+}
