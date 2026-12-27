@@ -4600,9 +4600,10 @@ async fn r5_refusal_interruption_service_codes_and_owner_lost_stopped_state() {
     }
 
     // 2. Service status codes: 400 and 429 (without prior uncertain retries) are
-    // definitive non-allocating refusals; 503 and 500 stay uncertain because a
-    // gateway or upstream can emit an identical 503 after allocating an instance.
-    for (code, api_code, expect_clear) in [
+    // definitive non-allocating refusals and clear immediately during grace.
+    // 503 and 500 stay uncertain during grace, but a different-name untagged VM
+    // carries no positive correlation and never wedges them past grace.
+    for (code, api_code, unallocated_clear) in [
         (400u16, "InvalidInstanceChargeType", true),
         (429, "Throttling.User", true),
         (503, "ServiceUnavailable", false),
@@ -4628,6 +4629,100 @@ async fn r5_refusal_interruption_service_codes_and_owner_lost_stopped_state() {
                 .is_err()
         );
         let store = cua_byoc::Store::new(fix.home.path());
+        if unallocated_clear {
+            let _ = fix.clouds().sweep(Some("aliyun-ecs"), false, false).await;
+            let disc = fix.clouds().disconnect("aliyun-ecs", false).await.is_ok();
+            let remaining = store
+                .resources()
+                .unwrap()
+                .into_iter()
+                .filter(|r| r.resource_type == "instance")
+                .count();
+            assert!(disc, "status {code}: unallocated refusal clears in grace");
+            assert_eq!(remaining, 0, "status {code}");
+        } else {
+            let grace_disc = fix.clouds().disconnect("aliyun-ecs", false).await;
+            assert!(
+                matches!(grace_disc, Err(Error::Cloud(_))),
+                "status {code}: uncertain create within grace must refuse disconnect: {grace_disc:?}"
+            );
+            assert_eq!(
+                store
+                    .resources()
+                    .unwrap()
+                    .iter()
+                    .filter(|r| r.resource_type == "instance")
+                    .count(),
+                1,
+                "status {code}: pending kept during grace"
+            );
+            for mut r in store
+                .resources()
+                .unwrap()
+                .into_iter()
+                .filter(|r| r.resource_type == "instance")
+            {
+                r.created = 1;
+                store.record(r).unwrap();
+            }
+            let _ = fix.clouds().sweep(Some("aliyun-ecs"), false, false).await;
+            let disc = fix.clouds().disconnect("aliyun-ecs", false).await.is_ok();
+            let remaining = store
+                .resources()
+                .unwrap()
+                .into_iter()
+                .filter(|r| r.resource_type == "instance")
+                .count();
+            assert!(
+                disc,
+                "status {code}: different-name untagged VM must not wedge"
+            );
+            assert_eq!(remaining, 0, "status {code}");
+        }
+        assert!(
+            fix.s.lock().unwrap().instances.contains_key("i-unrelated"),
+            "status {code}"
+        );
+        assert_eq!(
+            fix.s.lock().unwrap().count_calls("DeleteInstance"),
+            0,
+            "status {code}: unrelated VM must never be deleted"
+        );
+    }
+
+    // A renamed VM still carrying our cua-request tag correlates positively and
+    // must keep blocking local absence and disconnect without ever being deleted.
+    {
+        let fix = ForbiddenDeleteFixture::start().await;
+        {
+            let mut f = fix.s.lock().unwrap();
+            f.run_instances_error = Some((503, "ServiceUnavailable".into(), "fixture".into()));
+        }
+        assert!(
+            fix.sbx
+                .create(windows_options("reply-503-renamed"))
+                .await
+                .is_err()
+        );
+        let store = cua_byoc::Store::new(fix.home.path());
+        let pending = store
+            .resources()
+            .unwrap()
+            .into_iter()
+            .find(|r| r.resource_type == "instance" && r.id.is_empty())
+            .unwrap();
+        let req_token = pending.tags.get("cua-request").cloned().unwrap();
+        {
+            let mut f = fix.s.lock().unwrap();
+            r7_seed_vm(
+                &mut f,
+                "i-renamed-ours",
+                "renamed-after-503",
+                "cn-hangzhou",
+                &[("cua-request", req_token.as_str())],
+            );
+            f.calls.clear();
+        }
         for mut r in store
             .resources()
             .unwrap()
@@ -4637,20 +4732,19 @@ async fn r5_refusal_interruption_service_codes_and_owner_lost_stopped_state() {
             r.created = 1;
             store.record(r).unwrap();
         }
-        let _ = fix.clouds().sweep(Some("aliyun-ecs"), false, false).await;
-        let disc = fix.clouds().disconnect("aliyun-ecs", false).await.is_ok();
-        let remaining = store
-            .resources()
-            .unwrap()
-            .into_iter()
-            .filter(|r| r.resource_type == "instance")
-            .count();
-        assert_eq!(disc, expect_clear, "status {code}");
-        assert_eq!(remaining, usize::from(!expect_clear), "status {code}");
-        assert!(
-            fix.s.lock().unwrap().instances.contains_key("i-unrelated"),
-            "status {code}"
-        );
+        let swept = fix
+            .clouds()
+            .sweep(Some("aliyun-ecs"), false, false)
+            .await
+            .unwrap();
+        assert!(!swept.resources.iter().any(|r| r.action == "forgotten"));
+        assert!(matches!(
+            fix.clouds().disconnect("aliyun-ecs", false).await,
+            Err(Error::Cloud(_))
+        ));
+        let f = fix.s.lock().unwrap();
+        assert!(f.instances.contains_key("i-renamed-ours"));
+        assert_eq!(f.count_calls("DeleteInstance"), 0);
     }
 
     // 3. Missing-ID create whose instance lost `cua-owner` and is Stopped reports `stopped`
@@ -5652,6 +5746,17 @@ fn r7_seed_vm(
     region: &str,
     tags: &[(&str, &str)],
 ) {
+    r7_seed_vm_in_zone(f, id, name, region, "", tags);
+}
+
+fn r7_seed_vm_in_zone(
+    f: &mut cua_byoc::testing::fake_aliyun::FakeAliyun,
+    id: &str,
+    name: &str,
+    region: &str,
+    zone: &str,
+    tags: &[(&str, &str)],
+) {
     let mut t = BTreeMap::new();
     for (k, v) in tags {
         t.insert((*k).to_string(), (*v).to_string());
@@ -5660,10 +5765,53 @@ fn r7_seed_vm(
         instance_id: id.into(),
         instance_name: name.into(),
         region_id: region.into(),
+        zone_id: zone.into(),
         status: "Running".into(),
         tags: t,
         ..Default::default()
     });
+}
+
+/// Sorted `InstanceId` params from every `DeleteInstance` API call (attempted
+/// calls, including any that the fake cloud rejected). Pair with
+/// `f.instances.contains_key` to check actual cloud survival.
+fn r7_delete_call_ids(f: &cua_byoc::testing::fake_aliyun::FakeAliyun) -> Vec<String> {
+    let mut ids: Vec<String> = f
+        .calls
+        .iter()
+        .filter(|c| c.action == "DeleteInstance")
+        .filter_map(|c| c.params.get("InstanceId").cloned())
+        .collect();
+    ids.sort();
+    ids
+}
+
+fn r7_no_empty_pending(store: &cua_byoc::Store) -> bool {
+    store
+        .resources()
+        .unwrap()
+        .iter()
+        .all(|r| !(r.resource_type == "instance" && r.id.is_empty()))
+}
+
+fn r7_age_pending(store: &cua_byoc::Store, pending: &Resource) -> Resource {
+    let mut aged = pending.clone();
+    aged.created = 1;
+    r7_store_replace(store, pending, aged.clone());
+    aged
+}
+
+fn r7_owned_tags<'a>(
+    machine: &'a str,
+    req: &'a str,
+    owner_tag: &'a str,
+) -> Vec<(&'a str, &'a str)> {
+    vec![
+        ("cua-managed", "true"),
+        ("cua-owner", owner_tag),
+        ("cua-machine", machine),
+        ("cua-request", req),
+    ]
 }
 
 async fn r7_pending_with_own_instance_removed(
@@ -6026,14 +6174,14 @@ async fn r7_pending_verification_preserves_correlated_legacy_and_region_guards()
     let _env = EnvGuard::clear();
 
     for case in [
-        "legacy-no-request-noncua",
+        "legacy-same-name-other-machine",
         "machine-tag-other-request",
         "unfiltered-correlated-request-only",
         "same-name-other-machine-same-request",
         "conn-region-correlated-by-name",
         "conn-region-correlated-in-unfiltered",
-        "provenance-free-untagged-in-origin",
-        "same-name-provenance-free-untagged",
+        "same-name-cua-owner-tag-no-machine",
+        "same-name-our-request-no-machine",
     ] {
         let fix = ForbiddenDeleteFixture::start().await;
         let store = cua_byoc::Store::new(fix.home.path());
@@ -6041,7 +6189,10 @@ async fn r7_pending_verification_preserves_correlated_legacy_and_region_guards()
             r7_pending_with_own_instance_removed(&fix, &store, &format!("r7-guard-{case}")).await;
         let req_token = pending.tags.get("cua-request").cloned().unwrap();
         let expected_machine = pending.tags.get("cua-machine").cloned().unwrap();
-        let expect_ownership_changed = case == "same-name-provenance-free-untagged";
+        let expect_ownership_changed = matches!(
+            case,
+            "same-name-cua-owner-tag-no-machine" | "same-name-our-request-no-machine"
+        );
 
         let before = pending.clone();
         pending.created = 1;
@@ -6049,10 +6200,40 @@ async fn r7_pending_verification_preserves_correlated_legacy_and_region_guards()
         {
             let mut f = fix.s.lock().unwrap();
             match case {
-                "legacy-no-request-noncua" => {
+                "legacy-same-name-other-machine" => {
                     pending.tags.remove("cua-request");
                     pending.extra.remove("create_request");
-                    r7_seed_vm(&mut f, &guard_id, "unrelated-noncua-vm", "cn-hangzhou", &[]);
+                    r7_seed_vm(
+                        &mut f,
+                        &guard_id,
+                        &pending.name,
+                        "cn-hangzhou",
+                        &[
+                            ("cua-machine", "m-legacy-other-machine"),
+                            ("cua-request", "req-legacy-other"),
+                        ],
+                    );
+                }
+                "same-name-cua-owner-tag-no-machine" => {
+                    r7_seed_vm(
+                        &mut f,
+                        &guard_id,
+                        &pending.name,
+                        "cn-hangzhou",
+                        &[
+                            ("cua-managed", "true"),
+                            ("cua-owner", fix.owner_tag.as_str()),
+                        ],
+                    );
+                }
+                "same-name-our-request-no-machine" => {
+                    r7_seed_vm(
+                        &mut f,
+                        &guard_id,
+                        &pending.name,
+                        "cn-hangzhou",
+                        &[("cua-request", req_token.as_str())],
+                    );
                 }
                 "machine-tag-other-request" => {
                     r7_seed_vm(
@@ -6118,18 +6299,6 @@ async fn r7_pending_verification_preserves_correlated_legacy_and_region_guards()
                         ],
                     );
                 }
-                "provenance-free-untagged-in-origin" => {
-                    r7_seed_vm(
-                        &mut f,
-                        &guard_id,
-                        "unrelated-looking-untagged",
-                        "cn-hangzhou",
-                        &[],
-                    );
-                }
-                "same-name-provenance-free-untagged" => {
-                    r7_seed_vm(&mut f, &guard_id, &pending.name, "cn-hangzhou", &[]);
-                }
                 _ => unreachable!(),
             }
             f.calls.clear();
@@ -6188,6 +6357,1395 @@ async fn r7_pending_verification_preserves_correlated_legacy_and_region_guards()
         );
         assert_eq!(f.count_calls("DeleteInstance"), 0, "{case}");
     }
+}
+
+#[tokio::test]
+async fn b1_different_name_untagged_vms_never_wedge_sweeps_or_disconnects() {
+    use cua_byoc::api::PendingVerification;
+
+    let _env_lock = ENV_LOCK.lock().await;
+    let _env = EnvGuard::clear();
+
+    for legacy in [false, true] {
+        for mode in [
+            "manual-sweep",
+            "manual-all-sweep",
+            "auto-sweep-then-disconnect-false",
+            "disconnect-false",
+            "disconnect-true",
+        ] {
+            let fix = ForbiddenDeleteFixture::start().await;
+            let store = cua_byoc::Store::new(fix.home.path());
+            let label = format!("b1-diff-{legacy}-{mode}");
+            let mut pending = r7_pending_with_own_instance_removed(&fix, &store, &label).await;
+            let before = pending.clone();
+            if legacy {
+                pending.tags.remove("cua-request");
+                pending.extra.remove("create_request");
+            }
+            pending.region = "cn-beijing".into();
+            pending.created = model::now();
+            r7_store_replace(&store, &before, pending.clone());
+
+            let seed_orphan = matches!(
+                mode,
+                "manual-sweep" | "manual-all-sweep" | "auto-sweep-then-disconnect-false"
+            );
+            let unrelated_ids = [
+                "i-origin-untagged".to_string(),
+                "i-conn-untagged".to_string(),
+                "i-conn-noncua".to_string(),
+            ];
+            {
+                let mut f = fix.s.lock().unwrap();
+                r7_seed_vm(
+                    &mut f,
+                    "i-origin-untagged",
+                    "origin-unrelated-box",
+                    "cn-beijing",
+                    &[("env", "prod")],
+                );
+                r7_seed_vm(
+                    &mut f,
+                    "i-conn-untagged",
+                    "conn-unrelated-box",
+                    "cn-hangzhou",
+                    &[],
+                );
+                r7_seed_vm(
+                    &mut f,
+                    "i-conn-noncua",
+                    "conn-noncua-box",
+                    "cn-hangzhou",
+                    &[("env", "staging")],
+                );
+                if seed_orphan {
+                    r7_seed_vm(
+                        &mut f,
+                        "i-orphan",
+                        "expired-orphan-vm",
+                        "cn-beijing",
+                        &[
+                            ("cua-managed", "true"),
+                            ("cua-owner", fix.owner_tag.as_str()),
+                            ("cua-machine", "m-b1-orphan"),
+                            ("cua-expires", "1"),
+                        ],
+                    );
+                }
+                f.calls.clear();
+            }
+
+            let conn = store.connection("aliyun-ecs").unwrap().unwrap();
+            let v = fix
+                .api
+                .verify_pending(&conn, &pending, &fix.owner)
+                .await
+                .unwrap();
+            assert_eq!(v, PendingVerification::Absent, "{label}/{mode}: {v:?}");
+
+            match mode {
+                "manual-sweep" => {
+                    let s1 = fix
+                        .clouds()
+                        .sweep(Some("aliyun-ecs"), false, false)
+                        .await
+                        .unwrap();
+                    assert!(
+                        s1.resources
+                            .iter()
+                            .any(|r| r.resource.id == pending.name && r.action == "keep"),
+                        "{label}: {s1:?}"
+                    );
+                    assert!(
+                        s1.resources
+                            .iter()
+                            .any(|r| r.resource.id == "i-orphan" && r.action == "keep")
+                    );
+                    assert!(!r7_no_empty_pending(&store));
+                    assert!(fix.s.lock().unwrap().instances.contains_key("i-orphan"));
+                }
+                "manual-all-sweep" => {
+                    let s1 = fix
+                        .clouds()
+                        .sweep(Some("aliyun-ecs"), false, true)
+                        .await
+                        .unwrap();
+                    assert!(
+                        s1.resources
+                            .iter()
+                            .any(|r| r.resource.id == pending.name && r.action == "keep"),
+                        "{label}: {s1:?}"
+                    );
+                    assert!(!r7_no_empty_pending(&store));
+                    assert!(!fix.s.lock().unwrap().instances.contains_key("i-orphan"));
+                }
+                "auto-sweep-then-disconnect-false" => {
+                    let auto = fix.clouds().auto_sweep().await.unwrap();
+                    assert!(
+                        !auto
+                            .resources
+                            .iter()
+                            .any(|r| r.resource.id == "i-orphan" && r.action == "deleted")
+                    );
+                    assert!(fix.s.lock().unwrap().instances.contains_key("i-orphan"));
+                    assert!(!r7_no_empty_pending(&store));
+                    assert!(fix.clouds().disconnect("aliyun-ecs", false).await.is_err());
+                    assert!(store.connection("aliyun-ecs").unwrap().is_some());
+                }
+                "disconnect-false" | "disconnect-true" => {
+                    let delete = mode == "disconnect-true";
+                    let err = fix
+                        .clouds()
+                        .disconnect("aliyun-ecs", delete)
+                        .await
+                        .unwrap_err();
+                    assert!(matches!(err, Error::Cloud(_)), "{label}: {err}");
+                    assert!(
+                        err.to_string().contains("was NOT disconnected"),
+                        "{label}: {err}"
+                    );
+                    assert!(store.connection("aliyun-ecs").unwrap().is_some());
+                    assert!(!r7_no_empty_pending(&store));
+                }
+                _ => unreachable!(),
+            }
+            {
+                let f = fix.s.lock().unwrap();
+                for id in &unrelated_ids {
+                    assert!(
+                        f.instances.contains_key(id),
+                        "{label}: {id} deleted in grace"
+                    );
+                    assert!(
+                        !r7_delete_call_ids(&f).contains(id),
+                        "{label}: {id} targeted"
+                    );
+                }
+            }
+
+            r7_age_pending(&store, &pending);
+            match mode {
+                "manual-sweep" => {
+                    let s2 = fix
+                        .clouds()
+                        .sweep(Some("aliyun-ecs"), false, false)
+                        .await
+                        .unwrap();
+                    assert!(
+                        s2.resources.iter().any(|r| r.resource.id == pending.name
+                            && r.action == "forgotten"
+                            && r.resource.state == "gone"),
+                        "{label}: aged unrelated pending must be forgotten: {s2:?}"
+                    );
+                    assert!(r7_no_empty_pending(&store));
+                    assert!(!fix.s.lock().unwrap().instances.contains_key("i-orphan"));
+                    assert_eq!(
+                        r7_delete_call_ids(&fix.s.lock().unwrap()),
+                        vec!["i-orphan".to_string()],
+                        "{label}: only orphan deleted"
+                    );
+                }
+                "manual-all-sweep" => {
+                    let _ = fix
+                        .clouds()
+                        .sweep(Some("aliyun-ecs"), false, true)
+                        .await
+                        .unwrap();
+                    assert!(r7_no_empty_pending(&store));
+                    assert_eq!(
+                        r7_delete_call_ids(&fix.s.lock().unwrap()),
+                        vec!["i-orphan".to_string()],
+                        "{label}: no extra deletes past grace"
+                    );
+                }
+                "auto-sweep-then-disconnect-false" => {
+                    let auto = fix.clouds().auto_sweep().await.unwrap();
+                    assert!(
+                        auto.resources
+                            .iter()
+                            .any(|r| r.resource.id == "i-orphan" && r.action == "deleted"),
+                        "{label}: auto-sweep must unwedge orphans once unrelated VMs stop correlating: {auto:?}"
+                    );
+                    assert!(!fix.s.lock().unwrap().instances.contains_key("i-orphan"));
+                    assert!(!r7_no_empty_pending(&store));
+                    fix.clouds().disconnect("aliyun-ecs", false).await.unwrap();
+                    assert!(store.connection("aliyun-ecs").unwrap().is_none());
+                    assert_eq!(
+                        r7_delete_call_ids(&fix.s.lock().unwrap()),
+                        vec!["i-orphan".to_string()]
+                    );
+                }
+                "disconnect-false" => {
+                    fix.clouds().disconnect("aliyun-ecs", false).await.unwrap();
+                    assert!(store.connection("aliyun-ecs").unwrap().is_none());
+                    assert!(r7_delete_call_ids(&fix.s.lock().unwrap()).is_empty());
+                }
+                "disconnect-true" => {
+                    fix.clouds().disconnect("aliyun-ecs", true).await.unwrap();
+                    assert!(store.connection("aliyun-ecs").unwrap().is_none());
+                    assert!(r7_no_empty_pending(&store));
+                    assert!(r7_delete_call_ids(&fix.s.lock().unwrap()).is_empty());
+                }
+                _ => unreachable!(),
+            }
+            let f = fix.s.lock().unwrap();
+            for id in &unrelated_ids {
+                assert!(f.instances.contains_key(id), "{label}: {id} must survive");
+                assert!(
+                    !r7_delete_call_ids(&f).contains(id),
+                    "{label}: DeleteInstance must never target {id}"
+                );
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn b1_same_name_untagged_residue_converges_after_grace_without_deleting_vm() {
+    use cua_byoc::api::PendingVerification;
+
+    let _env_lock = ENV_LOCK.lock().await;
+    let _env = EnvGuard::clear();
+
+    for case in [
+        "origin-pure-untagged",
+        "origin-noncua-tags",
+        "conn-region-untagged",
+        "origin-plus-conn-untagged",
+        "legacy-same-name-untagged",
+        "machine-less-pending-untagged",
+    ] {
+        for mode in [
+            "manual-sweep",
+            "manual-all-sweep",
+            "auto-sweep-then-disconnect",
+            "disconnect-false-direct",
+            "disconnect-true-direct",
+        ] {
+            let fix = ForbiddenDeleteFixture::start().await;
+            let store = cua_byoc::Store::new(fix.home.path());
+            let label = format!("b1-same-{case}-{mode}");
+            let mut pending = r7_pending_with_own_instance_removed(&fix, &store, &label).await;
+            let before = pending.clone();
+            if case == "legacy-same-name-untagged" {
+                pending.tags.remove("cua-request");
+                pending.extra.remove("create_request");
+            }
+            if case == "machine-less-pending-untagged" {
+                pending.machine = String::new();
+                pending.tags.remove("cua-machine");
+            }
+            if matches!(case, "conn-region-untagged" | "origin-plus-conn-untagged") {
+                pending.region = "cn-beijing".into();
+            }
+            pending.created = model::now();
+            r7_store_replace(&store, &before, pending.clone());
+
+            let mut residue_ids: Vec<String> = Vec::new();
+            {
+                let mut f = fix.s.lock().unwrap();
+                match case {
+                    "origin-pure-untagged" | "legacy-same-name-untagged" => {
+                        r7_seed_vm(&mut f, "i-residue", &pending.name, "cn-hangzhou", &[]);
+                        residue_ids.push("i-residue".into());
+                    }
+                    "origin-noncua-tags" => {
+                        r7_seed_vm(
+                            &mut f,
+                            "i-residue",
+                            &pending.name,
+                            "cn-hangzhou",
+                            &[("env", "prod"), ("team", "infra")],
+                        );
+                        residue_ids.push("i-residue".into());
+                    }
+                    "conn-region-untagged" => {
+                        r7_seed_vm(&mut f, "i-residue", &pending.name, "cn-hangzhou", &[]);
+                        residue_ids.push("i-residue".into());
+                    }
+                    "origin-plus-conn-untagged" => {
+                        r7_seed_vm(&mut f, "i-residue", &pending.name, "cn-beijing", &[]);
+                        r7_seed_vm(
+                            &mut f,
+                            "i-residue-conn",
+                            &pending.name,
+                            "cn-hangzhou",
+                            &[("env", "dev")],
+                        );
+                        residue_ids.push("i-residue".into());
+                        residue_ids.push("i-residue-conn".into());
+                    }
+                    "machine-less-pending-untagged" => {
+                        r7_seed_vm(&mut f, "i-residue", &pending.name, "cn-hangzhou", &[]);
+                        residue_ids.push("i-residue".into());
+                    }
+                    _ => unreachable!(),
+                }
+                f.calls.clear();
+            }
+
+            let conn = store.connection("aliyun-ecs").unwrap().unwrap();
+            for phase in ["grace", "aged"] {
+                let v = fix
+                    .api
+                    .verify_pending(&conn, &pending, &fix.owner)
+                    .await
+                    .unwrap();
+                assert!(
+                    matches!(v, PendingVerification::UntaggedNameResidue { ref state } if state == "running"),
+                    "{label}/{phase}: expected UntaggedNameResidue running, got {v:?}"
+                );
+
+                if phase == "grace" {
+                    match mode {
+                        "manual-sweep" => {
+                            let s = fix
+                                .clouds()
+                                .sweep(Some("aliyun-ecs"), false, false)
+                                .await
+                                .unwrap();
+                            assert!(
+                                s.resources
+                                    .iter()
+                                    .any(|r| r.resource.id == pending.name && r.action == "keep"),
+                                "{label}: grace pending must be kept: {s:?}"
+                            );
+                        }
+                        "manual-all-sweep" => {
+                            let s = fix
+                                .clouds()
+                                .sweep(Some("aliyun-ecs"), false, true)
+                                .await
+                                .unwrap();
+                            assert!(
+                                s.resources
+                                    .iter()
+                                    .any(|r| r.resource.id == pending.name && r.action == "keep"),
+                                "{label}: --all grace pending must be kept: {s:?}"
+                            );
+                        }
+                        "auto-sweep-then-disconnect" => {
+                            let _ = fix.clouds().auto_sweep().await.unwrap();
+                            assert!(!r7_no_empty_pending(&store));
+                            let err = fix
+                                .clouds()
+                                .disconnect("aliyun-ecs", false)
+                                .await
+                                .unwrap_err();
+                            assert!(matches!(err, Error::Cloud(_)), "{label}: {err}");
+                            assert!(err.to_string().contains("unverified:"), "{label}: {err}");
+                        }
+                        "disconnect-false-direct" => {
+                            let err = fix
+                                .clouds()
+                                .disconnect("aliyun-ecs", false)
+                                .await
+                                .unwrap_err();
+                            assert!(matches!(err, Error::Cloud(_)), "{label}: {err}");
+                            assert!(err.to_string().contains("unverified:"), "{label}: {err}");
+                        }
+                        "disconnect-true-direct" => {
+                            let err = fix
+                                .clouds()
+                                .disconnect("aliyun-ecs", true)
+                                .await
+                                .unwrap_err();
+                            assert!(matches!(err, Error::Cloud(_)), "{label}: {err}");
+                            assert!(
+                                err.to_string().contains("was NOT disconnected"),
+                                "{label}: {err}"
+                            );
+                        }
+                        _ => unreachable!(),
+                    }
+                    assert!(
+                        !r7_no_empty_pending(&store),
+                        "{label}: pending kept in grace"
+                    );
+                    assert!(store.connection("aliyun-ecs").unwrap().is_some());
+
+                    pending = r7_age_pending(&store, &pending);
+                    continue;
+                }
+
+                match mode {
+                    "manual-sweep" => {
+                        let s = fix
+                            .clouds()
+                            .sweep(Some("aliyun-ecs"), false, false)
+                            .await
+                            .unwrap();
+                        assert!(
+                            s.resources.iter().any(|r| r.resource.id == pending.name
+                                && r.action == "forgotten"
+                                && r.resource.state == "gone"),
+                            "{label}: aged untagged residue pending must be forgotten: {s:?}"
+                        );
+                        assert!(r7_no_empty_pending(&store));
+                    }
+                    "manual-all-sweep" => {
+                        let _ = fix
+                            .clouds()
+                            .sweep(Some("aliyun-ecs"), false, true)
+                            .await
+                            .unwrap();
+                        assert!(r7_no_empty_pending(&store));
+                    }
+                    "auto-sweep-then-disconnect" => {
+                        let _ = fix.clouds().auto_sweep().await.unwrap();
+                        assert!(
+                            !r7_no_empty_pending(&store),
+                            "{label}: auto-sweep never forgets local records"
+                        );
+                        fix.clouds().disconnect("aliyun-ecs", false).await.unwrap();
+                        assert!(store.connection("aliyun-ecs").unwrap().is_none());
+                    }
+                    "disconnect-false-direct" => {
+                        fix.clouds().disconnect("aliyun-ecs", false).await.unwrap();
+                        assert!(store.connection("aliyun-ecs").unwrap().is_none());
+                    }
+                    "disconnect-true-direct" => {
+                        fix.clouds().disconnect("aliyun-ecs", true).await.unwrap();
+                        assert!(store.connection("aliyun-ecs").unwrap().is_none());
+                        assert!(r7_no_empty_pending(&store));
+                    }
+                    _ => unreachable!(),
+                }
+            }
+
+            let f = fix.s.lock().unwrap();
+            assert_eq!(
+                f.count_calls("DeleteInstance"),
+                0,
+                "{label}: untagged residue VMs never authorize DeleteInstance"
+            );
+            assert!(r7_delete_call_ids(&f).is_empty(), "{label}");
+            for id in &residue_ids {
+                assert!(
+                    f.instances.contains_key(id),
+                    "{label}: {id} must remain running"
+                );
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn b2_exact_match_beats_same_name_untagged_and_foreign_rows() {
+    use cua_byoc::api::PendingVerification;
+
+    let _env_lock = ENV_LOCK.lock().await;
+    let _env = EnvGuard::clear();
+
+    for collision in [
+        "untagged-same-name",
+        "foreign-and-no-machine-same-name",
+        "all-collisions-combined",
+    ] {
+        for mode in [
+            "manual-all",
+            "manual-nonall",
+            "auto-sweep-then-disconnect-false",
+            "disconnect-false-then-true",
+        ] {
+            let fix = ForbiddenDeleteFixture::start().await;
+            let store = cua_byoc::Store::new(fix.home.path());
+            let label = format!("b2-single-{collision}-{mode}");
+            let pending = r7_pending_with_own_instance_removed(&fix, &store, &label).await;
+            let machine = pending.tags.get("cua-machine").cloned().unwrap();
+            let req_token = pending.tags.get("cua-request").cloned().unwrap();
+            assert_eq!(machine, pending.machine);
+
+            let mut collision_ids: Vec<String> = Vec::new();
+            {
+                let mut f = fix.s.lock().unwrap();
+                let owned = r7_owned_tags(&machine, &req_token, &fix.owner_tag);
+                r7_seed_vm_in_zone(
+                    &mut f,
+                    "i-ours",
+                    &pending.name,
+                    "cn-hangzhou",
+                    "cn-hangzhou-h",
+                    &owned,
+                );
+                match collision {
+                    "untagged-same-name" => {
+                        r7_seed_vm(&mut f, "i-untagged-twin", &pending.name, "cn-hangzhou", &[]);
+                        r7_seed_vm(
+                            &mut f,
+                            "i-untagged-other",
+                            "unrelated-name",
+                            "cn-hangzhou",
+                            &[("env", "prod")],
+                        );
+                        collision_ids.extend(["i-untagged-twin".into(), "i-untagged-other".into()]);
+                    }
+                    "foreign-and-no-machine-same-name" => {
+                        r7_seed_vm(
+                            &mut f,
+                            "i-foreign-cua",
+                            &pending.name,
+                            "cn-hangzhou",
+                            &[
+                                ("cua-managed", "true"),
+                                ("cua-owner", "someone-else-owner-label"),
+                                ("cua-machine", "m-foreign"),
+                                ("cua-request", "req-foreign"),
+                            ],
+                        );
+                        r7_seed_vm(
+                            &mut f,
+                            "i-foreign-req-untagged",
+                            &pending.name,
+                            "cn-hangzhou",
+                            &[("cua-request", "req-other-create")],
+                        );
+                        r7_seed_vm(
+                            &mut f,
+                            "i-other-machine",
+                            &pending.name,
+                            "cn-hangzhou",
+                            &[("cua-machine", "m-other"), ("cua-request", "req-other-2")],
+                        );
+                        collision_ids.extend([
+                            "i-foreign-cua".into(),
+                            "i-foreign-req-untagged".into(),
+                            "i-other-machine".into(),
+                        ]);
+                    }
+                    "all-collisions-combined" => {
+                        r7_seed_vm(&mut f, "i-untagged-twin", &pending.name, "cn-hangzhou", &[]);
+                        r7_seed_vm(
+                            &mut f,
+                            "i-foreign-owner-untagged",
+                            &pending.name,
+                            "cn-hangzhou",
+                            &[("cua-owner", "someone-else-owner-label")],
+                        );
+                        r7_seed_vm(
+                            &mut f,
+                            "i-foreign-req-untagged",
+                            &pending.name,
+                            "cn-hangzhou",
+                            &[("cua-request", "req-other-create")],
+                        );
+                        r7_seed_vm(
+                            &mut f,
+                            "i-other-machine",
+                            &pending.name,
+                            "cn-hangzhou",
+                            &[("cua-machine", "m-other"), ("cua-request", "req-other-2")],
+                        );
+                        r7_seed_vm(
+                            &mut f,
+                            "i-untagged-other",
+                            "unrelated-name",
+                            "cn-hangzhou",
+                            &[],
+                        );
+                        collision_ids.extend([
+                            "i-untagged-twin".into(),
+                            "i-foreign-owner-untagged".into(),
+                            "i-foreign-req-untagged".into(),
+                            "i-other-machine".into(),
+                            "i-untagged-other".into(),
+                        ]);
+                    }
+                    _ => unreachable!(),
+                }
+                f.calls.clear();
+            }
+
+            let conn = store.connection("aliyun-ecs").unwrap().unwrap();
+            match fix
+                .api
+                .verify_pending(&conn, &pending, &fix.owner)
+                .await
+                .unwrap()
+            {
+                PendingVerification::Owned(found) => assert_eq!(found.id, "i-ours"),
+                other => panic!("{label}: expected exact Owned match, got {other:?}"),
+            }
+
+            match mode {
+                "manual-all" => {
+                    let dry = fix
+                        .clouds()
+                        .sweep(Some("aliyun-ecs"), true, true)
+                        .await
+                        .unwrap();
+                    assert!(dry.dry_run);
+                    assert!(
+                        dry.resources
+                            .iter()
+                            .any(|r| r.resource.id == "i-ours" && r.action == "delete"),
+                        "{label}: dry-run must select i-ours: {dry:?}"
+                    );
+                    assert!(r7_delete_call_ids(&fix.s.lock().unwrap()).is_empty());
+                    assert!(fix.s.lock().unwrap().instances.contains_key("i-ours"));
+                    assert!(!r7_no_empty_pending(&store));
+
+                    let s = fix
+                        .clouds()
+                        .sweep(Some("aliyun-ecs"), false, true)
+                        .await
+                        .unwrap();
+                    assert!(
+                        s.resources
+                            .iter()
+                            .any(|r| r.resource.id == "i-ours" && r.action == "deleted"),
+                        "{label}: --all must delete i-ours despite untagged name collision: {s:?}"
+                    );
+                    fix.clouds().disconnect("aliyun-ecs", false).await.unwrap();
+                }
+                "manual-nonall" => {
+                    let s = fix
+                        .clouds()
+                        .sweep(Some("aliyun-ecs"), false, false)
+                        .await
+                        .unwrap();
+                    assert!(
+                        s.resources
+                            .iter()
+                            .any(|r| r.resource.id == "i-ours" && r.action == "deleted"),
+                        "{label}: non-all failed-create sweep must delete i-ours: {s:?}"
+                    );
+                    fix.clouds().disconnect("aliyun-ecs", false).await.unwrap();
+                }
+                "auto-sweep-then-disconnect-false" => {
+                    let auto = fix.clouds().auto_sweep().await.unwrap();
+                    assert!(
+                        auto.resources
+                            .iter()
+                            .any(|r| r.resource.id == "i-ours" && r.action == "deleted"),
+                        "{label}: auto-sweep must delete i-ours: {auto:?}"
+                    );
+                    fix.clouds().disconnect("aliyun-ecs", false).await.unwrap();
+                }
+                "disconnect-false-then-true" => {
+                    let err = fix
+                        .clouds()
+                        .disconnect("aliyun-ecs", false)
+                        .await
+                        .unwrap_err();
+                    assert!(matches!(err, Error::Cloud(_)), "{label}: {err}");
+                    assert!(
+                        err.to_string().contains("was NOT disconnected"),
+                        "{label}: {err}"
+                    );
+                    assert!(r7_delete_call_ids(&fix.s.lock().unwrap()).is_empty());
+                    assert!(fix.s.lock().unwrap().instances.contains_key("i-ours"));
+
+                    fix.clouds().disconnect("aliyun-ecs", true).await.unwrap();
+                }
+                _ => unreachable!(),
+            }
+
+            assert!(store.connection("aliyun-ecs").unwrap().is_none(), "{label}");
+            assert!(
+                store
+                    .resources()
+                    .unwrap()
+                    .iter()
+                    .all(|r| r.resource_type != "instance"),
+                "{label}: no instance rows left in store"
+            );
+            let f = fix.s.lock().unwrap();
+            assert!(
+                !f.instances.contains_key("i-ours"),
+                "{label}: i-ours deleted"
+            );
+            assert_eq!(
+                r7_delete_call_ids(&f),
+                vec!["i-ours".to_string()],
+                "{label}: only i-ours may ever receive DeleteInstance"
+            );
+            for id in &collision_ids {
+                assert!(f.instances.contains_key(id), "{label}: {id} must survive");
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn b2_exact_match_ownership_loss_and_request_mismatch_never_delete() {
+    use cua_byoc::api::PendingVerification;
+
+    let _env_lock = ENV_LOCK.lock().await;
+    let _env = EnvGuard::clear();
+
+    for case in ["owner-lost-single", "machine-match-request-mismatch"] {
+        let fix = ForbiddenDeleteFixture::start().await;
+        let store = cua_byoc::Store::new(fix.home.path());
+        let pending =
+            r7_pending_with_own_instance_removed(&fix, &store, &format!("b2-neg-{case}")).await;
+        let machine = pending.tags.get("cua-machine").cloned().unwrap();
+        let req_token = pending.tags.get("cua-request").cloned().unwrap();
+        {
+            let mut f = fix.s.lock().unwrap();
+            if case == "owner-lost-single" {
+                r7_seed_vm(
+                    &mut f,
+                    "i-not-ours",
+                    &pending.name,
+                    "cn-hangzhou",
+                    &[
+                        ("cua-machine", machine.as_str()),
+                        ("cua-request", req_token.as_str()),
+                    ],
+                );
+            } else {
+                r7_seed_vm(
+                    &mut f,
+                    "i-not-ours",
+                    &pending.name,
+                    "cn-hangzhou",
+                    &[
+                        ("cua-managed", "true"),
+                        ("cua-owner", fix.owner_tag.as_str()),
+                        ("cua-machine", machine.as_str()),
+                        ("cua-request", "req-other-create"),
+                    ],
+                );
+            }
+            f.calls.clear();
+        }
+        let pending = r7_age_pending(&store, &pending);
+        let conn = store.connection("aliyun-ecs").unwrap().unwrap();
+        let v = fix
+            .api
+            .verify_pending(&conn, &pending, &fix.owner)
+            .await
+            .unwrap();
+        if case == "owner-lost-single" {
+            assert!(
+                matches!(v, PendingVerification::OwnershipChanged { .. }),
+                "{case}: {v:?}"
+            );
+        } else {
+            assert!(
+                matches!(v, PendingVerification::Ambiguous(_)),
+                "{case}: {v:?}"
+            );
+        }
+
+        let s_all = fix
+            .clouds()
+            .sweep(Some("aliyun-ecs"), false, true)
+            .await
+            .unwrap();
+        assert!(
+            !s_all
+                .resources
+                .iter()
+                .any(|r| r.resource.resource_type == "instance"
+                    && (r.action == "deleted" || r.action == "forgotten")),
+            "{case}: no instance deleted or forgotten: {s_all:?}"
+        );
+        let _ = fix.clouds().auto_sweep().await.unwrap();
+        for delete in [false, true] {
+            let err = fix
+                .clouds()
+                .disconnect("aliyun-ecs", delete)
+                .await
+                .unwrap_err();
+            assert!(matches!(err, Error::Cloud(_)), "{case}: {err}");
+            assert!(
+                err.to_string().contains("was NOT disconnected"),
+                "{case}: {err}"
+            );
+        }
+        let f = fix.s.lock().unwrap();
+        assert!(
+            f.instances.contains_key("i-not-ours"),
+            "{case}: VM survives"
+        );
+        assert!(
+            r7_delete_call_ids(&f).is_empty(),
+            "{case}: zero DeleteInstance"
+        );
+        assert!(!r7_no_empty_pending(&store), "{case}: pending record kept");
+        assert!(store.connection("aliyun-ecs").unwrap().is_some());
+    }
+}
+
+#[tokio::test]
+async fn b2_multi_zone_exact_duplicates_and_guards() {
+    use cua_byoc::api::PendingVerification;
+
+    let _env_lock = ENV_LOCK.lock().await;
+    let _env = EnvGuard::clear();
+
+    // 1. Positively owned multi-zone duplicates are all deleted across modes,
+    //    while same-name untagged/foreign rows stay untouched.
+    for mode in [
+        "manual-all",
+        "manual-nonall",
+        "auto-sweep-then-disconnect-false",
+        "disconnect-false-then-true",
+    ] {
+        let fix = ForbiddenDeleteFixture::start().await;
+        let store = cua_byoc::Store::new(fix.home.path());
+        let label = format!("b2-multi-{mode}");
+        let pending = r7_pending_with_own_instance_removed(&fix, &store, &label).await;
+        let machine = pending.tags.get("cua-machine").cloned().unwrap();
+        let req_token = pending.tags.get("cua-request").cloned().unwrap();
+        let zones: &[&str] = if mode == "manual-all" {
+            &["cn-hangzhou-h", "cn-hangzhou-i", "cn-hangzhou-j"]
+        } else {
+            &["cn-hangzhou-h", "cn-hangzhou-i"]
+        };
+        let mut expected_dup_ids: Vec<String> = Vec::new();
+        {
+            let mut f = fix.s.lock().unwrap();
+            let owned = r7_owned_tags(&machine, &req_token, &fix.owner_tag);
+            for (i, z) in zones.iter().enumerate() {
+                let id = format!("i-dup-z{i}");
+                r7_seed_vm_in_zone(&mut f, &id, &pending.name, "cn-hangzhou", z, &owned);
+                expected_dup_ids.push(id);
+            }
+            r7_seed_vm(&mut f, "i-untagged-twin", &pending.name, "cn-hangzhou", &[]);
+            r7_seed_vm(
+                &mut f,
+                "i-foreign-twin",
+                &pending.name,
+                "cn-hangzhou",
+                &[("cua-request", "req-foreign-twin")],
+            );
+            f.calls.clear();
+        }
+        expected_dup_ids.sort();
+
+        let conn = store.connection("aliyun-ecs").unwrap().unwrap();
+        match fix
+            .api
+            .verify_pending(&conn, &pending, &fix.owner)
+            .await
+            .unwrap()
+        {
+            PendingVerification::OwnedMany(found) => {
+                let got: Vec<String> = found.into_iter().map(|r| r.id).collect();
+                assert_eq!(got, expected_dup_ids, "{label}");
+            }
+            other => panic!("{label}: expected OwnedMany, got {other:?}"),
+        }
+
+        match mode {
+            "manual-all" => {
+                let dry = fix
+                    .clouds()
+                    .sweep(Some("aliyun-ecs"), true, true)
+                    .await
+                    .unwrap();
+                for id in &expected_dup_ids {
+                    assert!(
+                        dry.resources
+                            .iter()
+                            .any(|r| &r.resource.id == id && r.action == "delete"),
+                        "{label}: dry-run selects {id}: {dry:?}"
+                    );
+                }
+                assert!(r7_delete_call_ids(&fix.s.lock().unwrap()).is_empty());
+                assert!(!r7_no_empty_pending(&store));
+
+                let s = fix
+                    .clouds()
+                    .sweep(Some("aliyun-ecs"), false, true)
+                    .await
+                    .unwrap();
+                for id in &expected_dup_ids {
+                    assert!(
+                        s.resources
+                            .iter()
+                            .any(|r| &r.resource.id == id && r.action == "deleted"),
+                        "{label}: --all deletes every duplicate: {s:?}"
+                    );
+                }
+            }
+            "manual-nonall" => {
+                let s = fix
+                    .clouds()
+                    .sweep(Some("aliyun-ecs"), false, false)
+                    .await
+                    .unwrap();
+                for id in &expected_dup_ids {
+                    assert!(
+                        s.resources
+                            .iter()
+                            .any(|r| &r.resource.id == id && r.action == "deleted"),
+                        "{label}: non-all deletes every duplicate: {s:?}"
+                    );
+                }
+            }
+            "auto-sweep-then-disconnect-false" => {
+                let auto = fix.clouds().auto_sweep().await.unwrap();
+                for id in &expected_dup_ids {
+                    assert!(
+                        auto.resources
+                            .iter()
+                            .any(|r| &r.resource.id == id && r.action == "deleted"),
+                        "{label}: auto-sweep deletes every duplicate: {auto:?}"
+                    );
+                }
+            }
+            "disconnect-false-then-true" => {
+                let err = fix
+                    .clouds()
+                    .disconnect("aliyun-ecs", false)
+                    .await
+                    .unwrap_err();
+                assert!(matches!(err, Error::Cloud(_)), "{label}: {err}");
+                assert!(
+                    err.to_string().contains("was NOT disconnected"),
+                    "{label}: {err}"
+                );
+                assert!(r7_delete_call_ids(&fix.s.lock().unwrap()).is_empty());
+                fix.clouds().disconnect("aliyun-ecs", true).await.unwrap();
+            }
+            _ => unreachable!(),
+        }
+
+        {
+            let f = fix.s.lock().unwrap();
+            assert_eq!(
+                r7_delete_call_ids(&f),
+                expected_dup_ids,
+                "{label}: every owned duplicate deleted exactly once and nothing else"
+            );
+            for id in &expected_dup_ids {
+                assert!(!f.instances.contains_key(id), "{label}: {id} deleted");
+            }
+            assert!(f.instances.contains_key("i-untagged-twin"));
+            assert!(f.instances.contains_key("i-foreign-twin"));
+        }
+        assert!(
+            store
+                .resources()
+                .unwrap()
+                .iter()
+                .all(|r| r.resource_type != "instance"),
+            "{label}: store instance rows cleaned up"
+        );
+        if store.connection("aliyun-ecs").unwrap().is_some() {
+            fix.clouds().disconnect("aliyun-ecs", false).await.unwrap();
+            assert!(store.connection("aliyun-ecs").unwrap().is_none());
+        }
+    }
+
+    // 2. Same-zone or empty-zone duplicates stay Ambiguous and are never deleted.
+    for (case, z0, z1) in [
+        ("same-zone", "cn-hangzhou-h", "cn-hangzhou-h"),
+        ("empty-zone", "", ""),
+    ] {
+        let fix = ForbiddenDeleteFixture::start().await;
+        let store = cua_byoc::Store::new(fix.home.path());
+        let mut pending =
+            r7_pending_with_own_instance_removed(&fix, &store, &format!("b2-{case}")).await;
+        let machine = pending.tags.get("cua-machine").cloned().unwrap();
+        let req_token = pending.tags.get("cua-request").cloned().unwrap();
+        {
+            let mut f = fix.s.lock().unwrap();
+            let owned = r7_owned_tags(&machine, &req_token, &fix.owner_tag);
+            r7_seed_vm_in_zone(&mut f, "i-dup-z0", &pending.name, "cn-hangzhou", z0, &owned);
+            r7_seed_vm_in_zone(&mut f, "i-dup-z1", &pending.name, "cn-hangzhou", z1, &owned);
+            r7_seed_vm(&mut f, "i-untagged-twin", &pending.name, "cn-hangzhou", &[]);
+            f.calls.clear();
+        }
+        pending = r7_age_pending(&store, &pending);
+        let conn = store.connection("aliyun-ecs").unwrap().unwrap();
+        let v = fix
+            .api
+            .verify_pending(&conn, &pending, &fix.owner)
+            .await
+            .unwrap();
+        assert!(
+            matches!(v, PendingVerification::Ambiguous(_)),
+            "{case}: {v:?}"
+        );
+
+        for all in [false, true] {
+            let s = fix
+                .clouds()
+                .sweep(Some("aliyun-ecs"), false, all)
+                .await
+                .unwrap();
+            for id in ["i-dup-z0", "i-dup-z1"] {
+                let item = s
+                    .resources
+                    .iter()
+                    .find(|r| r.resource.id == id)
+                    .unwrap_or_else(|| panic!("{case}: missing sweep item for {id}: {s:?}"));
+                assert_eq!(item.action, "keep", "{case}/{all}");
+                assert!(
+                    item.reason.contains("ambiguous match with pending record"),
+                    "{case}: exact refusal reason, got {}",
+                    item.reason
+                );
+            }
+            assert!(
+                !s.resources
+                    .iter()
+                    .any(|r| r.action == "deleted" || r.action == "forgotten")
+            );
+        }
+        let _ = fix.clouds().auto_sweep().await.unwrap();
+        for delete in [false, true] {
+            let err = fix
+                .clouds()
+                .disconnect("aliyun-ecs", delete)
+                .await
+                .unwrap_err();
+            assert!(matches!(err, Error::Cloud(_)), "{case}: {err}");
+            assert!(
+                err.to_string().contains("was NOT disconnected"),
+                "{case}: {err}"
+            );
+        }
+        let f = fix.s.lock().unwrap();
+        assert!(r7_delete_call_ids(&f).is_empty(), "{case}");
+        for id in ["i-dup-z0", "i-dup-z1", "i-untagged-twin"] {
+            assert!(f.instances.contains_key(id), "{case}: {id} survives");
+        }
+        assert!(!r7_no_empty_pending(&store));
+        assert!(store.connection("aliyun-ecs").unwrap().is_some());
+    }
+
+    // 3. OwnedMany negative guards: never batch-delete on partial ownership,
+    //    machine/request conflicts, or legacy pending without request token.
+    for case in [
+        "one-owner-lost",
+        "machine-conflict",
+        "legacy-pending-no-request-token",
+    ] {
+        let fix = ForbiddenDeleteFixture::start().await;
+        let store = cua_byoc::Store::new(fix.home.path());
+        let mut pending =
+            r7_pending_with_own_instance_removed(&fix, &store, &format!("b2-guard-{case}")).await;
+        let machine = pending.tags.get("cua-machine").cloned().unwrap();
+        let req_token = pending.tags.get("cua-request").cloned().unwrap();
+        let before = pending.clone();
+        if case == "legacy-pending-no-request-token" {
+            pending.tags.remove("cua-request");
+            pending.extra.remove("create_request");
+        }
+        pending.created = 1;
+        r7_store_replace(&store, &before, pending.clone());
+
+        let dup_ids: Vec<String> = vec!["i-dup-z0".into(), "i-dup-z1".into()];
+        {
+            let mut f = fix.s.lock().unwrap();
+            match case {
+                "one-owner-lost" => {
+                    let owned = r7_owned_tags(&machine, &req_token, &fix.owner_tag);
+                    r7_seed_vm_in_zone(
+                        &mut f,
+                        "i-dup-z0",
+                        &pending.name,
+                        "cn-hangzhou",
+                        "cn-hangzhou-h",
+                        &owned,
+                    );
+                    r7_seed_vm_in_zone(
+                        &mut f,
+                        "i-dup-z1",
+                        &pending.name,
+                        "cn-hangzhou",
+                        "cn-hangzhou-i",
+                        &[
+                            ("cua-managed", "true"),
+                            ("cua-machine", machine.as_str()),
+                            ("cua-request", req_token.as_str()),
+                        ],
+                    );
+                }
+                "machine-conflict" => {
+                    let owned = r7_owned_tags(&machine, &req_token, &fix.owner_tag);
+                    r7_seed_vm_in_zone(
+                        &mut f,
+                        "i-dup-z0",
+                        &pending.name,
+                        "cn-hangzhou",
+                        "cn-hangzhou-h",
+                        &owned,
+                    );
+                    r7_seed_vm_in_zone(
+                        &mut f,
+                        "i-dup-z1",
+                        &pending.name,
+                        "cn-hangzhou",
+                        "cn-hangzhou-i",
+                        &[
+                            ("cua-managed", "true"),
+                            ("cua-owner", "someone-else-owner-label"),
+                            ("cua-machine", machine.as_str()),
+                            ("cua-request", "req-conflicting-token"),
+                        ],
+                    );
+                }
+                "legacy-pending-no-request-token" => {
+                    for (i, z) in ["cn-hangzhou-h", "cn-hangzhou-i"].iter().enumerate() {
+                        let req = format!("req-zone-{i}");
+                        let owned = r7_owned_tags(&machine, &req, &fix.owner_tag);
+                        r7_seed_vm_in_zone(
+                            &mut f,
+                            &dup_ids[i],
+                            &pending.name,
+                            "cn-hangzhou",
+                            z,
+                            &owned,
+                        );
+                    }
+                }
+                _ => unreachable!(),
+            }
+            f.calls.clear();
+        }
+
+        let conn = store.connection("aliyun-ecs").unwrap().unwrap();
+        let v = fix
+            .api
+            .verify_pending(&conn, &pending, &fix.owner)
+            .await
+            .unwrap();
+        assert!(
+            matches!(v, PendingVerification::Ambiguous(_)),
+            "{case}: {v:?}"
+        );
+
+        let s = fix
+            .clouds()
+            .sweep(Some("aliyun-ecs"), false, true)
+            .await
+            .unwrap();
+        assert!(
+            !s.resources
+                .iter()
+                .any(|r| r.action == "deleted" || r.action == "forgotten"),
+            "{case}: nothing deleted or forgotten: {s:?}"
+        );
+        for delete in [false, true] {
+            let err = fix
+                .clouds()
+                .disconnect("aliyun-ecs", delete)
+                .await
+                .unwrap_err();
+            assert!(matches!(err, Error::Cloud(_)), "{case}: {err}");
+            assert!(
+                err.to_string().contains("was NOT disconnected"),
+                "{case}: {err}"
+            );
+        }
+        let f = fix.s.lock().unwrap();
+        assert!(
+            r7_delete_call_ids(&f).is_empty(),
+            "{case}: zero DeleteInstance"
+        );
+        for id in &dup_ids {
+            assert!(f.instances.contains_key(id), "{case}: {id} survives");
+        }
+        assert!(!r7_no_empty_pending(&store), "{case}: pending kept");
+        assert!(store.connection("aliyun-ecs").unwrap().is_some());
+    }
+
+    // 4. Partial group delete failure keeps the empty-ID pending record and
+    //    converges on retry without touching the untagged twin.
+    {
+        let fix = ForbiddenDeleteFixture::start().await;
+        let store = cua_byoc::Store::new(fix.home.path());
+        let pending = r7_pending_with_own_instance_removed(&fix, &store, "b2-partial-group").await;
+        let machine = pending.tags.get("cua-machine").cloned().unwrap();
+        let req_token = pending.tags.get("cua-request").cloned().unwrap();
+        {
+            let mut f = fix.s.lock().unwrap();
+            let owned = r7_owned_tags(&machine, &req_token, &fix.owner_tag);
+            r7_seed_vm_in_zone(
+                &mut f,
+                "i-dup-z0",
+                &pending.name,
+                "cn-hangzhou",
+                "cn-hangzhou-h",
+                &owned,
+            );
+            r7_seed_vm_in_zone(
+                &mut f,
+                "i-dup-z1",
+                &pending.name,
+                "cn-hangzhou",
+                "cn-hangzhou-i",
+                &owned,
+            );
+            r7_seed_vm(&mut f, "i-untagged-twin", &pending.name, "cn-hangzhou", &[]);
+        }
+        r7_age_pending(&store, &pending);
+        {
+            let mut f = fix.s.lock().unwrap();
+            f.delete_instance_error = Some((
+                400,
+                "OperationFailed.FixturePartial".into(),
+                "injected partial delete".into(),
+            ));
+            let weak = Arc::downgrade(&fix.s);
+            f.on_delete_error = Some(Arc::new(move |_id| {
+                if let Some(s) = weak.upgrade() {
+                    let mut f = s.lock().unwrap();
+                    f.delete_instance_error = None;
+                    f.on_delete_error = None;
+                }
+            }));
+            f.calls.clear();
+        }
+
+        let s1 = fix
+            .clouds()
+            .sweep(Some("aliyun-ecs"), false, true)
+            .await
+            .unwrap();
+        let dup_items: Vec<_> = s1
+            .resources
+            .iter()
+            .filter(|r| r.resource.id == "i-dup-z0" || r.resource.id == "i-dup-z1")
+            .collect();
+        assert_eq!(dup_items.len(), 2, "{s1:?}");
+        assert_eq!(
+            dup_items.iter().filter(|r| r.action == "failed").count(),
+            1,
+            "{s1:?}"
+        );
+        assert_eq!(
+            dup_items.iter().filter(|r| r.action == "deleted").count(),
+            1,
+            "{s1:?}"
+        );
+        {
+            let f = fix.s.lock().unwrap();
+            assert_eq!(
+                r7_delete_call_ids(&f),
+                vec!["i-dup-z0".to_string(), "i-dup-z1".to_string()],
+                "first pass attempts both duplicates"
+            );
+            let remaining_dups = ["i-dup-z0", "i-dup-z1"]
+                .iter()
+                .filter(|id| f.instances.contains_key(**id))
+                .count();
+            assert_eq!(
+                remaining_dups, 1,
+                "exactly one duplicate survives failed pass"
+            );
+            assert!(f.instances.contains_key("i-untagged-twin"));
+        }
+        assert!(
+            !r7_no_empty_pending(&store),
+            "pending record must survive incomplete duplicate group deletion"
+        );
+
+        let _ = fix
+            .clouds()
+            .sweep(Some("aliyun-ecs"), false, true)
+            .await
+            .unwrap();
+        {
+            let f = fix.s.lock().unwrap();
+            assert_eq!(f.instances.len(), 1, "only untagged twin remains in cloud");
+            assert!(f.instances.contains_key("i-untagged-twin"));
+            let attempted: std::collections::BTreeSet<String> =
+                r7_delete_call_ids(&f).into_iter().collect();
+            let expected: std::collections::BTreeSet<String> =
+                ["i-dup-z0".to_string(), "i-dup-z1".to_string()]
+                    .into_iter()
+                    .collect();
+            assert_eq!(attempted, expected, "untagged twin never targeted");
+        }
+        assert!(r7_no_empty_pending(&store));
+        fix.clouds().disconnect("aliyun-ecs", false).await.unwrap();
+        assert!(
+            fix.s
+                .lock()
+                .unwrap()
+                .instances
+                .contains_key("i-untagged-twin")
+        );
+    }
+}
+
+#[tokio::test]
+async fn b2_multi_zone_duplicates_rollback_deletes_all_and_forgets_pending() {
+    let _env_lock = ENV_LOCK.lock().await;
+    let _env = EnvGuard::clear();
+
+    let fix = ForbiddenDeleteFixture::start().await;
+    let store = cua_byoc::Store::new(fix.home.path());
+    let first_id = Arc::new(std::sync::Mutex::new(None::<String>));
+    {
+        let mut f = fix.s.lock().unwrap();
+        f.forbidden_actions.remove("ecs:DeleteInstance");
+        f.omit_run_instance_ids = true;
+        let weak = Arc::downgrade(&fix.s);
+        let first_cb = first_id.clone();
+        f.on_run_instance = Some(Arc::new(move |id, _params| {
+            if let Some(s) = weak.upgrade() {
+                let mut f = s.lock().unwrap();
+                if let Some(inst) = f.instances.get_mut(id) {
+                    inst.zone_id = "cn-hangzhou-h".into();
+                }
+                if let Some(orig) = f.instances.get(id).cloned() {
+                    let mut dup_b = orig.clone();
+                    dup_b.instance_id = "i-rollback-dup-b".into();
+                    dup_b.zone_id = "cn-hangzhou-i".into();
+                    f.instances.insert(dup_b.instance_id.clone(), dup_b);
+                    let mut untagged = orig;
+                    untagged.instance_id = "i-rollback-untagged".into();
+                    untagged.zone_id = "cn-hangzhou-j".into();
+                    untagged.tags = BTreeMap::new();
+                    f.instances.insert(untagged.instance_id.clone(), untagged);
+                }
+            }
+            *first_cb.lock().unwrap() = Some(id.to_string());
+        }));
+    }
+
+    assert!(
+        fix.sbx
+            .create(windows_options("b2-rollback-multi"))
+            .await
+            .is_err()
+    );
+    let first = first_id.lock().unwrap().clone().unwrap();
+    let mut expected_deleted = vec![first.clone(), "i-rollback-dup-b".to_string()];
+    expected_deleted.sort();
+    {
+        let f = fix.s.lock().unwrap();
+        assert!(
+            !f.instances.contains_key(&first),
+            "first owned duplicate deleted by rollback"
+        );
+        assert!(
+            !f.instances.contains_key("i-rollback-dup-b"),
+            "second owned duplicate deleted by rollback"
+        );
+        assert!(
+            f.instances.contains_key("i-rollback-untagged"),
+            "untagged same-name VM must survive rollback"
+        );
+        assert_eq!(
+            f.instances.len(),
+            1,
+            "only untagged VM remains in f.instances"
+        );
+        assert_eq!(
+            r7_delete_call_ids(&f),
+            expected_deleted,
+            "rollback DeleteInstance targets only the two positively owned duplicates"
+        );
+    }
+    assert!(
+        store
+            .resources()
+            .unwrap()
+            .iter()
+            .all(|r| r.resource_type != "instance"),
+        "rollback must forget the empty-ID pending and concrete cleanup rows when all duplicates settle"
+    );
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

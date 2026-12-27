@@ -22,7 +22,7 @@
 //!   The automatic sweep never forgets a record at all.
 //! - Dry run by default: nothing is deleted.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use cua_sandbox_core::byoc::{CloudSweepItem, CloudSweepReport};
 
@@ -128,6 +128,7 @@ pub(crate) enum PendingDisposition {
     InGrace,
     ConfirmedAbsent,
     Owned(Box<Resource>),
+    OwnedMany(Vec<Resource>),
     Keep {
         state: Option<String>,
         reason: String,
@@ -185,6 +186,28 @@ pub(crate) async fn evaluate_pending(
             }
         }
         Ok(PendingVerification::Owned(found)) => PendingDisposition::Owned(found),
+        Ok(PendingVerification::OwnedMany(found)) => PendingDisposition::OwnedMany(found),
+        Ok(PendingVerification::UntaggedNameResidue { state }) => {
+            // Never authorizes touching any cloud VM: keep local pending during
+            // grace/rollback, then treat the local record as absent so manual
+            // sweep / disconnect retire it while leaving untagged VMs alone.
+            if !rec.is_unallocated_create()
+                && (in_rollback || now_ts.saturating_sub(rec.created) < GRACE_SECS)
+            {
+                let msg = if in_rollback {
+                    "same-name untagged instance has no positive creation correlation and rollback cannot confirm absence"
+                } else {
+                    "same-name untagged instance has no positive creation correlation and create absence is not proven past grace"
+                };
+                PendingDisposition::Keep {
+                    state: Some(state),
+                    reason: format!("{msg}: local pending record kept, cloud VM left untouched"),
+                    unverified: Some(msg.to_string()),
+                }
+            } else {
+                PendingDisposition::ConfirmedAbsent
+            }
+        }
         Ok(PendingVerification::OwnershipChanged { state }) => PendingDisposition::Keep {
             state: Some(state.clone()),
             reason: "still exists in the cloud, not Cua-owned: not deleted, record kept".into(),
@@ -447,49 +470,90 @@ pub async fn sweep_provider(
     for (idx, rec) in records.iter().enumerate() {
         if rec.id.is_empty() && is_aliyun_instance(rec) {
             let disp = evaluate_pending(provider, conn, rec, &owner, t, false).await;
-            if let PendingDisposition::Owned(ref found) = disp {
-                pending_claims_by_id
-                    .entry(found.id.clone())
-                    .or_default()
-                    .push(idx);
+            match &disp {
+                PendingDisposition::Owned(found) => {
+                    pending_claims_by_id
+                        .entry(found.id.clone())
+                        .or_default()
+                        .push(idx);
+                }
+                PendingDisposition::OwnedMany(found) => {
+                    for f in found {
+                        pending_claims_by_id
+                            .entry(f.id.clone())
+                            .or_default()
+                            .push(idx);
+                    }
+                }
+                _ => {}
             }
             pending_dispositions.insert(idx, disp);
         }
     }
+    let pending_indices: Vec<usize> = pending_dispositions.keys().copied().collect();
     let mut unique_pending_claim: BTreeMap<String, usize> = BTreeMap::new();
-    for (id, claimers) in pending_claims_by_id {
-        let exact_exists = records.iter().any(|x| {
-            x.provider == provider.name()
-                && x.resource_type == "instance"
-                && !x.id.is_empty()
-                && x.id == id
-        });
-        let bound_elsewhere = claimers.len() == 1
-            && !matches!(
-                store.is_id_bound_by_other_sandbox(
-                    provider.name(),
-                    &id,
-                    &records[claimers[0]].sandbox,
-                ),
-                Ok(false)
-            );
-        if claimers.len() == 1 && !exact_exists && !bound_elsewhere {
-            unique_pending_claim.insert(id, claimers[0]);
-        } else {
-            for idx in claimers {
-                pending_dispositions.insert(
-                    idx,
-                    PendingDisposition::Keep {
-                        state: None,
-                        reason: format!(
-                            "multiple records or local sandboxes refer to instance {id}: not checked, left alone"
-                        ),
-                        unverified: Some(format!(
-                            "multiple records or local sandboxes refer to instance {id}"
-                        )),
-                    },
-                );
+    let mut multi_pending_by_id: BTreeMap<String, usize> = BTreeMap::new();
+    let mut claimed_pending_indices: BTreeSet<usize> = BTreeSet::new();
+    for idx in pending_indices {
+        let (is_multi, mut ids): (bool, Vec<String>) = match pending_dispositions.get(&idx) {
+            Some(PendingDisposition::Owned(found)) => (false, vec![found.id.clone()]),
+            Some(PendingDisposition::OwnedMany(found)) => {
+                (true, found.iter().map(|f| f.id.clone()).collect::<Vec<_>>())
             }
+            _ => continue,
+        };
+        ids.sort();
+        ids.dedup();
+        // All-or-nothing per pending record: never half-claim a multi-zone duplicate set.
+        let valid = !ids.is_empty()
+            && ids.iter().all(|id| {
+                pending_claims_by_id
+                    .get(id)
+                    .is_some_and(|c| c.len() == 1 && c[0] == idx)
+                    && !records.iter().any(|x| {
+                        x.provider == provider.name()
+                            && x.resource_type == "instance"
+                            && !x.id.is_empty()
+                            && x.id == *id
+                    })
+                    && matches!(
+                        store.is_id_bound_by_other_sandbox(
+                            provider.name(),
+                            id,
+                            &records[idx].sandbox,
+                        ),
+                        Ok(false)
+                    )
+            });
+        if valid {
+            claimed_pending_indices.insert(idx);
+            if !is_multi {
+                if let Some(first) = ids.first() {
+                    unique_pending_claim.insert(first.clone(), idx);
+                }
+            } else {
+                for id in ids {
+                    multi_pending_by_id.insert(id, idx);
+                }
+            }
+        } else {
+            let what = if ids.len() == 1 {
+                format!("instance {}", ids[0])
+            } else {
+                format!("{} instances", ids.len())
+            };
+            pending_dispositions.insert(
+                idx,
+                PendingDisposition::Keep {
+                    state: None,
+                    reason: format!(
+                        "multiple records or local sandboxes refer to {what}: not checked, left alone"
+                    ),
+                    unverified: Some(format!(
+                        "multiple records or local sandboxes refer to {what}"
+                    )),
+                },
+            );
         }
     }
 
@@ -498,7 +562,7 @@ pub async fn sweep_provider(
         if matches!(
             disp,
             PendingDisposition::Keep { .. } | PendingDisposition::InGrace
-        ) && !unique_pending_claim.values().any(|&c| c == *idx)
+        ) && !claimed_pending_indices.contains(idx)
         {
             let rec = &records[*idx];
             if !rec.region.trim().is_empty() {
@@ -536,6 +600,16 @@ pub async fn sweep_provider(
                 return (
                     verdict_with_record(r, &r.tags, &owner, Some(rec), all, instances_left, t),
                     Some(rec),
+                );
+            }
+            if let Some(&pending_idx) = multi_pending_by_id.get(&r.id) {
+                let rec = &records[pending_idx];
+                // Matched by exact positive ownership, so pending collision must not
+                // veto it; matched_rec stays None to avoid one-shot upgrade_pending
+                // per VM (the empty-ID record is retired once every duplicate is deleted).
+                return (
+                    verdict_with_record(r, &r.tags, &owner, Some(rec), all, instances_left, t),
+                    None,
                 );
             }
             if let Some(p) = records
@@ -585,8 +659,21 @@ pub async fn sweep_provider(
     // Instances and sandboxes first, shared resources after them.
     let mut ordered: Vec<&(Resource, usize)> = listed.iter().collect();
     ordered.sort_by_key(|(r, _)| r.delete_rank());
+    let mut multi_group_total: BTreeMap<usize, usize> = BTreeMap::new();
+    for &idx in multi_pending_by_id.values() {
+        *multi_group_total.entry(idx).or_insert(0) += 1;
+    }
+    let mut multi_group_seen: BTreeMap<usize, usize> = BTreeMap::new();
+    let mut multi_group_deleted: BTreeMap<usize, usize> = BTreeMap::new();
     for (r, c_idx) in ordered {
         let listing_conn = &conns[*c_idx];
+        let multi_pending_idx = multi_pending_by_id.get(&r.id).copied();
+        if let Some(idx) = multi_pending_idx {
+            *multi_group_seen.entry(idx).or_insert(0) += 1;
+            if !matched_record_indices.contains(&idx) {
+                matched_record_indices.push(idx);
+            }
+        }
         let (mut v, matched_rec) = decide(r, instances_left);
         if let Some(m) = matched_rec
             && let Some(idx) = records.iter().position(|rec| std::ptr::eq(rec, m))
@@ -653,6 +740,9 @@ pub async fn sweep_provider(
             {
                 Ok(SweepDelete::Deleted) => {
                     item.action = "deleted".into();
+                    if let Some(idx) = multi_pending_idx {
+                        *multi_group_deleted.entry(idx).or_insert(0) += 1;
+                    }
                     let _ = store.mark_confirmed_deleted(&delete_target, &conn.account);
                     store.audit(audit::of_resource(
                         "resource_deleted",
@@ -739,6 +829,32 @@ pub async fn sweep_provider(
         }
         out.push(item);
     }
+    for (&idx, &expected_total) in &multi_group_total {
+        let seen = multi_group_seen.get(&idx).copied().unwrap_or(0);
+        let deleted = multi_group_deleted.get(&idx).copied().unwrap_or(0);
+        if expected_total > 0 && seen == expected_total && deleted == expected_total {
+            let rec = &records[idx];
+            if store.forget(rec).is_ok() {
+                let m = rec.machine.clone();
+                if !m.is_empty()
+                    && !rec.has_untrusted_relay_machine()
+                    && matches!(
+                        store.is_machine_in_use_excluding(&rec.provider, &m, None),
+                        Ok(false)
+                    )
+                {
+                    crate::relay::ConnectionRelay::cleanup_deleted_machine_for_resource(
+                        conn,
+                        store,
+                        &rec.provider,
+                        &m,
+                        None,
+                        t,
+                    );
+                }
+            }
+        }
+    }
     // Records whose resource is not in the verified ownership listing.
     enum MissingOutcome {
         ConfirmedAbsent,
@@ -768,6 +884,10 @@ pub async fn sweep_provider(
                 PendingDisposition::ConfirmedAbsent => MissingOutcome::ConfirmedAbsent,
                 PendingDisposition::Owned(found) => MissingOutcome::Keep {
                     state: Some(found.state),
+                    reason: "still exists in the cloud: its record is left alone".into(),
+                },
+                PendingDisposition::OwnedMany(found) => MissingOutcome::Keep {
+                    state: found.first().map(|f| f.state.clone()),
                     reason: "still exists in the cloud: its record is left alone".into(),
                 },
                 PendingDisposition::Keep { state, reason, .. } => {
@@ -1005,7 +1125,9 @@ pub(crate) async fn live_resources(
         if rec.id.is_empty() {
             match evaluate_pending(p, conn, &rec, &owner, t, false).await {
                 PendingDisposition::ConfirmedAbsent => {}
-                PendingDisposition::InGrace | PendingDisposition::Owned(_) => out.push(Live {
+                PendingDisposition::InGrace
+                | PendingDisposition::Owned(_)
+                | PendingDisposition::OwnedMany(_) => out.push(Live {
                     resource: rec,
                     unverified: None,
                 }),

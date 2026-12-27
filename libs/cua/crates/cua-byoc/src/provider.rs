@@ -501,6 +501,77 @@ impl CloudSandboxes {
                             all_settled = false;
                         }
                     }
+                    crate::sweep::PendingDisposition::OwnedMany(found_list) => {
+                        let mut claimable = true;
+                        for found in &found_list {
+                            let exact_exists = self
+                                .store
+                                .resources()
+                                .map(|rows| {
+                                    rows.iter().any(|x| {
+                                        x.provider == r.provider
+                                            && x.resource_type == r.resource_type
+                                            && !x.id.is_empty()
+                                            && x.id == found.id
+                                    })
+                                })
+                                .unwrap_or(true);
+                            if exact_exists
+                                || !matches!(
+                                    self.store.is_id_bound_by_other_sandbox(
+                                        &r.provider,
+                                        &found.id,
+                                        &r.sandbox,
+                                    ),
+                                    Ok(false)
+                                )
+                            {
+                                claimable = false;
+                                break;
+                            }
+                        }
+                        if !claimable {
+                            self.retain_pending_rollback(
+                                r,
+                                None,
+                                "multiple matching instances could not be uniquely bound for rollback",
+                            );
+                            all_settled = false;
+                            continue;
+                        }
+                        let mut all_settled_group = true;
+                        for found in found_list {
+                            let mut concrete = merge_refreshed_record(r, found);
+                            concrete.set_failed_create(None);
+                            if let Err(e) = self.store.record(concrete.clone()) {
+                                self.retain_pending_rollback(
+                                    r,
+                                    None,
+                                    &format!("could not persist concrete cleanup row: {e}"),
+                                );
+                                all_settled_group = false;
+                                continue;
+                            }
+                            if !self
+                                .rollback_delete_concrete(&scoped, owner, &concrete)
+                                .await
+                            {
+                                all_settled_group = false;
+                            }
+                        }
+                        if all_settled_group {
+                            if self.store.forget(r).is_err() {
+                                all_settled = false;
+                            }
+                        } else {
+                            self.retain_pending_rollback(
+                                r,
+                                None,
+                                "not every positively owned duplicate instance was confirmed deleted",
+                            );
+                            all_settled = false;
+                        }
+                    }
                     crate::sweep::PendingDisposition::Keep { state, reason, .. } => {
                         self.retain_pending_rollback(r, state.as_deref(), &reason);
                         all_settled = false;

@@ -194,6 +194,18 @@ pub enum PendingVerification {
     Absent,
     /// Uniquely matched to one Cua-owned cloud resource.
     Owned(Box<Resource>),
+    /// Positively matched to multiple Cua-owned duplicates of one create across
+    /// distinct availability zones (`cua-machine` and `cua-request` both match
+    /// and ownership tags are ours). Each listed instance is a cleanup target.
+    OwnedMany(Vec<Resource>),
+    /// Only provenance-free untagged same-name candidates matched (carrying no
+    /// `cua-*` tags at all). Never authorizes touching any cloud VM; callers
+    /// keep local pending during grace and retire the local record after grace
+    /// without issuing any cloud delete for those rows.
+    UntaggedNameResidue {
+        /// Last observed cloud state of a matching untagged row.
+        state: String,
+    },
     /// Resource still exists in the cloud, but ownership tags no longer match.
     OwnershipChanged {
         /// Last observed cloud state (e.g. `running`, `stopped`).

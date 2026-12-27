@@ -1121,6 +1121,23 @@ impl AliyunEcs {
                         .map(String::as_str)
                         .is_some_and(|o| !o.is_empty() && o != our_owner_label.as_str())
             };
+            // Unfiltered listings only correlate on positive creation machine
+            // tag or creation request token matches; an untagged row's lack of
+            // foreign tags is never evidence that it belongs to this create.
+            let positive_tag_correlation = |cand: &Resource| -> bool {
+                (expected_machine.is_some() && cand.machine_id() == expected_machine.as_deref())
+                    || matches_expected_request(cand, expected_request.as_deref())
+            };
+            // Only rows carrying no `cua-*` tags at all are provenance-free
+            // untagged candidates; a row with partial Cua ownership tags (e.g.
+            // `cua-managed`/`cua-owner` without a machine tag) is positively
+            // Cua-linked and keeps the `OwnershipChanged` guard.
+            let provenance_free_untagged = |cand: &Resource| -> bool {
+                cand.machine_id().is_none()
+                    && cand.create_request_id().is_none()
+                    && !cand.tags.keys().any(|k| k.starts_with("cua-"))
+            };
+            let mut untagged_residue_state: Option<String> = None;
 
             if let Some(ref machine) = expected_machine {
                 let mut exact_matches = Vec::new();
@@ -1161,50 +1178,80 @@ impl AliyunEcs {
                         "another instance in {region} carries machine tag {machine} without matching creation request for {expected_name}"
                     )));
                 }
-                if exact_matches.len() > 1 {
+                if !exact_matches.is_empty() {
+                    // Exact positive ownership wins over untagged or other-machine
+                    // name collisions, which are never claimed on name alone.
+                    if let [found] = exact_matches.as_slice() {
+                        if model::is_ours(&found.tags, owner) {
+                            return Ok(PendingVerification::Owned(Box::new(found.clone())));
+                        }
+                        return Ok(PendingVerification::OwnershipChanged {
+                            state: found.state.clone(),
+                        });
+                    }
+                    if exact_matches.iter().all(|c| model::is_ours(&c.tags, owner)) {
+                        // Multi-zone RunInstances retries use a distinct ClientToken
+                        // per zone, so one uncertain create can leave duplicates in
+                        // distinct zones. Same-zone duplicates (ClientToken dedups
+                        // within a zone) stay ambiguous and are never batch-deleted.
+                        let distinct_zones: BTreeSet<&str> = exact_matches
+                            .iter()
+                            .map(|c| c.zone.trim())
+                            .filter(|z| !z.is_empty())
+                            .collect();
+                        if expected_request.is_some()
+                            && distinct_zones.len() == exact_matches.len()
+                        {
+                            exact_matches.sort_by(|a, b| a.id.cmp(&b.id));
+                            return Ok(PendingVerification::OwnedMany(exact_matches));
+                        }
+                    }
                     return Ok(PendingVerification::Ambiguous(format!(
                         "multiple instances in {region} match pending creation identity {expected_name}"
                     )));
                 }
-                if let Some(found) = exact_matches.into_iter().next() {
-                    if !untagged_name_matches.is_empty() {
-                        return Ok(PendingVerification::Ambiguous(format!(
-                            "untagged instance in {region} shares pending name {expected_name}"
-                        )));
-                    }
-                    if model::is_ours(&found.tags, owner) {
-                        return Ok(PendingVerification::Owned(Box::new(found)));
-                    }
-                    return Ok(PendingVerification::OwnershipChanged { state: found.state });
-                }
-                // A row with proven foreign provenance belongs to another create
-                // and never turns this pending create into OwnershipChanged or
-                // Ambiguous; it is left untouched and absence still converges.
-                let correlated_untagged: Vec<Resource> = untagged_name_matches
-                    .into_iter()
-                    .filter(|cand| !proves_unrelated(cand))
-                    .collect();
-                if let Some(untagged) = correlated_untagged.into_iter().next() {
-                    return Ok(PendingVerification::OwnershipChanged {
-                        state: untagged.state,
-                    });
-                }
-                let related_other_machine: Vec<&Resource> = other_machine_name_matches
+                if other_machine_name_matches
                     .iter()
-                    .filter(|c| !proves_unrelated(c))
-                    .collect();
-                if !related_other_machine.is_empty() {
+                    .any(|c| !proves_unrelated(c))
+                {
                     return Ok(PendingVerification::Ambiguous(format!(
                         "another instance with a different machine ID in {region} shares pending name {expected_name}"
                     )));
                 }
+                // A row with proven foreign provenance belongs to another create
+                // and is left untouched. Non-provenance-free rows that still
+                // correlate (our request token or Cua ownership tags without a
+                // machine tag) keep `OwnershipChanged`. Provenance-free untagged
+                // same-name rows are deferred to a grace-bounded local-pending
+                // outcome if no positive tag correlation appears.
+                if let Some(untagged) = untagged_name_matches
+                    .iter()
+                    .find(|cand| !proves_unrelated(cand) && !provenance_free_untagged(cand))
+                {
+                    return Ok(PendingVerification::OwnershipChanged {
+                        state: untagged.state.clone(),
+                    });
+                }
+                if let Some(untagged) = untagged_name_matches
+                    .iter()
+                    .find(|cand| provenance_free_untagged(cand))
+                {
+                    untagged_residue_state = Some(untagged.state.clone());
+                }
             } else if !merged.is_empty() {
                 // Without a stable creation machine ID on the pending record,
                 // mutable InstanceName alone must never authorize claiming or
-                // deleting an instance.
-                return Ok(PendingVerification::Ambiguous(format!(
-                    "pending record {expected_name} has no creation machine ID; refusing to claim instance by mutable name alone"
-                )));
+                // deleting an instance. Provenance-free untagged rows carry no
+                // positive correlation and get the bounded residue outcome;
+                // Cua-tagged rows stay ambiguous.
+                if merged.values().any(|c| !provenance_free_untagged(c)) {
+                    return Ok(PendingVerification::Ambiguous(format!(
+                        "pending record {expected_name} has no creation machine ID; refusing to claim instance by mutable name alone"
+                    )));
+                }
+                if let Some(untagged) = merged.values().next() {
+                    untagged_residue_state = Some(untagged.state.clone());
+                }
             }
 
             if !has_bound_account {
@@ -1228,12 +1275,12 @@ impl AliyunEcs {
                 .await?;
             let all_in_region =
                 Self::parse_unique_instances(&all_raw, region, &verified_account)?;
-            // Unrelated instances with proven foreign provenance never manufacture
-            // Ambiguous here; correlated rows and provenance-free untagged rows
-            // (catching renames, replaced tags, or untagged post-503 creations) do.
+            // Only positive machine/request correlation in an unfiltered region
+            // listing blocks absence; ordinary untagged/non-Cua VMs (even with a
+            // different InstanceName) never wedge pending convergence here.
             let correlated_unfiltered: Vec<&Resource> = all_in_region
                 .iter()
-                .filter(|c| !proves_unrelated(c))
+                .filter(|c| positive_tag_correlation(c))
                 .collect();
             if !correlated_unfiltered.is_empty() {
                 return Ok(PendingVerification::Ambiguous(format!(
@@ -1263,9 +1310,19 @@ impl AliyunEcs {
                     .await?;
                 let conn_by_name =
                     Self::parse_unique_instances(&conn_by_name_raw, conn_region, &verified_account)?;
+                if untagged_residue_state.is_none()
+                    && let Some(untagged) = conn_by_name
+                        .iter()
+                        .find(|c| provenance_free_untagged(c))
+                {
+                    untagged_residue_state = Some(untagged.state.clone());
+                }
                 let conn_name_correlated: Vec<&Resource> = conn_by_name
                     .iter()
-                    .filter(|c| !proves_unrelated(c))
+                    .filter(|c| {
+                        positive_tag_correlation(c)
+                            || (!provenance_free_untagged(c) && !proves_unrelated(c))
+                    })
                     .collect();
                 if !conn_name_correlated.is_empty() {
                     return Ok(PendingVerification::Ambiguous(format!(
@@ -1314,7 +1371,7 @@ impl AliyunEcs {
                     Self::parse_unique_instances(&conn_all_raw, conn_region, &verified_account)?;
                 let conn_all_correlated: Vec<&Resource> = conn_all
                     .iter()
-                    .filter(|c| !proves_unrelated(c))
+                    .filter(|c| positive_tag_correlation(c))
                     .collect();
                 if !conn_all_correlated.is_empty() {
                     return Ok(PendingVerification::Ambiguous(format!(
@@ -1322,6 +1379,9 @@ impl AliyunEcs {
                         conn_all_correlated.len()
                     )));
                 }
+            }
+            if let Some(state) = untagged_residue_state {
+                return Ok(PendingVerification::UntaggedNameResidue { state });
             }
             Ok(PendingVerification::Absent)
         })
