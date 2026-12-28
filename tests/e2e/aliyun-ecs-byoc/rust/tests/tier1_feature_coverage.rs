@@ -553,7 +553,7 @@ async fn t1_f3_01() {
     assert_eq!(f.instances.len(), 1);
     let inst = f.instances.values().next().unwrap();
     assert_eq!(inst.instance_type, "ecs.e-c1m2.large");
-    assert_eq!(inst.system_disk_category.as_deref(), Some("cloud_essd"));
+    assert_eq!(inst.system_disk_category.as_deref(), None);
     assert_eq!(inst.system_disk_size.as_deref(), Some("40"));
     assert!(inst.image_id.contains("ubuntu_24_04"));
     assert_eq!(inst.instance_charge_type, "PostPaid");
@@ -832,7 +832,7 @@ async fn t1_f4_01() {
     );
     assert_eq!(inst.instance_type, "ecs.c7.xlarge");
     assert_eq!(inst.system_disk_size.as_deref(), Some("60"));
-    assert_eq!(inst.system_disk_category.as_deref(), Some("cloud_essd"));
+    assert_eq!(inst.system_disk_category.as_deref(), None);
     assert_eq!(inst.instance_charge_type, "PostPaid");
     assert_eq!(inst.stopped_mode, "StopCharging");
     assert_eq!(inst.http_tokens.as_deref(), Some("optional"));

@@ -1170,6 +1170,9 @@ async fn test_permissions_dry_runs_vpc_and_creates_zero_security_groups() {
                 call.params.get("Tag.1.Value").map(String::as_str),
                 Some("true")
             );
+            if action == "RunInstances" {
+                assert!(!call.params.contains_key("SystemDisk.Category"));
+            }
         }
     }
 
@@ -1407,10 +1410,7 @@ async fn linux_docker_on_vm_sandbox_lifecycle_vpc_reuse_and_security_invariants(
             run.params.get("ImageId").map(String::as_str),
             Some("ubuntu_24_04_x64_20G_alibase_20250101.vhd")
         );
-        assert_eq!(
-            run.params.get("SystemDisk.Category").map(String::as_str),
-            Some("cloud_essd")
-        );
+        assert!(!run.params.contains_key("SystemDisk.Category"));
         assert_eq!(
             run.params.get("SystemDisk.Size").map(String::as_str),
             Some("40")
@@ -2444,7 +2444,7 @@ async fn spaces_create_linux_on_aliyun_ecs_runs_docker_on_vm() {
 }
 
 #[tokio::test]
-async fn vswitch_skips_used_cidrs_and_linux_slim_enforces_40g_cloud_essd() {
+async fn vswitch_skips_used_cidrs_and_linux_slim_enforces_40g_min_disk() {
     let _env_lock = ENV_LOCK.lock().await;
     let _env = EnvGuard::set(None, None);
 
@@ -2494,7 +2494,7 @@ async fn vswitch_skips_used_cidrs_and_linux_slim_enforces_40g_cloud_essd() {
         image: HERMETIC_LINUX_IMAGE.into(),
         kind: "container".into(),
         machine_type: String::new(),
-        disk_gb: 30, // Must clamp up to 40 GiB minimum for Alibaba Cloud ESSD
+        disk_gb: 30, // Must clamp up to 40 GiB minimum system disk size
         user_data: "#cloud-config\n".into(),
         tags: model::tags("owner1", "slim", "cloud-slim", 0),
         ttl_secs: 0,
@@ -2520,10 +2520,7 @@ async fn vswitch_skips_used_cidrs_and_linux_slim_enforces_40g_cloud_essd() {
         run.params.get("SystemDisk.Size").map(String::as_str),
         Some("40")
     );
-    assert_eq!(
-        run.params.get("SystemDisk.Category").map(String::as_str),
-        Some("cloud_essd")
-    );
+    assert!(!run.params.contains_key("SystemDisk.Category"));
     assert!(!run.params.contains_key("AutoReleaseTime"));
 }
 
@@ -2742,13 +2739,7 @@ async fn windows_direct_vm_account_mode_lifecycle_and_userdata_contract() {
         run_call.params.get("SystemDisk.Size").map(String::as_str),
         Some("60")
     );
-    assert_eq!(
-        run_call
-            .params
-            .get("SystemDisk.Category")
-            .map(String::as_str),
-        Some("cloud_essd")
-    );
+    assert!(!run_call.params.contains_key("SystemDisk.Category"));
     assert_eq!(
         run_call
             .params
@@ -4421,6 +4412,7 @@ async fn run_instances_receives_resolved_image_instance_type_and_disk_across_pre
         r.params.get("SystemDisk.Size").map(String::as_str),
         Some("80")
     );
+    assert!(!r.params.contains_key("SystemDisk.Category"));
     assert_eq!(
         r.params.get("HttpTokens").map(String::as_str),
         Some("required")
@@ -4451,6 +4443,7 @@ async fn run_instances_receives_resolved_image_instance_type_and_disk_across_pre
         r.params.get("SystemDisk.Size").map(String::as_str),
         Some("120")
     );
+    assert!(!r.params.contains_key("SystemDisk.Category"));
     assert_eq!(
         r.params.get("HttpTokens").map(String::as_str),
         Some("optional")
@@ -4803,13 +4796,7 @@ async fn aliyun_ecs_linux_direct_vm_account_relay_and_docker_default() {
         run_call.params.get("SystemDisk.Size").map(String::as_str),
         Some("40")
     );
-    assert_eq!(
-        run_call
-            .params
-            .get("SystemDisk.Category")
-            .map(String::as_str),
-        Some("cloud_essd")
-    );
+    assert!(!run_call.params.contains_key("SystemDisk.Category"));
     assert_eq!(
         run_call
             .params

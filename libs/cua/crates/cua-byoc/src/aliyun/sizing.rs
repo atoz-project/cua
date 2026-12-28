@@ -23,15 +23,15 @@ pub const SLIM_INSTANCE_TYPE: &str = "ecs.e-c1m1.large";
 /// Default baseline Windows Direct VM instance type (4 vCPU, 8 GiB).
 pub const WINDOWS_INSTANCE_TYPE: &str = "ecs.c7.xlarge";
 
-/// Minimum ECS `cloud_essd` system disk size in GiB.
+/// Minimum ECS system disk size in GiB.
 pub const MIN_DISK_GB: u32 = 20;
-/// Maximum ECS `cloud_essd` system disk size in GiB.
+/// Maximum ECS system disk size in GiB.
 pub const MAX_DISK_GB: u32 = 32_768;
-/// Default Linux ECS system disk size in GiB (`cloud_essd`).
+/// Default Linux ECS system disk size in GiB.
 pub const LINUX_DEFAULT_DISK_GB: u32 = 40;
-/// Default Windows Direct VM ECS system disk size in GiB (`cloud_essd`).
+/// Default Windows Direct VM ECS system disk size in GiB.
 pub const WINDOWS_DEFAULT_DISK_GB: u32 = 60;
-/// Estimated hourly USD cost per GiB of `cloud_essd` storage (~$0.10/GB/month).
+/// Estimated hourly USD cost per GiB of system disk storage (~$0.10/GB/month ESSD rate, conservative for ECS-chosen default disk types).
 pub const ESSD_USD_PER_GB_HOUR: f64 = 0.00014;
 
 /// Built-in Alibaba Cloud ECS instance type specs: `(vcpus, memory_mb, usd_per_hour)`.
@@ -57,11 +57,11 @@ pub fn ecs_instance_spec(instance_type: &str) -> Option<(u32, u64, f64)> {
     }
 }
 
-/// Validates ECS `cloud_essd` system disk size bounds (`20..=32768` GiB).
+/// Validates ECS system disk size bounds (`20..=32768` GiB).
 pub fn validate_disk_gb(disk_gb: u32) -> Result<u32> {
     if !(MIN_DISK_GB..=MAX_DISK_GB).contains(&disk_gb) {
         return Err(Error::InvalidArgument(format!(
-            "aliyun-ecs: disk size {disk_gb} GiB is out of range ({MIN_DISK_GB}..={MAX_DISK_GB} GiB for cloud_essd)"
+            "aliyun-ecs: disk size {disk_gb} GiB is out of range ({MIN_DISK_GB}..={MAX_DISK_GB} GiB)"
         )));
     }
     Ok(disk_gb)
@@ -84,14 +84,14 @@ pub(crate) fn default_instance_type_for(family: &str) -> &'static str {
     }
 }
 
-/// Resolves the `(size_gib, category)` system disk parameters for `spec`.
-pub fn system_disk_for(spec: &ProvisionSpec) -> (u32, &'static str) {
+/// Resolves the system disk size in GiB for `spec` (category left to ECS default).
+pub fn system_disk_for(spec: &ProvisionSpec) -> u32 {
     let min_gb = if spec.family == "windows" {
         WINDOWS_DEFAULT_DISK_GB
     } else {
         LINUX_DEFAULT_DISK_GB
     };
-    (spec.disk_gb.max(min_gb), "cloud_essd")
+    spec.disk_gb.max(min_gb)
 }
 
 pub(crate) fn is_with_stock_category(cat: Option<&str>) -> bool {
@@ -753,6 +753,44 @@ pub(crate) fn kinds_for(conn: &Connection) -> Vec<CloudKind> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn system_disk_keeps_size_bounds_and_clamps() {
+        for (family, disk_gb, expected_gb) in [
+            ("linux", 0, 40),
+            ("linux-slim", 30, 40),
+            ("linux", 80, 80),
+            ("windows", 0, 60),
+            ("windows", 100, 100),
+        ] {
+            let spec = ProvisionSpec {
+                family: family.into(),
+                disk_gb,
+                ..Default::default()
+            };
+            assert_eq!(
+                system_disk_for(&spec),
+                expected_gb,
+                "{family} disk_gb={disk_gb}"
+            );
+        }
+
+        assert_eq!(validate_disk_gb(MIN_DISK_GB).unwrap(), MIN_DISK_GB);
+        assert_eq!(validate_disk_gb(MAX_DISK_GB).unwrap(), MAX_DISK_GB);
+        for bad in [MIN_DISK_GB - 1, MAX_DISK_GB + 1] {
+            let err = validate_disk_gb(bad).unwrap_err();
+            assert!(
+                matches!(err, Error::InvalidArgument(_)),
+                "expected InvalidArgument for {bad}, got {err:?}"
+            );
+            assert_eq!(
+                err.to_string(),
+                format!(
+                    "invalid argument: aliyun-ecs: disk size {bad} GiB is out of range ({MIN_DISK_GB}..={MAX_DISK_GB} GiB)"
+                )
+            );
+        }
+    }
 
     #[test]
     fn dynamic_instance_selection_filters_exclusions_and_ranks_mainstream_over_burstable() {

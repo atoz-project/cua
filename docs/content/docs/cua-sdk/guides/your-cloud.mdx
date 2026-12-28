@@ -229,16 +229,21 @@ On `aliyun-ecs`, a sandbox runs in one of two runtimes:
 
 - **Docker-on-VM Sandbox** (`--runtime docker`): the default for `linux` and
   `linux-slim` (Ubuntu 24.04 with Docker; `ecs.e-c1m2.large` 2 vCPU / 4 GiB or
-  `ecs.e-c1m1.large` 2 vCPU / 2 GiB, `40 GiB` `cloud_essd` disk).
+  `ecs.e-c1m1.large` 2 vCPU / 2 GiB, `40 GiB` system disk in the default
+  compatible disk category chosen by ECS).
 - **Direct VM Sandbox** (`--runtime native`): the default for `windows`
   (`4 vCPU / 8 GiB` baseline such as `ecs.c7.xlarge`; when no `--instance-type`
   is set, Cua dynamically queries `DescribeAvailableResource` and
   `DescribeInstanceTypes` for an in-stock `x86_64` mainstream instance type
-  matching the required compute size in the target zone, and `60 GiB`
-  `cloud_essd` disk), and optional for `linux` / `linux-slim` when you want
-  `cua-spacesd` directly on the VM OS without Docker. Linux `--runtime native`
-  attaches to an existing desktop session or starts `cua-spacesd join` headless
-  under systemd.
+  matching the required compute size in the target zone, and a `60 GiB`
+  system disk in the default compatible disk category chosen by ECS), and
+  optional for `linux` / `linux-slim` when you want `cua-spacesd` directly on
+  the VM OS without Docker. Linux `--runtime native` attaches to an existing
+  desktop session or starts `cua-spacesd join` headless under systemd.
+
+On `aliyun-ecs`, Cua sets `SystemDisk.Size` and leaves `SystemDisk.Category`
+unset so ECS picks the default compatible disk type for the chosen instance
+family and region.
 
 Both Linux and Windows `--runtime native` check whether `cua-spacesd` is
 already installed in the image and otherwise download it from GitHub Releases
@@ -331,7 +336,7 @@ and `cloud_status`, `cloud_test`, `cloud_connect`, `cloud_disconnect`,
 | Azure | One VM (Ubuntu 24.04, no SSH key, no managed identity) with its disk, network interface and public IPv4 address, in the connection's resource group. Docker runs the image on it. | A virtual network and a network security group, `cua-sb-<owner>`, with no rules of their own: Azure's defaults deny inbound traffic from the internet. |
 | Hetzner | One server with an IPv4 address and Docker (Ubuntu 24.04), and no SSH key. Docker runs the image on it. | One firewall, `cua-sb-<owner>`, with no rules: Hetzner drops all inbound traffic. Your project's other firewalls are never used or changed. |
 | Modal | One Modal sandbox running the image. | Nothing. |
-| Alibaba Cloud ECS | One ECS instance and its `cloud_essd` system disk (Docker-on-VM for `linux` / `linux-slim` by default; Direct VM for `windows` or `--runtime native`). | Isolated `cua-sb-<owner>` VPC, VSwitch and dedicated Cua-tagged security group `cua-sandboxes-<owner>` (outbound internet egress, no Cua-added inbound rules; or only the security group when attaching to `--vpc-id` / `--vswitch-id`). |
+| Alibaba Cloud ECS | One ECS instance and its system disk (default compatible disk category chosen by ECS; Docker-on-VM for `linux` / `linux-slim` by default; Direct VM for `windows` or `--runtime native`). | Isolated `cua-sb-<owner>` VPC, VSwitch and dedicated Cua-tagged security group `cua-sandboxes-<owner>` (outbound internet egress, no Cua-added inbound rules; or only the security group when attaching to `--vpc-id` / `--vswitch-id`). |
 
 - Nothing else is created: no IAM/RAM users or keys, and no change to existing
   networks, security groups or firewall rules.
@@ -383,7 +388,7 @@ its disk.
   `cax11`.
 - Alibaba Cloud ECS creates `PostPaid` instances with `StoppedMode=StopCharging`
   and native `AutoReleaseTime` (`--ttl-hours`, default `8`). Stopping a Space
-  releases compute charges (`StopCharging`) while preserving its `cloud_essd`
+  releases compute charges (`StopCharging`) while preserving its system
   disk.
 - Windows runs as a Direct VM Sandbox on `aliyun-ecs`. Omarchy is not offered on
   cloud providers yet, and macOS is not offered (on AWS it would need an EC2 Mac

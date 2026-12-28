@@ -753,7 +753,7 @@ pub(crate) async fn run_preflight_for_spec(
         t.check("machine", false, e.to_string());
         return t;
     }
-    let (effective_disk_gb, _) = system_disk_for(spec);
+    let effective_disk_gb = system_disk_for(spec);
     if let Err(e) = validate_disk_gb(effective_disk_gb) {
         t.check("machine", false, e.to_string());
         return t;

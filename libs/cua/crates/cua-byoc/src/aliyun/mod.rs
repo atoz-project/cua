@@ -506,7 +506,7 @@ impl CloudApi for AliyunEcs {
         if spec.disk_gb > 0 {
             validate_disk_gb(spec.disk_gb)?;
         }
-        let (effective_disk_gb, _disk_category) = system_disk_for(spec);
+        let effective_disk_gb = system_disk_for(spec);
         validate_disk_gb(effective_disk_gb)?;
         let disk_usd = f64::from(effective_disk_gb) * ESSD_USD_PER_GB_HOUR;
 
@@ -612,7 +612,7 @@ impl CloudApi for AliyunEcs {
                 };
 
                 let instance_type = spec.machine_type.trim().to_string();
-                let (disk_gb, disk_category) = system_disk_for(spec);
+                let disk_gb = system_disk_for(spec);
                 let image_id = spec
                     .cloud_image_id
                     .as_deref()
@@ -708,6 +708,8 @@ impl CloudApi for AliyunEcs {
                         format!("{}-z{idx}", spec.name)
                     };
 
+                    // Omit SystemDisk.Category so ECS picks the default compatible with the
+                    // instance family/region (also matches preflight RunInstances DryRun).
                     let mut params = vec![
                         ("RegionId".into(), region.clone()),
                         ("VSwitchId".into(), vswitch_id.clone()),
@@ -723,7 +725,6 @@ impl CloudApi for AliyunEcs {
                         ("DeletionProtection".into(), "false".into()),
                         ("HttpEndpoint".into(), "enabled".into()),
                         ("HttpTokens".into(), http_tokens.into()),
-                        ("SystemDisk.Category".into(), disk_category.into()),
                         ("SystemDisk.Size".into(), disk_gb.to_string()),
                         ("ClientToken".into(), client_token),
                     ];
