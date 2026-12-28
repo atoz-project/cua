@@ -392,7 +392,7 @@ pub(crate) async fn resolve_image_id_for_instance_type(
     let requested_or_default = if spec.disk_gb > 0 {
         spec.disk_gb
     } else {
-        system_disk_for(spec).0
+        system_disk_for(spec)
     };
     if let Some(min_gb) = resolved.size_gb
         && requested_or_default < min_gb
