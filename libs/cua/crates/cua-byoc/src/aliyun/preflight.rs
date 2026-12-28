@@ -671,6 +671,30 @@ pub(crate) async fn run_preflight_test(api: &AliyunEcs, conn: &Connection) -> Te
         let mut custom_images_ok = true;
         if let Some(ref win_id) = conn.windows_image_id {
             match image::validate_image_id(api, conn, &conn.region, win_id, "windows").await {
+                Ok(img) if img.bootstrap.is_accelerated() && !conn.no_public_ip => {
+                    t.check(
+                        "windows_image",
+                        false,
+                        format!(
+                            "Windows Cloud Image ID {} uses accelerated bootstrap ({}) which requires --no-public-ip (isolated private instance without a public IP)",
+                            img.image_id,
+                            img.bootstrap.as_str()
+                        ),
+                    );
+                    custom_images_ok = false;
+                }
+                Ok(img) if img.bootstrap.is_accelerated() => {
+                    t.check(
+                        "windows_image",
+                        true,
+                        format!(
+                            "Windows Cloud Image ID {} available (accelerated bootstrap {})",
+                            img.image_id,
+                            img.bootstrap.as_str()
+                        ),
+                    );
+                    dry_run_targets.push((img.image_id, windows_type.clone()));
+                }
                 Ok(img) => {
                     t.check(
                         "windows_image",
@@ -946,6 +970,28 @@ pub(crate) async fn run_preflight_for_spec(
                     "Ubuntu 24.04"
                 };
                 t.check("image", true, format!("{label} ({})", img.image_id));
+            } else if is_windows && img.bootstrap.is_accelerated() && !effective_conn.no_public_ip {
+                t.check(
+                    "windows_image",
+                    false,
+                    format!(
+                        "Windows Cloud Image ID {} uses accelerated bootstrap ({}) which requires --no-public-ip (isolated private instance without a public IP)",
+                        img.image_id,
+                        img.bootstrap.as_str()
+                    ),
+                );
+                return t;
+            } else if is_windows && img.bootstrap.is_accelerated() {
+                t.check(
+                    "windows_image",
+                    true,
+                    format!(
+                        "Windows Cloud Image ID {} available ({}, accelerated bootstrap {})",
+                        img.image_id,
+                        img.source,
+                        img.bootstrap.as_str()
+                    ),
+                );
             } else if is_windows {
                 t.check(
                     "windows_image",

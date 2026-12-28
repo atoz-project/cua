@@ -50,6 +50,8 @@ members = [
     # Your own cloud account as a sandbox location (`--on aws|gcp|hetzner|modal`):
     # the AWS, Google Cloud and Modal providers, `cua cloud`, the sweeper.
     "crates/cua-byoc",
+    # Windows guest bootstrapper and shared UserData contract (`cua-bootstrap.exe`).
+    "crates/cua-bootstrap",
     # The Cua Spaces app export (FSL-1.1-MIT): the SDK plus the app core
     # and teleport, one UniFFI library for the SwiftUI app.
     "crates/cua-spaces-ffi",
@@ -229,6 +231,7 @@ cua-keyvault = { path = "crates/cua-keyvault", version = "0.31.903" } # x-releas
 cua-spaces-app-core = { path = "crates/cua-spaces-app-core", version = "0.31.903" } # x-release-please-version
 cua-spaces-ext = { path = "crates/cua-spaces-ext", version = "0.31.903" } # x-release-please-version
 cua-byoc = { path = "crates/cua-byoc", version = "0.31.903", default-features = false } # x-release-please-version
+cua-bootstrap = { path = "crates/cua-bootstrap", version = "0.31.903" } # x-release-please-version
 cua-telemetry = { path = "crates/cua-telemetry", version = "0.31.903" } # x-release-please-version
 cua-crash = { path = "crates/cua-crash", version = "0.31.903" } # x-release-please-version
 cua-create-failure = { path = "crates/cua-create-failure", version = "0.31.903" } # x-release-please-version

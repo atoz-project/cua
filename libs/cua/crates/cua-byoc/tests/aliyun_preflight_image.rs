@@ -604,6 +604,7 @@ async fn per_create_override_routing_validates_requested_spec_image_and_instance
             creation_time: "2026-10-14T00:00:00Z".into(),
             size_gb: 40,
             supported_instance_types: Some(vec!["ecs.hfc6.xlarge".into()]),
+            ..Default::default()
         });
         f.seed_vpc(FakeVpc {
             vpc_id: "vpc-user-bj".into(),

@@ -96,7 +96,7 @@ pub use cua_share::route as share_route;
 pub use manager::Clouds;
 pub use model::{
     Auth, Billing, Capabilities, Connection, ConnectionExtras, HostType, MaxSize, ProvisionSpec,
-    Resource, Supplies, Tier,
+    Resource, Supplies, Tier, WindowsBootstrapMode, WindowsDiskMode,
 };
 pub use provider::CloudSandboxes;
 pub use relay::{ConnectionRelay, Join, RelayAccess};

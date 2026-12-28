@@ -27,7 +27,9 @@ use cua_sandbox_core::byoc::{CloudCheck, CloudCredentials, CloudKind};
 
 pub use cua_sandbox_core::byoc::CloudTarget as Target;
 
-use crate::model::{Capabilities, Connection, HostType, ProvisionSpec, Resource, Tier};
+use crate::model::{
+    Capabilities, Connection, HostType, ProvisionSpec, Resource, Tier, WindowsBootstrapMode,
+};
 
 /// This crate's result.
 pub type Result<T> = std::result::Result<T, Error>;
@@ -82,6 +84,8 @@ pub struct PreparedProvision {
     pub cloud_image_id: Option<String>,
     /// Optional ordered availability zones where the selected shape has stock.
     pub candidate_zones: Option<Vec<String>>,
+    /// Selected Windows Direct VM first-boot contract.
+    pub windows_bootstrap: WindowsBootstrapMode,
 }
 
 impl PreparedProvision {
@@ -106,6 +110,7 @@ impl PreparedProvision {
         if self.candidate_zones.is_some() {
             spec.candidate_zones = self.candidate_zones.clone();
         }
+        spec.windows_bootstrap = self.windows_bootstrap;
         spec.prepared = true;
     }
 }

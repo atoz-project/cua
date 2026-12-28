@@ -269,6 +269,13 @@ impl FakeInstance {
     }
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct FakeDiskDeviceMapping {
+    pub device: String,
+    pub size_gb: u32,
+    pub disk_type: String,
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct FakeImage {
     pub image_id: String,
@@ -284,6 +291,9 @@ pub struct FakeImage {
     /// Optional allowlist of ECS instance types supported by this image.
     /// `None` means all instance types are supported.
     pub supported_instance_types: Option<Vec<String>>,
+    pub is_public: Option<bool>,
+    pub tags: BTreeMap<String, String>,
+    pub disk_device_mappings: Option<Vec<FakeDiskDeviceMapping>>,
 }
 
 impl FakeImage {
@@ -301,6 +311,7 @@ impl FakeImage {
             "Architecture": self.arch,
             "Status": self.status,
             "ImageOwnerAlias": self.owner_alias,
+            "Tags": { "Tag": tags_json(&self.tags, true) },
         });
         if let Some(ref en) = self.os_name_en {
             item["OSNameEn"] = json!(en);
@@ -310,6 +321,28 @@ impl FakeImage {
         }
         if self.size_gb > 0 {
             item["Size"] = json!(self.size_gb);
+        }
+        if let Some(is_public) = self.is_public {
+            item["IsPublic"] = json!(is_public);
+        }
+        if let Some(ref mappings) = self.disk_device_mappings {
+            let rows: Vec<Value> = mappings
+                .iter()
+                .map(|m| {
+                    let mut obj = serde_json::Map::new();
+                    if !m.device.is_empty() {
+                        obj.insert("Device".into(), json!(m.device));
+                    }
+                    if m.size_gb > 0 {
+                        obj.insert("Size".into(), json!(m.size_gb.to_string()));
+                    }
+                    if !m.disk_type.is_empty() {
+                        obj.insert("Type".into(), json!(m.disk_type));
+                    }
+                    Value::Object(obj)
+                })
+                .collect();
+            item["DiskDeviceMappings"] = json!({ "DiskDeviceMapping": rows });
         }
         item
     }
@@ -439,6 +472,9 @@ impl Default for FakeAliyun {
             creation_time: created.into(),
             size_gb: size,
             supported_instance_types: None,
+            is_public: None,
+            tags: BTreeMap::new(),
+            disk_device_mappings: None,
         })
         .collect();
         let instance_types = [

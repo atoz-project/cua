@@ -177,9 +177,7 @@ class RunnerBehaviorTests(unittest.TestCase):
         smoke_owner = "deadbeef12345678"
         seen_pages: list[int] = []
 
-        def fake_paginated_runner(
-            cmd: list[str], **_kwargs: object
-        ) -> subprocess.CompletedProcess:
+        def fake_paginated_runner(cmd: list[str], **_kwargs: object) -> subprocess.CompletedProcess:
             action = cmd[2]
             page = int(cmd[cmd.index("--PageNumber") + 1])
             page_size = int(cmd[cmd.index("--PageSize") + 1])
@@ -335,7 +333,9 @@ class RunnerBehaviorTests(unittest.TestCase):
                 body = json.dumps({"TotalCount": 0})
             return subprocess.CompletedProcess(cmd, 0, stdout=body, stderr="")
 
-        leaks = run.check_aliyun_leaks("webhook_manager", "ap-southeast-1", run_id, runner=fake_runner)
+        leaks = run.check_aliyun_leaks(
+            "webhook_manager", "ap-southeast-1", run_id, runner=fake_runner
+        )
         self.assertEqual(len(leaks), 1)
         self.assertIn("sg-dryrun-leak", leaks[0])
 

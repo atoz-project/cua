@@ -1409,7 +1409,7 @@ async fn linux_docker_on_vm_sandbox_lifecycle_vpc_reuse_and_security_invariants(
         );
         assert_eq!(
             run.params.get("SystemDisk.Category").map(String::as_str),
-            Some("cloud_essd")
+            None
         );
         assert_eq!(
             run.params.get("SystemDisk.Size").map(String::as_str),
@@ -2522,7 +2522,7 @@ async fn vswitch_skips_used_cidrs_and_linux_slim_enforces_40g_cloud_essd() {
     );
     assert_eq!(
         run.params.get("SystemDisk.Category").map(String::as_str),
-        Some("cloud_essd")
+        None
     );
     assert!(!run.params.contains_key("AutoReleaseTime"));
 }
@@ -2747,7 +2747,7 @@ async fn windows_direct_vm_account_mode_lifecycle_and_userdata_contract() {
             .params
             .get("SystemDisk.Category")
             .map(String::as_str),
-        Some("cloud_essd")
+        None
     );
     assert_eq!(
         run_call
@@ -4808,7 +4808,7 @@ async fn aliyun_ecs_linux_direct_vm_account_relay_and_docker_default() {
             .params
             .get("SystemDisk.Category")
             .map(String::as_str),
-        Some("cloud_essd")
+        None
     );
     assert_eq!(
         run_call
