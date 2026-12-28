@@ -1,0 +1,620 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Cua AI, Inc.
+
+use super::*;
+
+#[tokio::test]
+async fn image_selection_classifies_ordinary_accepted_ecs_v1_and_fails_closed_on_invalid_tags() {
+    let (api, s, store) = start_fake(Duration::from_millis(5)).await;
+    store.save("LTAI_TEST_AK:secret123").unwrap();
+
+    {
+        let mut f = s.lock().unwrap();
+        // 1. Ordinary custom Windows image without cr-cua-bootstrap (even with other cr-* tags).
+        f.add_image(private_win_image("m-ordinary-plain", BTreeMap::new()));
+        f.add_image(private_win_image(
+            "m-ordinary-accepted-no-cap",
+            tags(&[("cr-status", "accepted"), ("cr-cold-boot-verified", "true")]),
+        ));
+
+        // 2. Valid accepted private ECS v1 accelerated images.
+        f.add_image(private_win_image(
+            "m-accel-default-disk",
+            accepted_ecs_v1_tags(None),
+        ));
+        f.add_image(private_win_image(
+            "m-accel-standard-disk",
+            accepted_ecs_v1_tags(Some("standard")),
+        ));
+        let mut sys_only = private_win_image(
+            "m-accel-system-only-disk",
+            accepted_ecs_v1_tags(Some("system-only")),
+        );
+        sys_only.disk_device_mappings = Some(system_only_mapping());
+        f.add_image(sys_only);
+
+        // system-only with missing, empty, unknown, or attached-disk DiskDeviceMappings must fail closed.
+        for (id, mappings) in [
+            ("m-sysonly-missing-layout", None),
+            ("m-sysonly-empty-layout", Some(vec![])),
+            (
+                "m-sysonly-attached-data-disk",
+                Some(vec![
+                    FakeDiskDeviceMapping {
+                        device: "/dev/xvda".into(),
+                        size_gb: 60,
+                        disk_type: "system".into(),
+                    },
+                    FakeDiskDeviceMapping {
+                        device: "/dev/xvdb".into(),
+                        size_gb: 40,
+                        disk_type: "data".into(),
+                    },
+                ]),
+            ),
+            (
+                "m-sysonly-data-only",
+                Some(vec![FakeDiskDeviceMapping {
+                    device: "/dev/xvdb".into(),
+                    size_gb: 40,
+                    disk_type: "data".into(),
+                }]),
+            ),
+            (
+                "m-sysonly-missing-type",
+                Some(vec![FakeDiskDeviceMapping {
+                    device: "/dev/xvda".into(),
+                    size_gb: 60,
+                    disk_type: String::new(),
+                }]),
+            ),
+            (
+                "m-sysonly-unknown-type",
+                Some(vec![FakeDiskDeviceMapping {
+                    device: "/dev/xvda".into(),
+                    size_gb: 60,
+                    disk_type: "ephemeral".into(),
+                }]),
+            ),
+            (
+                "m-sysonly-two-system-disks",
+                Some(vec![
+                    FakeDiskDeviceMapping {
+                        device: "/dev/xvda".into(),
+                        size_gb: 60,
+                        disk_type: "system".into(),
+                    },
+                    FakeDiskDeviceMapping {
+                        device: "/dev/xvdb".into(),
+                        size_gb: 60,
+                        disk_type: "system".into(),
+                    },
+                ]),
+            ),
+        ] {
+            let mut img = private_win_image(id, accepted_ecs_v1_tags(Some("system-only")));
+            img.disk_device_mappings = mappings;
+            f.add_image(img);
+        }
+
+        // 3. Invalid / fail-closed tagged images.
+        for (id, t) in [
+            (
+                "m-bad-cap-v2",
+                tags(&[
+                    ("cr-cua-bootstrap", "ecs-v2"),
+                    ("cr-status", "accepted"),
+                    ("cr-cold-boot-verified", "true"),
+                ]),
+            ),
+            (
+                "m-bad-cap-empty",
+                tags(&[
+                    ("cr-cua-bootstrap", ""),
+                    ("cr-status", "accepted"),
+                    ("cr-cold-boot-verified", "true"),
+                ]),
+            ),
+            (
+                "m-bad-status-missing",
+                tags(&[
+                    ("cr-cua-bootstrap", "ecs-v1"),
+                    ("cr-cold-boot-verified", "true"),
+                ]),
+            ),
+            (
+                "m-bad-status-candidate",
+                tags(&[
+                    ("cr-cua-bootstrap", "ecs-v1"),
+                    ("cr-status", "candidate"),
+                    ("cr-cold-boot-verified", "true"),
+                ]),
+            ),
+            (
+                "m-bad-cold-boot-missing",
+                tags(&[("cr-cua-bootstrap", "ecs-v1"), ("cr-status", "accepted")]),
+            ),
+            (
+                "m-bad-cold-boot-false",
+                tags(&[
+                    ("cr-cua-bootstrap", "ecs-v1"),
+                    ("cr-status", "accepted"),
+                    ("cr-cold-boot-verified", "false"),
+                ]),
+            ),
+            (
+                "m-bad-disk-unknown",
+                accepted_ecs_v1_tags(Some("data-disk")),
+            ),
+        ] {
+            f.add_image(private_win_image(id, t));
+        }
+
+        // Non-private owners or IsPublic=true with valid tags must fail closed.
+        for (id, owner, is_public) in [
+            ("m-shared-others", "others", Some(false)),
+            ("m-marketplace", "marketplace", Some(false)),
+            ("m-system-tagged", "system", Some(true)),
+            ("m-owner-empty", "", Some(false)),
+            ("m-self-but-public", "self", Some(true)),
+        ] {
+            let mut img = private_win_image(id, accepted_ecs_v1_tags(None));
+            img.owner_alias = owner.into();
+            img.is_public = is_public;
+            f.add_image(img);
+        }
+
+        // Non-Windows image carrying cr-cua-bootstrap must fail closed.
+        f.add_image(FakeImage {
+            image_id: "m-linux-tagged".into(),
+            image_name: "m-linux-tagged".into(),
+            os_type: "linux".into(),
+            arch: "x86_64".into(),
+            status: "Available".into(),
+            owner_alias: "self".into(),
+            size_gb: 40,
+            is_public: Some(false),
+            tags: accepted_ecs_v1_tags(None),
+            ..Default::default()
+        });
+    }
+
+    let c = conn(&api);
+
+    // Ordinary images (without cr-cua-bootstrap) resolve to Standard.
+    for id in ["m-ordinary-plain", "m-ordinary-accepted-no-cap"] {
+        let img = api.validate_image_id(&c, id, "windows").await.unwrap();
+        assert_eq!(img.bootstrap, WindowsBootstrapMode::Standard, "{id}");
+    }
+
+    // Official fallback always resolves to Standard.
+    let official = api
+        .resolve_image_id(
+            &c,
+            &ProvisionSpec {
+                family: "windows".into(),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(official.source, "official-fallback");
+    assert_eq!(official.bootstrap, WindowsBootstrapMode::Standard);
+
+    // Explicitly requested accepted private images select AliyunEcsV1 via per-create and connection default.
+    let img_default = api
+        .resolve_image_id(
+            &c,
+            &ProvisionSpec {
+                family: "windows".into(),
+                cloud_image_id: Some("m-accel-default-disk".into()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(img_default.source, "per-create");
+    assert_eq!(
+        img_default.bootstrap,
+        WindowsBootstrapMode::AliyunEcsV1 {
+            disk_mode: WindowsDiskMode::Standard
+        }
+    );
+
+    let mut conn_def = c.clone();
+    conn_def.windows_image_id = Some("m-accel-standard-disk".into());
+    let img_std = api
+        .resolve_image_id(
+            &conn_def,
+            &ProvisionSpec {
+                family: "windows".into(),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(img_std.source, "connection-default");
+    assert_eq!(
+        img_std.bootstrap,
+        WindowsBootstrapMode::AliyunEcsV1 {
+            disk_mode: WindowsDiskMode::Standard
+        }
+    );
+
+    let img_sys = api
+        .resolve_image_id(
+            &c,
+            &ProvisionSpec {
+                family: "windows".into(),
+                cloud_image_id: Some("m-accel-system-only-disk".into()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        img_sys.bootstrap,
+        WindowsBootstrapMode::AliyunEcsV1 {
+            disk_mode: WindowsDiskMode::SystemOnly
+        }
+    );
+
+    // Every invalid / unaccepted / non-private tagged image must fail closed with InvalidArgument.
+    for (id, want_substr) in [
+        ("m-bad-cap-v2", "cr-cua-bootstrap"),
+        ("m-bad-cap-empty", "cr-cua-bootstrap"),
+        ("m-bad-status-missing", "cr-status"),
+        ("m-bad-status-candidate", "cr-status"),
+        ("m-bad-cold-boot-missing", "cr-cold-boot-verified"),
+        ("m-bad-cold-boot-false", "cr-cold-boot-verified"),
+        ("m-bad-disk-unknown", "cr-cua-disk"),
+        ("m-sysonly-missing-layout", "diskdevicemappings"),
+        ("m-sysonly-empty-layout", "diskdevicemappings"),
+        ("m-sysonly-attached-data-disk", "diskdevicemappings"),
+        ("m-sysonly-data-only", "diskdevicemappings"),
+        ("m-sysonly-missing-type", "type"),
+        ("m-sysonly-unknown-type", "diskdevicemappings"),
+        ("m-sysonly-two-system-disks", "diskdevicemappings"),
+        ("m-shared-others", "private"),
+        ("m-marketplace", "private"),
+        ("m-system-tagged", "private"),
+        ("m-owner-empty", "private"),
+        ("m-self-but-public", "private"),
+    ] {
+        let err = api
+            .validate_image_id(&c, id, "windows")
+            .await
+            .expect_err(&format!("{id} must fail closed"));
+        assert!(
+            matches!(err, Error::InvalidArgument(_)),
+            "{id}: expected InvalidArgument, got {err:?}"
+        );
+        assert!(
+            err.to_string().to_ascii_lowercase().contains(want_substr),
+            "{id}: error {err:?} should mention {want_substr:?}"
+        );
+    }
+
+    let linux_err = api
+        .validate_image_id(&c, "m-linux-tagged", "linux")
+        .await
+        .expect_err("Linux image with cr-cua-bootstrap must fail closed");
+    assert!(
+        matches!(linux_err, Error::InvalidArgument(_)),
+        "expected InvalidArgument, got {linux_err:?}"
+    );
+}
+
+#[tokio::test]
+async fn accelerated_per_create_preflight_enforces_launch_constraints_before_dry_run() {
+    let (api, s, store) = start_fake(Duration::from_millis(5)).await;
+    store.save("LTAI_TEST_AK:secret123").unwrap();
+    s.lock().unwrap().add_image(private_win_image(
+        "m-preflight-v1",
+        accepted_ecs_v1_tags(None),
+    ));
+    let mut c = conn(&api);
+    c.no_public_ip = true;
+    let valid = ProvisionSpec {
+        family: "windows".into(),
+        runtime: "native".into(),
+        ttl_secs: 3600,
+        cloud_image_id: Some("m-preflight-v1".into()),
+        ..Default::default()
+    };
+    for (spec, reason) in [
+        (
+            ProvisionSpec {
+                ttl_secs: 0,
+                ..valid.clone()
+            },
+            "finite TTL",
+        ),
+        (
+            ProvisionSpec {
+                role: ROLE_HOST.into(),
+                ..valid.clone()
+            },
+            "isolated",
+        ),
+        (
+            ProvisionSpec {
+                peer_ports: Some((8010, 8011)),
+                ..valid.clone()
+            },
+            "isolated",
+        ),
+    ] {
+        let report = api.preflight_provision(&c, &spec).await;
+        assert!(
+            report.checks.iter().any(|check| {
+                !check.ok && check.name == "windows_image" && check.detail.contains(reason)
+            }),
+            "{:?}",
+            report.checks
+        );
+    }
+    assert_eq!(s.lock().unwrap().count_calls("RunInstances"), 0);
+    let report = api.preflight_provision(&c, &valid).await;
+    assert!(report.ok(), "{:?}", report.checks);
+    let state = s.lock().unwrap();
+    assert_eq!(state.count_calls("RunInstances"), 1);
+    let run = state
+        .calls
+        .iter()
+        .find(|call| call.action == "RunInstances")
+        .unwrap();
+    assert_eq!(run.params["DryRun"], "true");
+    assert_eq!(run.params["ImageId"], "m-preflight-v1");
+    assert_eq!(run.params["InternetMaxBandwidthOut"], "0");
+    assert!(!run.params.contains_key("SystemDisk.Category"));
+}
+
+#[tokio::test]
+async fn preflight_and_create_reject_non_private_non_isolated_or_infinite_ttl_accelerated_contracts()
+ {
+    let home = tempfile::tempdir().unwrap();
+    let relay = Arc::new(FakeRelay::start().await);
+    let static_tok = "static-validate-secret-001";
+    relay.add_static_token(static_tok);
+    relay.set_account_auth(false);
+
+    let (api, s, _store) = start_fake(Duration::from_millis(5)).await;
+    {
+        let mut f = s.lock().unwrap();
+        f.add_image(private_win_image(
+            "m-accel-ok",
+            accepted_ecs_v1_tags(Some("standard")),
+        ));
+        f.add_image(private_win_image(
+            "m-accel-unaccepted",
+            tags(&[
+                ("cr-cua-bootstrap", "ecs-v1"),
+                ("cr-status", "candidate"),
+                ("cr-cold-boot-verified", "true"),
+            ]),
+        ));
+    }
+
+    let sandboxes = cua_byoc::install_with(
+        Sandboxes::builder().state_dir(home.path().join("sandboxes")),
+        home.path(),
+        vec![api.clone()],
+        RelayAccess::new(
+            relay.url.clone(),
+            Arc::new(cua_host::relay::StaticToken("unused".into())),
+        ),
+    )
+    .build();
+    let clouds = sandboxes.clouds().unwrap();
+
+    // 1. Preflight test rejects unaccepted accelerated windows_image_id.
+    let report_unacc = clouds
+        .test(&Target {
+            provider: "aliyun-ecs".into(),
+            region: Some("cn-hangzhou".into()),
+            token: Some("LTAI_TEST_AK:secret123".into()),
+            no_public_ip: true,
+            windows_image_id: Some("m-accel-unaccepted".into()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert!(!report_unacc.ok, "{:?}", report_unacc.checks);
+    assert!(
+        report_unacc
+            .checks
+            .iter()
+            .any(|c| c.name == "windows_image" && !c.ok && c.detail.contains("cr-status")),
+        "{:?}",
+        report_unacc.checks
+    );
+
+    // 2. Preflight test rejects accepted accelerated windows_image_id when public IP is enabled.
+    let report_pub = clouds
+        .test(&Target {
+            provider: "aliyun-ecs".into(),
+            region: Some("cn-hangzhou".into()),
+            token: Some("LTAI_TEST_AK:secret123".into()),
+            no_public_ip: false,
+            windows_image_id: Some("m-accel-ok".into()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert!(!report_pub.ok, "{:?}", report_pub.checks);
+    assert!(
+        report_pub
+            .checks
+            .iter()
+            .any(|c| c.name == "windows_image" && !c.ok && c.detail.contains("--no-public-ip")),
+        "{:?}",
+        report_pub.checks
+    );
+
+    // 3. Connect WITHOUT --no-public-ip (no default windows_image_id), then pass per-create
+    //    --cloud-image-id m-accel-ok: create must fail closed BEFORE any cloud or relay mutations.
+    clouds
+        .connect_with(&ConnectRequest {
+            target: Target {
+                provider: "aliyun-ecs".into(),
+                region: Some("cn-hangzhou".into()),
+                token: Some("LTAI_TEST_AK:secret123".into()),
+                relay_url: Some(relay.url.clone()),
+                relay_mode: Some(RelayMode::Static),
+                relay_token: Some(static_tok.into()),
+                no_public_ip: false,
+                ..Default::default()
+            },
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    s.lock().unwrap().calls.clear();
+
+    let mut o_pub = CreateOptions::new(ProviderKind::Contrib, "windows");
+    o_pub.contrib = Some("aliyun-ecs".into());
+    o_pub.name = Some("accel-public-refused".into());
+    o_pub.os = "windows".into();
+    o_pub.cloud_image_id = Some("m-accel-ok".into());
+    let err_pub = sandboxes.create(o_pub).await.unwrap_err();
+    assert!(matches!(err_pub, Error::InvalidArgument(_)), "{err_pub:?}");
+    assert!(err_pub.to_string().contains("--no-public-ip"), "{err_pub}");
+    assert_eq!(s.lock().unwrap().count_calls("RunInstances"), 0);
+    assert!(s.lock().unwrap().vpcs.is_empty());
+    assert!(
+        cua_byoc::Store::new(home.path())
+            .resources()
+            .unwrap()
+            .is_empty()
+    );
+
+    // 4. Connect WITH --no-public-ip + --windows-image-id m-accel-ok and ttl_hours=0:
+    //    connect passes (per-create --ttl may supply a finite TTL), but create with no TTL
+    //    or explicit ttl=0 MUST fail closed before provisioning.
+    clouds
+        .connect_with(&ConnectRequest {
+            target: Target {
+                provider: "aliyun-ecs".into(),
+                region: Some("cn-hangzhou".into()),
+                token: Some("LTAI_TEST_AK:secret123".into()),
+                relay_url: Some(relay.url.clone()),
+                relay_mode: Some(RelayMode::Static),
+                relay_token: Some(static_tok.into()),
+                no_public_ip: true,
+                windows_image_id: Some("m-accel-ok".into()),
+                ..Default::default()
+            },
+            ttl_hours: Some(0),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    s.lock().unwrap().calls.clear();
+
+    let mut o_conn_zero_ttl = CreateOptions::new(ProviderKind::Contrib, "windows");
+    o_conn_zero_ttl.contrib = Some("aliyun-ecs".into());
+    o_conn_zero_ttl.name = Some("accel-zero-ttl-conn".into());
+    o_conn_zero_ttl.os = "windows".into();
+    let err_ttl_conn = sandboxes.create(o_conn_zero_ttl).await.unwrap_err();
+    assert!(
+        matches!(err_ttl_conn, Error::InvalidArgument(_)),
+        "{err_ttl_conn:?}"
+    );
+    assert!(
+        err_ttl_conn
+            .to_string()
+            .to_ascii_lowercase()
+            .contains("ttl"),
+        "{err_ttl_conn}"
+    );
+    assert_eq!(s.lock().unwrap().count_calls("RunInstances"), 0);
+
+    let mut o_explicit_zero_ttl = CreateOptions::new(ProviderKind::Contrib, "windows");
+    o_explicit_zero_ttl.contrib = Some("aliyun-ecs".into());
+    o_explicit_zero_ttl.name = Some("accel-zero-ttl-explicit".into());
+    o_explicit_zero_ttl.os = "windows".into();
+    o_explicit_zero_ttl.ttl = Some(Duration::ZERO);
+    let err_ttl_exp = sandboxes.create(o_explicit_zero_ttl).await.unwrap_err();
+    assert!(
+        matches!(err_ttl_exp, Error::InvalidArgument(_)),
+        "{err_ttl_exp:?}"
+    );
+    assert_eq!(s.lock().unwrap().count_calls("RunInstances"), 0);
+
+    // 5. Direct CloudApi::prepare_provision and provision enforce isolation (no pool host,
+    //    no peer_ports), require a fresh deploy password, and never leak secrets/UserData in errors.
+    let mut c_priv = conn(&api);
+    c_priv.no_public_ip = true;
+
+    let host_spec = ProvisionSpec {
+        name: "cua-aliyun-ecs-host1".into(),
+        family: "windows".into(),
+        runtime: "native".into(),
+        role: ROLE_HOST.into(),
+        ttl_secs: 3600,
+        cloud_image_id: Some("m-accel-ok".into()),
+        ..Default::default()
+    };
+    let err_host = api
+        .prepare_provision(&c_priv, &host_spec)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err_host, Error::InvalidArgument(_)),
+        "{err_host:?}"
+    );
+
+    let peer_spec = ProvisionSpec {
+        name: "cua-aliyun-ecs-peer1".into(),
+        family: "windows".into(),
+        runtime: "native".into(),
+        peer_ports: Some((10000, 10010)),
+        ttl_secs: 3600,
+        cloud_image_id: Some("m-accel-ok".into()),
+        ..Default::default()
+    };
+    let err_peer = api
+        .prepare_provision(&c_priv, &peer_spec)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err_peer, Error::InvalidArgument(_)),
+        "{err_peer:?}"
+    );
+
+    let raw_secret_ud = "RAW_SECRET_PAYLOAD_SHOULD_NEVER_LEAK_999";
+    let mut pw_spec = ProvisionSpec {
+        name: "cua-aliyun-ecs-pw1".into(),
+        family: "windows".into(),
+        runtime: "native".into(),
+        ttl_secs: 3600,
+        cloud_image_id: Some("m-accel-ok".into()),
+        desktop_password: None,
+        user_data: raw_secret_ud.into(),
+        tags: model::tags("owner-1", "sb", "cloud-1", model::now() + 3600),
+        ..Default::default()
+    };
+    let err_missing_pw = api.provision(&c_priv, &pw_spec).await.unwrap_err();
+    assert!(
+        matches!(err_missing_pw, Error::InvalidArgument(_)),
+        "{err_missing_pw:?}"
+    );
+    assert!(
+        !err_missing_pw.to_string().contains(raw_secret_ud),
+        "error must not leak raw UserData: {err_missing_pw}"
+    );
+
+    pw_spec.desktop_password = Some("FreshDeployPass!1234".into());
+    let err_bad_ud = api.provision(&c_priv, &pw_spec).await.unwrap_err();
+    assert!(
+        matches!(err_bad_ud, Error::InvalidArgument(_)),
+        "{err_bad_ud:?}"
+    );
+    assert!(
+        !err_bad_ud.to_string().contains("FreshDeployPass!1234")
+            && !err_bad_ud.to_string().contains(raw_secret_ud),
+        "error must not leak deploy password or raw UserData: {err_bad_ud}"
+    );
+    assert_eq!(s.lock().unwrap().count_calls("RunInstances"), 0);
+}

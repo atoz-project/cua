@@ -752,8 +752,13 @@ async fn t3_scp_delete_forbidden_lifecycle() {
     .await
     .ok();
 
-    w.run(&["sb", "rm", "t3-scp-win", "--force"]).await.ok();
-    {
+    // A scheduled release leaves the instance visible in ECS. Keep the
+    // local record and report the refusal until ECS confirms absence.
+    let removal = w.run(&["sb", "rm", "t3-scp-win", "--force"]).await;
+    assert_eq!(removal.code, 6, "{removal:?}");
+    assert!(removal.stderr.contains("Forbidden.RAM"), "{removal:?}");
+    assert!(removal.stderr.contains("AutoReleaseTime"), "{removal:?}");
+    let release = {
         let f = w.aliyun.lock().unwrap();
         let inst = f
             .instances
@@ -762,16 +767,26 @@ async fn t3_scp_delete_forbidden_lifecycle() {
             .expect("decommissioned instance");
         assert_eq!(inst.status, "Stopped");
         assert_eq!(inst.stopped_mode, "StopCharging");
-        assert!(inst.auto_release_time.is_some());
         assert_eq!(
             inst.tags.get("cua-decommissioned").map(String::as_str),
             Some("true")
         );
-    }
+        inst.auto_release_time.clone().expect("scheduled release")
+    };
+    assert!(removal.stderr.contains(&release), "{removal:?}");
 
-    let ls = w.run(&["sb", "ls", "--json"]).await;
-    ls.ok();
-    assert!(!ls.stdout.contains("t3-scp-win"), "{}", ls.stdout);
+    let ls = w.run(&["sb", "ls", "--json"]).await.ok().json();
+    let row = ls
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["name"] == "t3-scp-win")
+        .expect("retain the sandbox until provider-confirmed deletion");
+    assert_eq!(row["status"], "stopped", "{row}");
+    assert_eq!(
+        row["provider_details"]["auto_release_time"], release,
+        "{row}"
+    );
 
     let swept = w
         .run(&[
@@ -800,7 +815,7 @@ async fn t3_scp_delete_forbidden_lifecycle() {
     let disc_hold = w
         .run(&["cloud", "disconnect", "aliyun-ecs", "--delete"])
         .await;
-    assert_ne!(disc_hold.code, 0);
+    assert_eq!(disc_hold.code, 6, "{disc_hold:?}");
     assert!(
         disc_hold.combined().contains("AutoReleaseTime"),
         "{}",

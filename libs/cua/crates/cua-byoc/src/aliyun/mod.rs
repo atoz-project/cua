@@ -16,6 +16,7 @@ pub mod auth;
 pub mod client;
 pub mod existing_vpc;
 pub mod image;
+mod launch;
 mod lifecycle;
 pub mod net;
 mod preflight;
@@ -30,7 +31,6 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
-use base64::Engine as _;
 use cua_sandbox_core::Error;
 use cua_sandbox_core::byoc::{CloudCredentials, CloudKind};
 use cua_sandbox_core::placement::Runtime;
@@ -39,9 +39,7 @@ use crate::api::{
     CloudApi, PendingVerification, PreparedProvision, ResolvedSizing, Result, SweepDelete, Target,
     Tested, cloud_err,
 };
-use crate::model::{
-    self, Capabilities, Connection, ProvisionSpec, Resource, Tier, WindowsBootstrapMode, tag,
-};
+use crate::model::{self, Capabilities, Connection, ProvisionSpec, Resource, Tier, tag};
 use crate::provider::detail;
 
 pub use auth::{
@@ -61,8 +59,7 @@ pub use sizing::{
 
 use auth::CredSource;
 use client::{
-    ApiBody, api_error_code_message, is_zone_capacity_error, map_api_error,
-    sanitize_hostname_for_family, validate_region,
+    ApiBody, api_error_code_message, is_zone_capacity_error, map_api_error, validate_region,
 };
 use net::{NetLocks, NetworkConfig};
 
@@ -259,41 +256,6 @@ impl AliyunEcs {
     /// `machine_type` overrides).
     pub async fn preflight_provision(&self, conn: &Connection, spec: &ProvisionSpec) -> Tested {
         preflight::run_preflight_for_spec(self, conn, spec).await
-    }
-
-    fn validate_accelerated_launch(
-        conn: &Connection,
-        spec: &ProvisionSpec,
-        bootstrap: WindowsBootstrapMode,
-    ) -> Result<()> {
-        if !bootstrap.is_accelerated() {
-            return Ok(());
-        }
-        if spec.family != "windows" || (!spec.runtime.is_empty() && spec.runtime != "native") {
-            return Err(Error::InvalidArgument(format!(
-                "aliyun-ecs: accelerated bootstrap ({}) applies only to Windows native Direct VM sandboxes",
-                bootstrap.as_str()
-            )));
-        }
-        if spec.is_host() || spec.peer_ports.is_some() {
-            return Err(Error::InvalidArgument(format!(
-                "aliyun-ecs: accelerated bootstrap ({}) allows only isolated single-sandbox instances (not pool hosts or peer-port groups)",
-                bootstrap.as_str()
-            )));
-        }
-        if !conn.no_public_ip {
-            return Err(Error::InvalidArgument(format!(
-                "aliyun-ecs: accelerated bootstrap ({}) requires --no-public-ip (isolated private instance without a public IP)",
-                bootstrap.as_str()
-            )));
-        }
-        if spec.ttl_secs == 0 {
-            return Err(Error::InvalidArgument(format!(
-                "aliyun-ecs: accelerated bootstrap ({}) requires a finite TTL (temporary instance; ttl must be > 0)",
-                bootstrap.as_str()
-            )));
-        }
-        Ok(())
     }
 
     pub(crate) fn validate_family_runtime(spec: &ProvisionSpec) -> Result<()> {
@@ -589,7 +551,7 @@ impl CloudApi for AliyunEcs {
             )
             .await?;
 
-            Self::validate_accelerated_launch(&effective_conn, spec, resolved_image.bootstrap)?;
+            launch::validate_bootstrap(&effective_conn, Some(spec), resolved_image.bootstrap)?;
 
             Ok(PreparedProvision {
                 sizing: Some(ResolvedSizing {
@@ -652,7 +614,6 @@ impl CloudApi for AliyunEcs {
                 };
 
                 let instance_type = spec.machine_type.trim().to_string();
-                let (disk_gb, _disk_category) = system_disk_for(spec);
                 let image_id = spec
                     .cloud_image_id
                     .as_deref()
@@ -663,82 +624,7 @@ impl CloudApi for AliyunEcs {
                     })?
                     .to_string();
 
-                let accelerated_expires = if spec.windows_bootstrap.is_accelerated() {
-                    Self::validate_accelerated_launch(
-                        &effective_conn,
-                        spec,
-                        spec.windows_bootstrap,
-                    )?;
-                    let Some(deploy_pw) = spec
-                        .desktop_password
-                        .as_deref()
-                        .filter(|p| !p.is_empty())
-                    else {
-                        return Err(Error::InvalidArgument(format!(
-                            "aliyun-ecs: accelerated bootstrap ({}) requires a fresh per-instance Deploy Account password on RunInstances",
-                            spec.windows_bootstrap.as_str()
-                        )));
-                    };
-                    if spec.user_data.len() > cua_bootstrap::MAX_USER_DATA_BYTES {
-                        return Err(Error::InvalidArgument(format!(
-                            "aliyun-ecs: accelerated bootstrap UserData is {} bytes, over the {} byte limit",
-                            spec.user_data.len(),
-                            cua_bootstrap::MAX_USER_DATA_BYTES
-                        )));
-                    }
-                    if !spec.user_data.starts_with("[powershell]\n")
-                        && !spec.user_data.starts_with("[powershell]\r\n")
-                    {
-                        return Err(Error::InvalidArgument(format!(
-                            "aliyun-ecs: accelerated bootstrap ({}) requires a valid [powershell] v1 UserData payload",
-                            spec.windows_bootstrap.as_str()
-                        )));
-                    }
-                    let cfg = cua_bootstrap::Config::parse_user_data_at(
-                        &spec.user_data,
-                        model::now(),
-                    )
-                    .map_err(|e| {
-                        Error::InvalidArgument(format!(
-                            "aliyun-ecs: invalid accelerated bootstrap UserData contract: {e}"
-                        ))
-                    })?
-                    .ok_or_else(|| {
-                        Error::InvalidArgument(format!(
-                            "aliyun-ecs: accelerated bootstrap ({}) requires a strict v1 bootstrap envelope in UserData",
-                            spec.windows_bootstrap.as_str()
-                        ))
-                    })?;
-                    let deploy_pw_b64 =
-                        base64::engine::general_purpose::STANDARD.encode(deploy_pw.as_bytes());
-                    let cfg_contains_pw = spec.user_data.contains(deploy_pw)
-                        || spec.user_data.contains(&deploy_pw_b64)
-                        || cfg.contains_secret(deploy_pw);
-                    if cfg_contains_pw {
-                        return Err(Error::InvalidArgument(
-                            "aliyun-ecs: accelerated bootstrap UserData must never contain the Deploy Account password"
-                                .into(),
-                        ));
-                    }
-                    if spec.tags.get(tag::MACHINE).map(String::as_str)
-                        != Some(cfg.machine_id.as_str())
-                    {
-                        return Err(Error::InvalidArgument(
-                            "aliyun-ecs: accelerated bootstrap config machine_id does not match cua-machine tag"
-                                .into(),
-                        ));
-                    }
-                    if model::tag_expires(&spec.tags) != cfg.expires {
-                        return Err(Error::InvalidArgument(
-                            "aliyun-ecs: accelerated bootstrap config expires does not match cua-expires tag"
-                                .into(),
-                        ));
-                    }
-                    Some(cfg.expires)
-                } else {
-                    None
-                };
-
+                let deadline = launch::Release::validate(&effective_conn, spec)?;
                 let profile_hint = self.profile_hint(conn);
                 let ecs_ep = self.ecs_endpoint(&region);
 
@@ -783,34 +669,7 @@ impl CloudApi for AliyunEcs {
                 let mut run_tags = spec.tags.clone();
                 run_tags.insert(model::CREATE_REQUEST_TAG.into(), request_id.clone());
 
-                let host_name = sanitize_hostname_for_family(&spec.name, &spec.family);
-                let auto_release = match accelerated_expires {
-                    Some(expires) => {
-                        // Keep the immutable bootstrap deadline despite network/prep latency,
-                        // preserving ECS's 31-minute minimum lead and whole-minute rounding.
-                        let min_release = model::now().saturating_add(1860);
-                        Some(model::rfc3339(
-                            expires.max(min_release).div_ceil(60) * 60,
-                        ))
-                    }
-                    None => (spec.ttl_secs > 0).then(|| {
-                        model::rfc3339(
-                            (model::now() + spec.ttl_secs.max(1860)).div_ceil(60) * 60,
-                        )
-                    }),
-                };
-                let user_data_b64 = (!spec.user_data.is_empty()).then(|| {
-                    base64::engine::general_purpose::STANDARD.encode(spec.user_data.as_bytes())
-                });
-                // Alibaba Cloud Windows images support only IMDSv1 (`ImdsSupport: "v1"`),
-                // so `HttpTokens=required` blocks `vminit` (`INSTANCE_metaservernotavailable`);
-                // Windows instances attach zero RAM instance role.
-                let http_tokens = if spec.family == "windows" {
-                    "optional"
-                } else {
-                    "required"
-                };
-
+                let common_params = launch::run_params(spec, &net, &region, &image_id, &run_tags);
                 let mut tried = Vec::new();
                 for (idx, cand) in net.candidates.iter().enumerate() {
                     let (vswitch_id, made_vsw) = match &cand.vswitch_id {
@@ -837,52 +696,39 @@ impl CloudApi for AliyunEcs {
                         },
                     };
 
+                    // Network setup or a zone retry can consume the remaining guest TTL.
+                    let auto_release = match deadline.at(model::now()) {
+                        Ok(release) => release,
+                        Err(error) => {
+                            if !*uncertain_ref {
+                                crate::provider::mark_provision_unallocated(true);
+                            }
+                            self.cleanup_failed_provision_network(
+                                &effective_conn,
+                                &owner,
+                                made_vsw.as_ref(),
+                                &net.made,
+                            )
+                            .await;
+                            return Err(error);
+                        }
+                    };
+
                     let client_token = if idx == 0 {
                         spec.name.clone()
                     } else {
                         format!("{}-z{idx}", spec.name)
                     };
 
-                    let mut params = vec![
-                        ("RegionId".into(), region.clone()),
-                        ("VSwitchId".into(), vswitch_id.clone()),
-                        ("SecurityGroupId".into(), net.security_group_id.clone()),
-                        ("ImageId".into(), image_id.clone()),
-                        ("InstanceType".into(), instance_type.clone()),
-                        ("Amount".into(), "1".into()),
-                        ("MinAmount".into(), "1".into()),
-                        ("InstanceName".into(), spec.name.clone()),
-                        ("HostName".into(), host_name.clone()),
-                        ("InstanceChargeType".into(), "PostPaid".into()),
-                        ("StoppedMode".into(), "StopCharging".into()),
-                        ("DeletionProtection".into(), "false".into()),
-                        ("HttpEndpoint".into(), "enabled".into()),
-                        ("HttpTokens".into(), http_tokens.into()),
-                        ("SystemDisk.Size".into(), disk_gb.to_string()),
-                        ("ClientToken".into(), client_token),
-                    ];
+                    let mut params = common_params.clone();
+                    params.push(("VSwitchId".into(), vswitch_id.clone()));
+                    params.push(("ClientToken".into(), client_token));
                     if !cand.zone_id.is_empty() {
                         params.push(("ZoneId".into(), cand.zone_id.clone()));
                     }
-                    if net.public_ip_mbps > 0 {
-                        params.push(("InternetChargeType".into(), "PayByTraffic".into()));
-                        params.push((
-                            "InternetMaxBandwidthOut".into(),
-                            net.public_ip_mbps.to_string(),
-                        ));
-                    } else {
-                        params.push(("InternetMaxBandwidthOut".into(), "0".into()));
+                    if let Some(release) = auto_release {
+                        params.push(("AutoReleaseTime".into(), release));
                     }
-                    if let Some(ref release) = auto_release {
-                        params.push(("AutoReleaseTime".into(), release.clone()));
-                    }
-                    if let Some(pw) = spec.desktop_password.as_deref().filter(|p| !p.is_empty()) {
-                        params.push(("Password".into(), pw.into()));
-                    }
-                    if let Some(ref ud) = user_data_b64 {
-                        params.push(("UserData".into(), ud.clone()));
-                    }
-                    params.extend(net::tag_params(&run_tags));
 
                     let run_instances_started = tokio::time::Instant::now();
                     tracing::info!(
@@ -996,6 +842,12 @@ impl CloudApi for AliyunEcs {
                                 .insert(model::CREATE_REQUEST.into(), request_id.clone());
                             r.extra.insert("machine_type".into(), instance_type);
                             r.extra.insert("image".into(), image_id);
+                            if spec.windows_bootstrap.is_accelerated() {
+                                r.extra.insert(
+                                    detail::WINDOWS_BOOTSTRAP.into(),
+                                    spec.windows_bootstrap.as_str().into(),
+                                );
+                            }
                             r.extra.insert("vpc".into(), net.vpc_id);
                             r.extra.insert("vswitch".into(), vswitch_id);
                             r.extra

@@ -170,6 +170,37 @@ pub struct WindowsVmBoot<'a> {
     pub desktop_password: &'a str,
 }
 
+impl WindowsVmBoot<'_> {
+    pub(crate) fn render(
+        &self,
+        mode: crate::model::WindowsBootstrapMode,
+        created: u64,
+    ) -> crate::api::Result<String> {
+        if !mode.is_accelerated() {
+            return Ok(windows_user_data(self));
+        }
+        let cfg = cua_bootstrap::Config {
+            version: cua_bootstrap::CONFIG_VERSION,
+            machine_id: self.join.machine_id.clone(),
+            relay_url: self.join.relay_url.clone(),
+            machine_token: self.join.machine_token.clone(),
+            jwks_json: self.join.jwks_json.clone(),
+            policy_json: self.join.policy_json(),
+            env: self.env.clone(),
+            expires: self.expires,
+            provider: self.provider.to_string(),
+        };
+        cfg.validate_at(created)
+            .and_then(|()| cfg.user_data())
+            .map_err(|e| {
+                cua_sandbox_core::Error::InvalidArgument(format!(
+                    "{}: invalid accelerated Windows bootstrap config: {e}",
+                    self.provider
+                ))
+            })
+    }
+}
+
 impl std::fmt::Debug for WindowsVmBoot<'_> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("WindowsVmBoot")

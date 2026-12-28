@@ -12,13 +12,12 @@ use super::client::{
     map_api_error, validate_region,
 };
 use super::existing_vpc::{self, ExistingVpcInfo};
-use super::image;
-use super::net;
 use super::sizing::{
     default_instance_type_for, lookup_instance_type, query_available_instance_types,
     system_disk_for, target_compute_for, try_resolve_dynamic_instance_type_for_spec,
     validate_disk_gb,
 };
+use super::{image, launch, net};
 use crate::api::Tested;
 use crate::model::{Connection, ProvisionSpec, tag};
 
@@ -495,6 +494,52 @@ async fn check_permissions_and_dry_run(
     t.check("permissions", true, msg);
 }
 
+/// Connection tests validate every configured image. Per-create tests validate
+/// the chosen image against the full launch contract before issuing DryRun.
+fn check_image(
+    t: &mut Tested,
+    conn: &Connection,
+    spec: Option<&ProvisionSpec>,
+    check: &str,
+    result: crate::api::Result<image::ResolvedCloudImage>,
+) -> Option<String> {
+    let img = match result.and_then(|img| {
+        launch::validate_bootstrap(conn, spec, img.bootstrap)?;
+        Ok(img)
+    }) {
+        Ok(img) => img,
+        Err(e) => {
+            t.check(check, false, e.to_string());
+            return None;
+        }
+    };
+    let windows = img.os_type == "windows";
+    let detail = if img.source == "official-fallback" {
+        let label = if windows {
+            "Windows Server"
+        } else {
+            "Ubuntu 24.04"
+        };
+        format!("{label} ({})", img.image_id)
+    } else {
+        let family = if windows { "Windows" } else { "Linux" };
+        let mut details = Vec::new();
+        if spec.is_some() {
+            details.push(img.source.to_string());
+        }
+        if img.bootstrap.is_accelerated() {
+            details.push(format!("accelerated bootstrap {}", img.bootstrap.as_str()));
+        }
+        let mut msg = format!("{family} Cloud Image ID {} available", img.image_id);
+        if !details.is_empty() {
+            msg.push_str(&format!(" ({})", details.join(", ")));
+        }
+        msg
+    };
+    t.check(check, true, detail);
+    Some(img.image_id)
+}
+
 pub(crate) async fn run_preflight_test(api: &AliyunEcs, conn: &Connection) -> Tested {
     let mut t = Tested::default();
     if check_credentials_and_region(api, conn, &conn.region, &mut t)
@@ -646,86 +691,38 @@ pub(crate) async fn run_preflight_test(api: &AliyunEcs, conn: &Connection) -> Te
         }
     };
 
-    let has_custom_images = conn.windows_image_id.is_some() || conn.linux_image_id.is_some();
-    let mut dry_run_targets: Vec<(String, String)> = Vec::new();
-    if !has_custom_images {
-        match image::resolve_official_image_for_instance_type(
+    let mut dry_run_targets = Vec::new();
+    if conn.windows_image_id.is_none() && conn.linux_image_id.is_none() {
+        let image = image::resolve_official_image_for_instance_type(
             api,
             conn,
             &conn.region,
             "linux",
             Some(&linux_type),
         )
-        .await
-        {
-            Ok(img) => {
-                t.check("image", true, format!("Ubuntu 24.04 ({})", img.image_id));
-                dry_run_targets.push((img.image_id, linux_type.clone()));
-            }
-            Err(e) => {
-                t.check("image", false, e.to_string());
-                return t;
-            }
-        }
+        .await;
+        let Some(id) = check_image(&mut t, conn, None, "image", image) else {
+            return t;
+        };
+        dry_run_targets.push((id, linux_type));
     } else {
-        let mut custom_images_ok = true;
-        if let Some(ref win_id) = conn.windows_image_id {
-            match image::validate_image_id(api, conn, &conn.region, win_id, "windows").await {
-                Ok(img) if img.bootstrap.is_accelerated() && !conn.no_public_ip => {
-                    t.check(
-                        "windows_image",
-                        false,
-                        format!(
-                            "Windows Cloud Image ID {} uses accelerated bootstrap ({}) which requires --no-public-ip (isolated private instance without a public IP)",
-                            img.image_id,
-                            img.bootstrap.as_str()
-                        ),
-                    );
-                    custom_images_ok = false;
-                }
-                Ok(img) if img.bootstrap.is_accelerated() => {
-                    t.check(
-                        "windows_image",
-                        true,
-                        format!(
-                            "Windows Cloud Image ID {} available (accelerated bootstrap {})",
-                            img.image_id,
-                            img.bootstrap.as_str()
-                        ),
-                    );
-                    dry_run_targets.push((img.image_id, windows_type.clone()));
-                }
-                Ok(img) => {
-                    t.check(
-                        "windows_image",
-                        true,
-                        format!("Windows Cloud Image ID {} available", img.image_id),
-                    );
-                    dry_run_targets.push((img.image_id, windows_type.clone()));
-                }
-                Err(e) => {
-                    t.check("windows_image", false, e.to_string());
-                    custom_images_ok = false;
+        for (id, os, check, instance_type) in [
+            (
+                &conn.windows_image_id,
+                "windows",
+                "windows_image",
+                windows_type,
+            ),
+            (&conn.linux_image_id, "linux", "linux_image", linux_type),
+        ] {
+            if let Some(id) = id {
+                let image = image::validate_image_id(api, conn, &conn.region, id, os).await;
+                if let Some(id) = check_image(&mut t, conn, None, check, image) {
+                    dry_run_targets.push((id, instance_type));
                 }
             }
         }
-        if let Some(ref lin_id) = conn.linux_image_id {
-            match image::validate_image_id(api, conn, &conn.region, lin_id, "linux").await {
-                Ok(img) => {
-                    t.check(
-                        "linux_image",
-                        true,
-                        format!("Linux Cloud Image ID {} available", img.image_id),
-                    );
-                    dry_run_targets.push((img.image_id, linux_type.clone()));
-                }
-                Err(e) => {
-                    t.check("linux_image", false, e.to_string());
-                    custom_images_ok = false;
-                }
-            }
-        }
-        if !custom_images_ok {
+        if !t.ok() {
             return t;
         }
     }
@@ -954,81 +951,32 @@ pub(crate) async fn run_preflight_for_spec(
 
     let mut normalized_spec = spec.clone();
     normalized_spec.cloud_image_id = normalized_cloud_image_id;
-    let resolved_image = match image::resolve_image_id_for_instance_type(
+    let check = if is_windows
+        && (normalized_spec.cloud_image_id.is_some() || effective_conn.windows_image_id.is_some())
+    {
+        "windows_image"
+    } else if !is_windows
+        && (normalized_spec.cloud_image_id.is_some() || effective_conn.linux_image_id.is_some())
+    {
+        "linux_image"
+    } else {
+        "image"
+    };
+    let image = image::resolve_image_id_for_instance_type(
         api,
         &effective_conn,
         &normalized_spec,
         Some(&target_type),
     )
-    .await
-    {
-        Ok(img) => {
-            if img.source == "official-fallback" {
-                let label = if is_windows {
-                    "Windows Server"
-                } else {
-                    "Ubuntu 24.04"
-                };
-                t.check("image", true, format!("{label} ({})", img.image_id));
-            } else if is_windows && img.bootstrap.is_accelerated() && !effective_conn.no_public_ip {
-                t.check(
-                    "windows_image",
-                    false,
-                    format!(
-                        "Windows Cloud Image ID {} uses accelerated bootstrap ({}) which requires --no-public-ip (isolated private instance without a public IP)",
-                        img.image_id,
-                        img.bootstrap.as_str()
-                    ),
-                );
-                return t;
-            } else if is_windows && img.bootstrap.is_accelerated() {
-                t.check(
-                    "windows_image",
-                    true,
-                    format!(
-                        "Windows Cloud Image ID {} available ({}, accelerated bootstrap {})",
-                        img.image_id,
-                        img.source,
-                        img.bootstrap.as_str()
-                    ),
-                );
-            } else if is_windows {
-                t.check(
-                    "windows_image",
-                    true,
-                    format!(
-                        "Windows Cloud Image ID {} available ({})",
-                        img.image_id, img.source
-                    ),
-                );
-            } else {
-                t.check(
-                    "linux_image",
-                    true,
-                    format!(
-                        "Linux Cloud Image ID {} available ({})",
-                        img.image_id, img.source
-                    ),
-                );
-            }
-            img.image_id
-        }
-        Err(e) => {
-            let has_explicit = normalized_spec.cloud_image_id.is_some()
-                || (is_windows && effective_conn.windows_image_id.is_some())
-                || (!is_windows && effective_conn.linux_image_id.is_some());
-            let chk_name = if has_explicit {
-                if is_windows {
-                    "windows_image"
-                } else {
-                    "linux_image"
-                }
-            } else {
-                "image"
-            };
-            t.check(chk_name, false, e.to_string());
-            return t;
-        }
+    .await;
+    let Some(resolved_image) = check_image(
+        &mut t,
+        &effective_conn,
+        Some(&normalized_spec),
+        check,
+        image,
+    ) else {
+        return t;
     };
 
     check_permissions_and_dry_run(

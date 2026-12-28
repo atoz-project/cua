@@ -510,23 +510,16 @@ pub fn select_disconnected_session(
         return None;
     }
 
+    let host = local_computer_name
+        .map(str::trim)
+        .filter(|h| !h.is_empty())?;
     sessions
         .iter()
         .find(|s| {
-            if s.session_id != pref_sid || s.state != WtsSessionState::Disconnected {
-                return false;
-            }
-            if is_excluded_account(&s.username) {
-                return false;
-            }
-            match local_computer_name.map(str::trim).filter(|h| !h.is_empty()) {
-                Some(host) => matches_local_sandbox_account(&s.username, &s.domain, host),
-                None => {
-                    let (inline_dom, user) = split_domain_user(&s.username);
-                    user.eq_ignore_ascii_case(EXPECTED_SESSION_ACCOUNT)
-                        && inline_dom.is_none_or(|d| d.is_empty() || d == ".")
-                }
-            }
+            s.session_id == pref_sid
+                && s.state == WtsSessionState::Disconnected
+                && !is_excluded_account(&s.username)
+                && matches_local_sandbox_account(&s.username, &s.domain, host)
         })
         .map(|s| s.session_id)
 }

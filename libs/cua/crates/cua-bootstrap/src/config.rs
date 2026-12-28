@@ -48,6 +48,27 @@ pub fn is_env_token_alias(key: &str) -> bool {
         .any(|alias| alias.eq_ignore_ascii_case(key))
 }
 
+/// Resolve Windows token aliases before rendering or accepting an envelope.
+pub fn resolve_env_token(env: &BTreeMap<String, String>) -> Result<Option<&str>, ConfigError> {
+    let mut resolved: Option<&str> = None;
+    for (k, v) in env {
+        if !is_env_token_alias(k) {
+            continue;
+        }
+        let trimmed = v.trim();
+        match resolved {
+            None => resolved = Some(trimmed),
+            Some(prev) if prev == trimmed => {}
+            Some(_) => {
+                return Err(ConfigError::InvalidEnv(
+                    "conflicting token environment aliases",
+                ));
+            }
+        }
+    }
+    Ok(resolved.filter(|s| !s.is_empty()))
+}
+
 /// Canonical Windows install path of `cua-bootstrap.exe`.
 pub const DEFAULT_INSTALL_EXE_PATH: &str = r"C:\Program Files\Cua\bootstrap\cua-bootstrap.exe";
 
@@ -200,23 +221,7 @@ impl Config {
     /// `CUA_SPACESD_TOKEN`, and `CUA_GUESTD_TOKEN` (case-insensitively),
     /// rejecting conflicting values across aliases.
     pub fn resolved_env_token(&self) -> Result<Option<&str>, ConfigError> {
-        let mut resolved: Option<&str> = None;
-        for (k, v) in &self.env {
-            if !is_env_token_alias(k) {
-                continue;
-            }
-            let trimmed = v.trim();
-            match resolved {
-                None => resolved = Some(trimmed),
-                Some(prev) if prev == trimmed => {}
-                Some(_) => {
-                    return Err(ConfigError::InvalidEnv(
-                        "conflicting token environment aliases",
-                    ));
-                }
-            }
-        }
-        Ok(resolved.filter(|s| !s.is_empty()))
+        resolve_env_token(&self.env)
     }
 
     /// Returns `true` if `secret` appears in any field of this config in either

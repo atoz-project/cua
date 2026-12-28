@@ -310,17 +310,26 @@ pub fn classify_win_schedule_ttl_exit(exit_code: i32) -> Result<TtlScheduleStatu
     }
 }
 
+/// Only the explicit Win32 scheduled-shutdown result permits ownership checks.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum ShutdownError {
+    #[error("{WIN_SHUTDOWN_BLOCKED_1190_ERR}")]
+    AlreadyScheduled,
+    #[error("{0}")]
+    Failed(String),
+}
+
 /// Classifies the exit code of `shutdown.exe /s /t 0 /f` for immediate TTL expiry.
 ///
 /// Only exit code `0` confirms an immediate shutdown was accepted.
 /// `ERROR_SHUTDOWN_IS_SCHEDULED` (`1190`) means a prior scheduled shutdown blocked
 /// immediate execution and must NOT be reported as `Ok(())`. We never invoke
 /// `shutdown.exe /a` (which cancels pending shutdowns without ownership checks).
-pub fn classify_win_shutdown_now_exit(exit_code: i32) -> Result<(), String> {
+pub fn classify_win_shutdown_now_exit(exit_code: i32) -> Result<(), ShutdownError> {
     match exit_code {
         0 => Ok(()),
-        WIN_ERROR_SHUTDOWN_IS_SCHEDULED => Err(WIN_SHUTDOWN_BLOCKED_1190_ERR.into()),
-        code => Err(format!("shutdown_now_exit_{code}")),
+        WIN_ERROR_SHUTDOWN_IS_SCHEDULED => Err(ShutdownError::AlreadyScheduled),
+        code => Err(ShutdownError::Failed(format!("shutdown_now_exit_{code}"))),
     }
 }
 

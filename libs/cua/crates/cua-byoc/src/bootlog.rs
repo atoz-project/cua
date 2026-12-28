@@ -6,8 +6,102 @@
 //! anything secret, kept under `<cua home>/cloud/boot-logs/<id>.log` (0600),
 //! and summarized in the error the person sees.
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
+
+use crate::model::Connection;
+
+fn extract_bootstrap_envelope_secrets(user_data: &str) -> Vec<String> {
+    let body = cua_bootstrap::extract_envelope_body_lossy(user_data);
+    if body.is_empty() {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    if let Some(digest_line) = body.first()
+        && digest_line.starts_with("sha256:")
+    {
+        out.push((*digest_line).to_string());
+    }
+    let b64_payload: String = body.iter().skip(1).copied().collect();
+    if !b64_payload.is_empty() {
+        out.push(b64_payload.clone());
+        if b64_payload.is_ascii() {
+            let bytes = b64_payload.as_bytes();
+            // Overlapping 16-char windows (step 8) ensure any >= 23-char wrapped or
+            // truncated serial-console line containing the base64 envelope is dropped.
+            const WIN: usize = 16;
+            const STEP: usize = 8;
+            let mut i = 0;
+            while i + WIN <= bytes.len() {
+                out.push(b64_payload[i..i + WIN].to_string());
+                i += STEP;
+            }
+            if bytes.len() >= 10 {
+                out.push(b64_payload[bytes.len() - 10..].to_string());
+            }
+        }
+    }
+    out
+}
+
+pub(crate) fn collect_boot_log_secrets(
+    conn: &Connection,
+    join: &crate::relay::Join,
+    desktop_password: Option<&str>,
+    guest_env: &BTreeMap<String, String>,
+    user_data: &str,
+) -> Vec<String> {
+    use base64::Engine as _;
+
+    let mut out = Vec::new();
+    let mut push_secret_and_b64 = |val: &str| {
+        if val.is_empty() {
+            return;
+        }
+        out.push(val.to_string());
+        out.push(base64::engine::general_purpose::STANDARD.encode(val.as_bytes()));
+    };
+    push_secret_and_b64(&join.machine_token);
+    if !join.jwks_json.is_empty() {
+        push_secret_and_b64(&join.jwks_json);
+    }
+    if let Some(pw) = desktop_password {
+        push_secret_and_b64(pw);
+    }
+    for v in guest_env.values() {
+        push_secret_and_b64(v);
+    }
+    if let Some(url) = conn.spacesd_download_url.as_deref() {
+        out.extend(extract_url_secrets(url));
+    }
+    out.extend(extract_bootstrap_envelope_secrets(user_data));
+    out
+}
+
+fn extract_url_secrets(raw_url: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let no_frag = raw_url.split('#').next().unwrap_or(raw_url);
+    if let Ok(u) = url::Url::parse(no_frag)
+        && (!u.username().is_empty() || u.password().is_some() || u.query().is_some())
+    {
+        out.push(raw_url.to_string());
+        out.push(no_frag.to_string());
+        if !u.username().is_empty() {
+            out.push(u.username().to_string());
+        }
+        if let Some(pw) = u.password() {
+            out.push(pw.to_string());
+        }
+        if let Some(q) = u.query() {
+            out.push(q.to_string());
+            for (_, v) in u.query_pairs() {
+                out.push(v.into_owned());
+            }
+        }
+    }
+    out
+}
 
 /// How long the cloud gets to hand over the log. The rollback never waits
 /// longer, whatever the cloud does.

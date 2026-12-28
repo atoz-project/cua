@@ -65,9 +65,7 @@ use cua_sandbox_core::{Error, ServiceEndpoint, Status};
 use crate::api::{CloudApi, Result};
 use crate::audit;
 use crate::bootlog;
-use crate::bootstrap::{
-    VmBoot, WindowsVmBoot, cloud_init, linux_native_cloud_init, windows_user_data,
-};
+use crate::bootstrap::{VmBoot, WindowsVmBoot, cloud_init, linux_native_cloud_init};
 use crate::model::{self, Connection, ProvisionSpec, Resource, Tier, now};
 use crate::relay::{ConnectionRelay, RelayAccess};
 use crate::state::Store;
@@ -83,6 +81,8 @@ pub mod detail {
     pub const PLACE: &str = cua_sandbox_core::byoc::DETAIL_PLACE;
     /// The provider-attested automatic release time (RFC 3339).
     pub const AUTO_RELEASE_TIME: &str = "auto_release_time";
+    /// Windows first-boot contract, retained across resource refreshes.
+    pub const WINDOWS_BOOTSTRAP: &str = "windows_bootstrap";
     /// The machine type.
     pub const MACHINE_TYPE: &str = "machine_type";
     /// The provider-attested cloud image ID.
@@ -361,7 +361,7 @@ impl CloudSandboxes {
                         resource = %r.id,
                         state = "stopped",
                         elapsed_ms = grace.started.elapsed().as_millis() as u64,
-                        "deferring transient stopped state on first liveness check"
+                        "deferring first observed stopped state during create"
                     );
                     return Ok(());
                 }
@@ -654,118 +654,6 @@ impl CloudSandboxes {
             });
         Some(bootlog::summary(path.as_deref(), &lines))
     }
-}
-
-fn extract_bootstrap_envelope_secrets(user_data: &str) -> Vec<String> {
-    let body = cua_bootstrap::extract_envelope_body_lossy(user_data);
-    if body.is_empty() {
-        return Vec::new();
-    }
-    let mut out = Vec::new();
-    if let Some(digest_line) = body.first()
-        && digest_line.starts_with("sha256:")
-    {
-        out.push((*digest_line).to_string());
-    }
-    let b64_payload: String = body.iter().skip(1).copied().collect();
-    if !b64_payload.is_empty() {
-        out.push(b64_payload.clone());
-        if b64_payload.is_ascii() {
-            let bytes = b64_payload.as_bytes();
-            // Overlapping 16-char windows (step 8) ensure any >= 23-char wrapped or
-            // truncated serial-console line containing the base64 envelope is dropped.
-            const WIN: usize = 16;
-            const STEP: usize = 8;
-            let mut i = 0;
-            while i + WIN <= bytes.len() {
-                out.push(b64_payload[i..i + WIN].to_string());
-                i += STEP;
-            }
-            if bytes.len() >= 10 {
-                out.push(b64_payload[bytes.len() - 10..].to_string());
-            }
-        }
-    }
-    out
-}
-
-fn resolve_caller_env_token(env: &BTreeMap<String, String>) -> Result<Option<String>> {
-    let mut resolved: Option<&str> = None;
-    for (k, v) in env {
-        if !cua_bootstrap::is_env_token_alias(k) {
-            continue;
-        }
-        let trimmed = v.trim();
-        match resolved {
-            None => resolved = Some(trimmed),
-            Some(prev) if prev == trimmed => {}
-            Some(_) => {
-                return Err(Error::InvalidArgument(
-                    "conflicting token environment aliases (CUA_ENV_TOKEN / CUA_SPACESD_TOKEN / CUA_GUESTD_TOKEN)"
-                        .into(),
-                ));
-            }
-        }
-    }
-    Ok(resolved.filter(|s| !s.is_empty()).map(str::to_string))
-}
-
-fn collect_boot_log_secrets(
-    conn: &Connection,
-    join: &crate::relay::Join,
-    desktop_password: Option<&str>,
-    guest_env: &BTreeMap<String, String>,
-    user_data: &str,
-) -> Vec<String> {
-    use base64::Engine as _;
-
-    let mut out = Vec::new();
-    let mut push_secret_and_b64 = |val: &str| {
-        if val.is_empty() {
-            return;
-        }
-        out.push(val.to_string());
-        out.push(base64::engine::general_purpose::STANDARD.encode(val.as_bytes()));
-    };
-    push_secret_and_b64(&join.machine_token);
-    if !join.jwks_json.is_empty() {
-        push_secret_and_b64(&join.jwks_json);
-    }
-    if let Some(pw) = desktop_password {
-        push_secret_and_b64(pw);
-    }
-    for v in guest_env.values() {
-        push_secret_and_b64(v);
-    }
-    if let Some(url) = conn.spacesd_download_url.as_deref() {
-        out.extend(extract_url_secrets(url));
-    }
-    out.extend(extract_bootstrap_envelope_secrets(user_data));
-    out
-}
-
-fn extract_url_secrets(raw_url: &str) -> Vec<String> {
-    let mut out = Vec::new();
-    let no_frag = raw_url.split('#').next().unwrap_or(raw_url);
-    if let Ok(u) = url::Url::parse(no_frag)
-        && (!u.username().is_empty() || u.password().is_some() || u.query().is_some())
-    {
-        out.push(raw_url.to_string());
-        out.push(no_frag.to_string());
-        if !u.username().is_empty() {
-            out.push(u.username().to_string());
-        }
-        if let Some(pw) = u.password() {
-            out.push(pw.to_string());
-        }
-        if let Some(q) = u.query() {
-            out.push(q.to_string());
-            for (_, v) in u.query_pairs() {
-                out.push(v.into_owned());
-            }
-        }
-    }
-    out
 }
 
 /// A state a machine does not come back from on its own.
@@ -1150,7 +1038,12 @@ impl cua_sandbox_core::Provider for CloudSandboxes {
             eff_usd,
             spent,
         )?;
-        let caller_env_token = resolve_caller_env_token(&spec.env)?;
+        let caller_env_token = if family == "windows" {
+            cua_bootstrap::config::resolve_env_token(&spec.env)
+                .map_err(|e| Error::InvalidArgument(e.to_string()))?
+        } else {
+            spec.env.get("CUA_ENV_TOKEN").map(String::as_str)
+        };
         let join_started = tokio::time::Instant::now();
         let (join, static_env_token) = conn_relay
             .prepare_join(
@@ -1159,18 +1052,16 @@ impl cua_sandbox_core::Provider for CloudSandboxes {
                 &machine,
                 &spec.name,
                 self.meta(&conn, &spec.name, &owner),
-                caller_env_token.as_deref(),
+                caller_env_token,
             )
             .await?;
         let prepare_join_ms = join_started.elapsed().as_millis() as u64;
-        let mut guest_env: BTreeMap<String, String> = spec
-            .env
-            .iter()
-            .filter(|(k, _)| !cua_bootstrap::is_env_token_alias(k))
-            .map(|(k, v)| (k.clone(), v.clone()))
-            .collect();
-        if let Some(tok) = static_env_token.as_ref().or(caller_env_token.as_ref()) {
-            guest_env.insert("CUA_ENV_TOKEN".into(), tok.clone());
+        let mut guest_env = spec.env.clone();
+        if family == "windows" {
+            guest_env.retain(|key, _| !cua_bootstrap::is_env_token_alias(key));
+        }
+        if let Some(tok) = static_env_token.as_deref().or(caller_env_token) {
+            guest_env.insert("CUA_ENV_TOKEN".into(), tok.to_owned());
         }
         let mut rec = Resource {
             provider: self.api.name().into(),
@@ -1218,72 +1109,66 @@ impl cua_sandbox_core::Provider for CloudSandboxes {
             rec.extra
                 .insert(detail::RUNTIME.into(), effective_runtime.clone());
         }
+        if provision.windows_bootstrap.is_accelerated() {
+            rec.extra.insert(
+                detail::WINDOWS_BOOTSTRAP.into(),
+                provision.windows_bootstrap.as_str().into(),
+            );
+        }
         provision.tags = rec.tags.clone();
-        match self.api.tier() {
-            Tier::Vm if family == "windows" && provision.windows_bootstrap.is_accelerated() => {
-                let cfg = cua_bootstrap::Config {
-                    version: cua_bootstrap::CONFIG_VERSION,
-                    machine_id: join.machine_id.clone(),
-                    relay_url: join.relay_url.clone(),
-                    machine_token: join.machine_token.clone(),
-                    jwks_json: join.jwks_json.clone(),
-                    policy_json: join.policy_json(),
-                    env: guest_env.clone(),
-                    expires,
-                    provider: self.api.name().to_string(),
-                };
-                match cfg.validate_at(created).and_then(|()| cfg.user_data()) {
-                    Ok(user_data) => provision.user_data = user_data,
-                    Err(e) => {
-                        self.forget_connection_machine(&conn, &machine).await;
-                        return Err(Error::InvalidArgument(format!(
-                            "{}: invalid accelerated Windows bootstrap config: {e}",
-                            self.api.name()
-                        )));
-                    }
+        // The join is live. Any failure before the durable pending record
+        // must release that exact registration or static credential.
+        let prepared = (|| -> Result<()> {
+            match self.api.tier() {
+                Tier::Vm if family == "windows" => {
+                    let boot = WindowsVmBoot {
+                        join: &join,
+                        env: &guest_env,
+                        expires,
+                        ttl_secs,
+                        provider: self.api.name(),
+                        spacesd_download_url: conn.spacesd_download_url.as_deref(),
+                        desktop_user: "Administrator",
+                        desktop_password: desktop_password.as_deref().unwrap_or_default(),
+                    };
+                    provision.user_data = boot.render(provision.windows_bootstrap, created)?;
                 }
-            }
-            Tier::Vm if family == "windows" => {
-                let boot = WindowsVmBoot {
-                    join: &join,
-                    env: &guest_env,
-                    expires,
-                    ttl_secs,
-                    provider: self.api.name(),
-                    spacesd_download_url: conn.spacesd_download_url.as_deref(),
-                    desktop_user: "Administrator",
-                    desktop_password: desktop_password.as_deref().unwrap_or_default(),
-                };
-                provision.user_data = windows_user_data(&boot);
-            }
-            Tier::Vm => {
-                let (net_guard, share_slots) = VmBoot::switches();
-                let boot = VmBoot {
-                    join: &join,
-                    image: &spec.image.pinned_ref,
-                    env: &guest_env,
-                    expires,
-                    ttl_secs,
-                    shm_mb: 2048,
-                    provider: self.api.name(),
-                    net_guard,
-                    share_slots,
-                };
-                provision.user_data =
-                    if matches!(family, "linux" | "linux-slim") && provision.runtime == "native" {
+                Tier::Vm => {
+                    let (net_guard, share_slots) = VmBoot::switches();
+                    let boot = VmBoot {
+                        join: &join,
+                        image: &spec.image.pinned_ref,
+                        env: &guest_env,
+                        expires,
+                        ttl_secs,
+                        shm_mb: 2048,
+                        provider: self.api.name(),
+                        net_guard,
+                        share_slots,
+                    };
+                    provision.user_data = if matches!(family, "linux" | "linux-slim")
+                        && provision.runtime == "native"
+                    {
                         linux_native_cloud_init(&boot, conn.spacesd_download_url.as_deref())
                     } else {
                         cloud_init(&boot)
                     };
+                }
+                Tier::Sandbox => {
+                    let mut env = guest_env.clone();
+                    env.extend(join.guest_env());
+                    provision.env = env;
+                    provision.command = spec.command.clone();
+                }
             }
-            Tier::Sandbox => {
-                let mut env = guest_env.clone();
-                env.extend(join.guest_env());
-                provision.env = env;
-                provision.command = spec.command.clone();
-            }
+            self.store.record(rec.clone()).map_err(Self::io)
+        })();
+        if let Err(e) = prepared {
+            conn_relay
+                .forget_machine(&self.store, self.api.name(), &machine)
+                .await;
+            return Err(e);
         }
-        self.store.record(rec.clone()).map_err(Self::io)?;
         self.store.audit(audit::of_resource(
             "resource_recorded",
             &rec,
@@ -1485,7 +1370,7 @@ impl cua_sandbox_core::Provider for CloudSandboxes {
             };
             // The evidence first: the rollback deletes the machine and its
             // log with it.
-            let owned_secrets = collect_boot_log_secrets(
+            let owned_secrets = bootlog::collect_boot_log_secrets(
                 &conn,
                 &join,
                 desktop_password.as_deref(),

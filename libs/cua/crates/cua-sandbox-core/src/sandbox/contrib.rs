@@ -68,6 +68,37 @@ fn effective_os(o: &CreateOptions) -> &str {
     }
 }
 
+/// Choose the token we will persist before guest_env adds a canonical key.
+/// Windows environment keys are case insensitive, including legacy aliases.
+fn contrib_env_token(o: &CreateOptions, env_to_entrypoint: bool) -> Option<String> {
+    if !env_to_entrypoint {
+        return o.env_token.clone().filter(|t| !t.is_empty());
+    }
+    let windows = effective_os(o).eq_ignore_ascii_case("windows");
+    let supplied = ["CUA_SPACESD_TOKEN", "CUA_ENV_TOKEN", "CUA_GUESTD_TOKEN"]
+        .into_iter()
+        .find_map(|alias| {
+            if windows {
+                o.env
+                    .iter()
+                    .find(|(key, _)| key.eq_ignore_ascii_case(alias))
+                    .map(|(_, value)| value)
+            } else {
+                o.env.get(alias)
+            }
+        })
+        .or(o.env_token.as_ref())
+        .map(|value| {
+            if windows {
+                value.trim()
+            } else {
+                value.as_str()
+            }
+        })
+        .filter(|value| !value.is_empty());
+    Some(supplied.map_or_else(mint_env_token, str::to_owned))
+}
+
 /// Refuses what `caps` cannot run, before any API call.
 fn check_request(
     word: &str,

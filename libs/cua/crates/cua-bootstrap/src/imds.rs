@@ -313,6 +313,9 @@ fn read_http_response<R: Read>(reader: &mut R, max_body: usize) -> Result<HttpRe
         }
         raw.extend_from_slice(&buf[..n]);
         if let Some(pos) = find_header_end(&raw) {
+            if pos > MAX_HEADER_BYTES {
+                return Err(HttpErr::Transient("imds_headers_too_large".into()));
+            }
             header_end = pos;
             break;
         }
@@ -337,6 +340,17 @@ fn read_http_response<R: Read>(reader: &mut R, max_body: usize) -> Result<HttpRe
         .next()
         .and_then(|s| s.parse().ok())
         .ok_or_else(|| HttpErr::Transient("imds_bad_status_code".into()))?;
+
+    // Only a 200 carries a token or UserData. Error pages can be arbitrarily
+    // large or truncated. Their framing must never turn a retryable response
+    // into a sticky rejection of the independent Vminit handoff.
+    if status != 200 {
+        return Ok(HttpResponse {
+            status,
+            body: Vec::new(),
+            body_framed: false,
+        });
+    }
 
     let mut content_length: Option<usize> = None;
     let mut chunked = false;

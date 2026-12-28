@@ -21,6 +21,7 @@ use cua_bootstrap::engine::{
 };
 use cua_bootstrap::imds::{Adapter, AliyunImdsClient};
 use cua_bootstrap::ops::{BootstrapPaths, LiveSpacesdProcess, ProcessIdentity, SpacesdInvocation};
+use cua_bootstrap::platform::{ShutdownError, TtlScheduleStatus};
 use cua_bootstrap::session::{
     ExplorerCandidate, ForegroundDesktopInfo, LocalSessionContract, SessionProbe,
     SessionProbeOutcome, SessionProcessInfo, SetupState, VerifiedSession, WinlogonHint,
@@ -559,8 +560,8 @@ impl SystemOps for EarlyGuestHarness {
         !self.exited_pids.lock().unwrap().contains(&pid)
     }
 
-    fn list_live_spacesd_processes(&self) -> Vec<LiveSpacesdProcess> {
-        self.live_spacesd.lock().unwrap().clone()
+    fn list_live_spacesd_processes(&self) -> std::io::Result<Vec<LiveSpacesdProcess>> {
+        Ok(self.live_spacesd.lock().unwrap().clone())
     }
 
     fn ensure_secure_dir_system_only(&self, path: &Path) -> std::result::Result<(), String> {
@@ -704,16 +705,19 @@ impl SystemOps for EarlyGuestHarness {
         Ok(identity)
     }
 
-    fn schedule_ttl_shutdown(&self, delay_secs: u64) -> std::result::Result<(), String> {
+    fn schedule_ttl_shutdown(
+        &self,
+        delay_secs: u64,
+    ) -> std::result::Result<TtlScheduleStatus, String> {
         self.ttl_shutdown_delays.lock().unwrap().push(delay_secs);
-        Ok(())
+        Ok(TtlScheduleStatus::Scheduled)
     }
 
     fn run_tscon(&self, _session_id: u32) -> std::result::Result<(), String> {
         Ok(())
     }
 
-    fn shutdown_now(&self) -> std::result::Result<(), String> {
+    fn shutdown_now(&self) -> std::result::Result<(), ShutdownError> {
         Ok(())
     }
 }
@@ -847,32 +851,16 @@ pub struct RunInstanceCapture {
     pub deploy_password: Option<String>,
 }
 
-#[derive(Default)]
-struct EarlyRunState {
-    closed: bool,
-    handles: Vec<JoinHandle<()>>,
-    result: Option<EarlyOutcome>,
-    imds_requests: Vec<String>,
-    capture: RunInstanceCapture,
-}
-
 pub struct EarlyGuestSummary {
     pub outcome: EarlyOutcome,
     pub imds_requests: Vec<String>,
     pub capture: RunInstanceCapture,
 }
 
-/// Owns a guest `TempDir` and RAII-guards background `run_early` threads so
-/// every thread is joined before temp files are deleted on success or panic.
-pub struct EarlyGuestRun {
-    fake: Arc<Mutex<FakeAliyun>>,
-    state: Arc<Mutex<EarlyRunState>>,
-    pub guest: Arc<EarlyGuestHarness>,
-    _guest_root: tempfile::TempDir,
-}
+pub type EarlyGuestRun = ScopedGuestRun<EarlyGuestSummary>;
 
 impl EarlyGuestRun {
-    pub fn spawn_on_run_instance(
+    pub fn start_early(
         fake: &Arc<Mutex<FakeAliyun>>,
         desktop: GuestDesktopMode,
         relay_hook: Option<StaticRelayHook>,
@@ -883,71 +871,23 @@ impl EarlyGuestRun {
             desktop,
             relay_hook,
         ));
-        let state = Arc::new(Mutex::new(EarlyRunState::default()));
-        let (guest_bg, state_bg) = (Arc::clone(&guest), Arc::clone(&state));
-
-        fake.lock().unwrap().on_run_instance = Some(Arc::new(move |_id, params| {
+        Self::spawn_on_run_instance(fake, guest_root, guest, |guest, _, params| {
             let ud = params
                 .get("UserData")
                 .and_then(|raw| base64::engine::general_purpose::STANDARD.decode(raw).ok())
                 .and_then(|bytes| String::from_utf8(bytes).ok());
-
-            let mut st = state_bg.lock().unwrap();
-            if st.closed {
-                return;
-            }
-            st.capture = RunInstanceCapture {
+            let capture = RunInstanceCapture {
                 http_endpoint: params.get("HttpEndpoint").cloned(),
                 http_tokens: params.get("HttpTokens").cloned(),
                 deploy_password: params.get("Password").cloned(),
             };
-            let (guest_inner, state_inner) = (Arc::clone(&guest_bg), Arc::clone(&state_bg));
-            st.handles.push(std::thread::spawn(move || {
-                let (out, reqs) = run_early_over_imds(guest_inner.as_ref(), ud);
-                let mut st = state_inner.lock().unwrap();
-                st.imds_requests = reqs;
-                st.result = Some(out);
-            }));
-        }));
-
-        Self {
-            fake: Arc::clone(fake),
-            state,
-            guest,
-            _guest_root: guest_root,
-        }
-    }
-
-    pub fn join(&self) -> EarlyGuestSummary {
-        let handles = std::mem::take(&mut self.state.lock().unwrap().handles);
-        for handle in handles {
-            handle.join().expect("early guest thread panicked");
-        }
-        let mut st = self.state.lock().unwrap();
-        EarlyGuestSummary {
-            outcome: st
-                .result
-                .take()
-                .expect("early guest thread must record an outcome"),
-            imds_requests: st.imds_requests.clone(),
-            capture: st.capture.clone(),
-        }
-    }
-}
-
-impl Drop for EarlyGuestRun {
-    fn drop(&mut self) {
-        if let Ok(mut fake) = self.fake.lock() {
-            fake.on_run_instance = None;
-        }
-        let handles = {
-            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            st.closed = true;
-            std::mem::take(&mut st.handles)
-        };
-        for handle in handles {
-            let _ = handle.join();
-        }
+            let (outcome, imds_requests) = run_early_over_imds(&guest, ud);
+            EarlyGuestSummary {
+                outcome,
+                imds_requests,
+                capture,
+            }
+        })
     }
 }
 
@@ -968,117 +908,5 @@ pub fn assert_no_secrets_in_files(paths: &[&Path], secrets: &[(&str, &str)]) {
 }
 
 #[cfg(test)]
-mod self_tests {
-    use super::*;
-    use std::net::Shutdown;
-
-    fn send_raw(addr: SocketAddr, chunks: &[&[u8]], half_close: bool) -> String {
-        let mut s = TcpStream::connect(addr).unwrap();
-        s.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
-        for (i, chunk) in chunks.iter().enumerate() {
-            if i > 0 {
-                std::thread::sleep(Duration::from_millis(20));
-            }
-            if s.write_all(chunk).is_err() {
-                break;
-            }
-            let _ = s.flush();
-        }
-        if half_close {
-            let _ = s.shutdown(Shutdown::Write);
-        }
-        let mut resp = String::new();
-        let _ = s.read_to_string(&mut resp);
-        resp
-    }
-
-    #[test]
-    fn imds_server_handles_fragmented_headers_and_rejects_incomplete_or_oversized() {
-        let srv = LoopbackImdsServer::start(Some("ok-body".into()));
-        let ok = send_raw(
-            srv.addr(),
-            &[
-                b"PUT /latest/api/token HTTP/1.1\r\n",
-                b"X-aliyun-ecs-metadata-token-ttl-seconds: 60\r\n\r\n",
-            ],
-            false,
-        );
-        assert!(ok.starts_with("HTTP/1.1 200 OK\r\n"));
-        assert!(
-            send_raw(
-                srv.addr(),
-                &[b"GET /latest/user-data HTTP/1.1\r\nHost: 127.0.0.1\r\n"],
-                true,
-            )
-            .starts_with("HTTP/1.1 400 Bad Request\r\n")
-        );
-        let mut oversized = b"GET /latest/user-data HTTP/1.1\r\nX-Pad: ".to_vec();
-        oversized.resize(MAX_HTTP_HEAD_BYTES + 256, b'a');
-        assert!(send_raw(srv.addr(), &[&oversized], false).starts_with("HTTP/1.1 431 "));
-        assert_eq!(srv.requests(), vec!["PUT /latest/api/token HTTP/1.1"]);
-    }
-
-    #[test]
-    fn registered_task_session_drift_is_rejected_by_launch_gate() {
-        let root = tempfile::tempdir().unwrap();
-        let ud = sample_static_config(
-            "cloud-session-drift1",
-            "http://127.0.0.1:9",
-            "static-drift-check-tok",
-            "env-drift-check-tok",
-        )
-        .user_data()
-        .unwrap();
-        let stager = EarlyGuestHarness::new(
-            root.path(),
-            GuestDesktopMode::NonDefaultInputDesktopInSession1,
-            None,
-        );
-        assert!(run_early_over_imds(&stager, Some(ud)).0.is_err());
-
-        for (session_id, username, user_sid, want_err) in [
-            (2, "sandbox", GUEST_SANDBOX_SID, "launch_session_mismatch"),
-            (
-                1,
-                "Administrator",
-                GUEST_ADMIN_SID,
-                "launch_owner_sid_mismatch",
-            ),
-        ] {
-            let launcher = EarlyGuestHarness::new(root.path(), GuestDesktopMode::Ready, None);
-            let drifted = VerifiedSession {
-                session_id,
-                username: username.into(),
-                domain: GUEST_COMPUTER_NAME.into(),
-                user_sid: user_sid.into(),
-                explorer_pid: 2100,
-            };
-            launcher
-                .register_tasks(&launcher.paths, &drifted, 1)
-                .unwrap();
-            launcher.start_spacesd_task().unwrap();
-            assert_eq!(launcher.spawn_count.load(Ordering::Relaxed), 0);
-            assert!(
-                launcher
-                    .launcher_errors
-                    .lock()
-                    .unwrap()
-                    .iter()
-                    .any(|e| e.contains(want_err))
-            );
-        }
-
-        let launcher = EarlyGuestHarness::new(root.path(), GuestDesktopMode::Ready, None);
-        let mismatched = VerifiedSession {
-            session_id: 1,
-            username: "Administrator".into(),
-            domain: GUEST_COMPUTER_NAME.into(),
-            user_sid: GUEST_SANDBOX_SID.into(),
-            explorer_pid: 2100,
-        };
-        assert_eq!(
-            launcher.register_tasks(&launcher.paths, &mismatched, 1),
-            Err("task_principal_account_sid_mismatch".into())
-        );
-    }
-}
+#[path = "early_guest_tests.rs"]
+mod self_tests;

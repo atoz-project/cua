@@ -21,7 +21,7 @@ interval. Client and guest UTC timestamps may differ due to clock skew.
 | `provision` | Duration of the cloud provision call, including network work, launch attempts, and the follow-up metadata request. |
 | `static_relay_wait_start` | Start of the authenticated readiness check and its time budget. |
 | `static_relay_first_observed_success`, `static_relay_wait_end` | First successful authenticated `GetCapabilities` or failed wait. Includes elapsed time, probe attempts, cloud liveness checks and outcome. Polling can observe success after the guest joins. |
-| `create_complete` | Provider total on success or after rollback. `wait_online_ms` is present when provisioning succeeded. `rollback_ms` includes evidence collection on readiness failure. |
+| `create_complete` | Provider total on success or after rollback. `wait_online_ms` is present when provisioning succeeded. `rollback_ms` starts after evidence collection on readiness failure. |
 
 A provider launch can fail during validation before it reaches these stages.
 Avoid adding nested durations together. For example, the ECS request time
@@ -47,13 +47,18 @@ Static Relay creation and resume share the same retry policy. Failed probes
 that take less than one second wait one second before retry. Slower failures
 wait two seconds. The cloud state check runs on the first failure and then at
 least eight seconds after the previous check finishes. It can overlap the
-retry delay. When creating a Windows VM on Aliyun with Static Relay, the first
-cloud check can see a temporary `stopped` state before the instance starts.
-This logs `alive_deferred` and continues probing for an authenticated reply.
-A later `stopped` result still fails the wait. Resume and Account Relay do
-not use this exception. Account Relay keeps its own polling schedule.
+retry delay. During Aliyun Windows creation, both Static and Account Relay
+defer the first observed `stopped` state, even after earlier checks returned
+other states. This logs `alive_deferred` and continues probing. A second
+observation fails the wait. Resume has no such grace period. Account Relay
+keeps its own polling schedule.
 
 ## Accelerated ECS bootstrap (`ecs-v1`)
+
+Use a standard Windows image if you need suspend and resume. Accelerated
+instances consume a single handoff on first boot. Stopping one would leave
+the handoff on disk without its running process, so Cua refuses to suspend
+it or restart it after an external stop. Delete it and create a new instance.
 
 An explicitly requested private (`ImageOwnerAlias=self`) Windows image tagged
 with `cr-cua-bootstrap=ecs-v1`, `cr-status=accepted`, and

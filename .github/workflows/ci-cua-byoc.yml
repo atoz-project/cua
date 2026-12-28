@@ -17,7 +17,7 @@ on:
       - "libs/cua/crates/cua-daemon-core/**"
       - "libs/cua/crates/cua-spaces/src/cloud.rs"
       - "libs/cua/crates/cua-contrib/modal-helper/**"
-      - "tests/e2e/aliyun-ecs-byoc/desktop_probe.py"
+      - "tests/e2e/aliyun-ecs-byoc/desktop_*.py"
       - "tests/e2e/aliyun-ecs-byoc/test_desktop_probe.py"
       - ".github/workflows/ci-cua-byoc.yml"
   push:
@@ -30,7 +30,7 @@ on:
       - "libs/cua/crates/cua-daemon-core/**"
       - "libs/cua/crates/cua-spaces/src/cloud.rs"
       - "libs/cua/crates/cua-contrib/modal-helper/**"
-      - "tests/e2e/aliyun-ecs-byoc/desktop_probe.py"
+      - "tests/e2e/aliyun-ecs-byoc/desktop_*.py"
       - "tests/e2e/aliyun-ecs-byoc/test_desktop_probe.py"
       - ".github/workflows/ci-cua-byoc.yml"
   workflow_dispatch:

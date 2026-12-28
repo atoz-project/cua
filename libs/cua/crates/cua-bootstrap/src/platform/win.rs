@@ -22,8 +22,12 @@
 //! - Native `tscon.exe`, `shutdown.exe`, and narrowed local `InitiateShutdownW`
 //!   (`SHUTDOWN_GRACE_OVERRIDE` + 0s grace) execution
 
+mod filesystem;
+mod process;
+mod shutdown;
+
 use std::collections::BTreeSet;
-use std::ffi::{OsStr, OsString, c_void};
+use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::os::windows::io::AsRawHandle;
@@ -33,80 +37,33 @@ use std::process::{Command, Stdio};
 use std::ptr::{null, null_mut};
 use std::time::Duration;
 
-use windows_sys::Win32::Foundation::{
-    CloseHandle, ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS, ERROR_INSUFFICIENT_BUFFER,
-    ERROR_NOT_ALL_ASSIGNED, ERROR_PRIVILEGE_NOT_HELD, ERROR_SHUTDOWN_IN_PROGRESS,
-    ERROR_SHUTDOWN_IS_SCHEDULED, ERROR_SUCCESS, FILETIME, GetLastError, HANDLE,
-    INVALID_HANDLE_VALUE, LUID, LocalFree, STILL_ACTIVE, SetLastError,
-};
-use windows_sys::Win32::Security::Authorization::{
-    ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW, GetSecurityInfo,
-    SDDL_REVISION_1, SE_FILE_OBJECT, SetSecurityInfo,
-};
-use windows_sys::Win32::Security::{
-    ACL, AdjustTokenPrivileges, DACL_SECURITY_INFORMATION, GetSecurityDescriptorDacl,
-    GetTokenInformation, IsTokenRestricted, LUID_AND_ATTRIBUTES, LookupAccountNameW,
-    LookupAccountSidW, LookupPrivilegeValueW, OWNER_SECURITY_INFORMATION,
-    PROTECTED_DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID, SE_PRIVILEGE_ENABLED,
-    SE_SHUTDOWN_NAME, SECURITY_ATTRIBUTES, SID_AND_ATTRIBUTES, SID_NAME_USE, SidTypeUser,
-    TOKEN_ADJUST_PRIVILEGES, TOKEN_ELEVATION_TYPE, TOKEN_GROUPS, TOKEN_LINKED_TOKEN,
-    TOKEN_PRIVILEGES, TOKEN_QUERY, TOKEN_USER, TokenElevationType, TokenElevationTypeLimited,
-    TokenGroups, TokenLinkedToken, TokenUser,
-};
-use windows_sys::Win32::Storage::FileSystem::{
-    BY_HANDLE_FILE_INFORMATION, CreateDirectoryW, CreateFileW, FILE_ATTRIBUTE_REPARSE_POINT,
-    FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_DELETE, FILE_SHARE_READ,
-    FILE_SHARE_WRITE, GetFileInformationByHandle, OPEN_EXISTING, READ_CONTROL, WRITE_DAC,
-};
-use windows_sys::Win32::Storage::Packaging::Appx::GetPackageFullName;
-use windows_sys::Win32::System::Diagnostics::ToolHelp::{
-    CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS,
-};
+use windows_sys::Win32::Foundation::{CloseHandle, ERROR_SUCCESS, HANDLE, STILL_ACTIVE};
+use windows_sys::Win32::Security::{LookupAccountNameW, SID_NAME_USE, SidTypeUser, TOKEN_QUERY};
 use windows_sys::Win32::System::Registry::{
     HKEY, HKEY_LOCAL_MACHINE, HKEY_USERS, KEY_READ, KEY_SET_VALUE, REG_DWORD, REG_SZ, RegCloseKey,
     RegCreateKeyExW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW,
 };
 use windows_sys::Win32::System::RemoteDesktop::{
-    ProcessIdToSessionId, WTS_CURRENT_SERVER_HANDLE, WTS_SESSION_INFOW, WTSDomainName,
-    WTSEnumerateSessionsW, WTSFreeMemory, WTSQuerySessionInformationW, WTSUserName,
-};
-use windows_sys::Win32::System::Shutdown::{
-    InitiateShutdownW, SHTDN_REASON_FLAG_PLANNED, SHTDN_REASON_MAJOR_APPLICATION,
-    SHTDN_REASON_MINOR_OTHER, SHUTDOWN_FORCE_OTHERS, SHUTDOWN_FORCE_SELF, SHUTDOWN_GRACE_OVERRIDE,
-    SHUTDOWN_HYBRID, SHUTDOWN_POWEROFF, SHUTDOWN_RESTART, SHUTDOWN_RESTART_BOOTOPTIONS,
-    SHUTDOWN_RESTARTAPPS, SHUTDOWN_SOFT_REBOOT,
-};
-use windows_sys::Win32::System::StationsAndDesktops::{
-    CloseDesktop, DESKTOP_READOBJECTS, GetUserObjectInformationW, OpenInputDesktop, UOI_NAME,
+    WTS_CURRENT_SERVER_HANDLE, WTS_SESSION_INFOW, WTSDomainName, WTSEnumerateSessionsW,
+    WTSFreeMemory, WTSQuerySessionInformationW, WTSUserName,
 };
 use windows_sys::Win32::System::Threading::{
-    GetCurrentProcess, GetCurrentProcessId, GetExitCodeProcess, GetProcessTimes, OpenProcess,
-    OpenProcessToken, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
-    QueryFullProcessImageNameW,
+    GetCurrentProcess, GetCurrentProcessId, GetExitCodeProcess, OpenProcess, OpenProcessToken,
+    PROCESS_QUERY_LIMITED_INFORMATION,
 };
 use windows_sys::Win32::System::WindowsProgramming::GetComputerNameW;
-use windows_sys::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
 
 use crate::engine::SystemOps;
 use crate::ops::{BootstrapPaths, LiveSpacesdProcess, ProcessIdentity, SpacesdInvocation};
 use crate::platform::{
-    TtlScheduleStatus, WIN_ERROR_ACCESS_DENIED, WIN_ERROR_NOT_ALL_ASSIGNED,
-    WIN_ERROR_PRIVILEGE_NOT_HELD, WIN_ERROR_SHUTDOWN_IN_PROGRESS, WIN_ERROR_SHUTDOWN_IS_SCHEDULED,
-    WIN_SHTDN_REASON_FLAG_PLANNED, WIN_SHTDN_REASON_MAJOR_APPLICATION,
-    WIN_SHTDN_REASON_MINOR_OTHER, WIN_SHUTDOWN_FORCE_OTHERS, WIN_SHUTDOWN_FORCE_SELF,
-    WIN_SHUTDOWN_GRACE_OVERRIDE, WIN_SHUTDOWN_HYBRID, WIN_SHUTDOWN_POWEROFF, WIN_SHUTDOWN_RESTART,
-    WIN_SHUTDOWN_RESTART_BOOTOPTIONS, WIN_SHUTDOWN_RESTARTAPPS, WIN_SHUTDOWN_SOFT_REBOOT,
-    WIN_STATUS_BUFFER_TOO_SMALL, WIN_STATUS_INFO_LENGTH_MISMATCH, WIN_TTL_SHUTDOWN_MESSAGE,
-    WinCmdlineQuery, WinLocalShutdownApi, WinPrivilegeEnableError, WinSessionLookup,
-    WinSpacesdProbe, classify_win_cmdline_error_status, classify_win_pid_query_failure,
+    ShutdownError, TtlScheduleStatus, WIN_TTL_SHUTDOWN_MESSAGE, WinSessionLookup,
     classify_win_schedule_ttl_exit, classify_win_session_lookup, classify_win_shutdown_now_exit,
-    classify_win_spacesd_probe, execute_win_grace_override_shutdown, format_win_boot_identifier,
+    execute_win_grace_override_shutdown,
 };
 use crate::session::{
-    EXPECTED_SESSION_ACCOUNT, ExplorerCandidate, ForegroundDesktopInfo, LOCAL_ADMIN_SID,
-    LocalSessionContract, SessionProbe, SessionProbeOutcome, SessionProcessInfo, SetupState,
-    VerifiedSession, WinlogonHint, WtsSessionInfo, WtsSessionState, is_setup_check_exe,
-    is_valid_local_sandbox_sid, select_interactive_session,
+    EXPECTED_SESSION_ACCOUNT, ForegroundDesktopInfo, LocalSessionContract, SessionProbe,
+    SessionProbeOutcome, SetupState, VerifiedSession, WinlogonHint, WtsSessionInfo,
+    WtsSessionState, is_valid_local_sandbox_sid, select_interactive_session,
 };
 use crate::state::write_bytes_atomic;
 use crate::tasks::{
@@ -114,73 +71,20 @@ use crate::tasks::{
     format_utc_iso8601, spacesd_task_xml, tscon_recover_task_xml,
 };
 
-// Compile-time cross-check ensuring every Win32 constant mirrored in
-// `platform/mod.rs` matches the exact Windows SDK (`windows-sys`) definition.
-const _: () = {
-    assert!(WIN_ERROR_SHUTDOWN_IS_SCHEDULED as u32 == ERROR_SHUTDOWN_IS_SCHEDULED);
-    assert!(WIN_ERROR_SHUTDOWN_IN_PROGRESS == ERROR_SHUTDOWN_IN_PROGRESS);
-    assert!(WIN_ERROR_ACCESS_DENIED == ERROR_ACCESS_DENIED);
-    assert!(WIN_ERROR_PRIVILEGE_NOT_HELD == ERROR_PRIVILEGE_NOT_HELD);
-    assert!(WIN_ERROR_NOT_ALL_ASSIGNED == ERROR_NOT_ALL_ASSIGNED);
-    assert!(WIN_SHUTDOWN_FORCE_OTHERS == SHUTDOWN_FORCE_OTHERS);
-    assert!(WIN_SHUTDOWN_FORCE_SELF == SHUTDOWN_FORCE_SELF);
-    assert!(WIN_SHUTDOWN_RESTART == SHUTDOWN_RESTART);
-    assert!(WIN_SHUTDOWN_POWEROFF == SHUTDOWN_POWEROFF);
-    assert!(WIN_SHUTDOWN_GRACE_OVERRIDE == SHUTDOWN_GRACE_OVERRIDE);
-    assert!(WIN_SHUTDOWN_RESTARTAPPS == SHUTDOWN_RESTARTAPPS);
-    assert!(WIN_SHUTDOWN_HYBRID == SHUTDOWN_HYBRID);
-    assert!(WIN_SHUTDOWN_RESTART_BOOTOPTIONS == SHUTDOWN_RESTART_BOOTOPTIONS);
-    assert!(WIN_SHUTDOWN_SOFT_REBOOT == SHUTDOWN_SOFT_REBOOT);
-    assert!(WIN_SHTDN_REASON_MAJOR_APPLICATION == SHTDN_REASON_MAJOR_APPLICATION);
-    assert!(WIN_SHTDN_REASON_MINOR_OTHER == SHTDN_REASON_MINOR_OTHER);
-    assert!(WIN_SHTDN_REASON_FLAG_PLANNED == SHTDN_REASON_FLAG_PLANNED);
+use filesystem::{ensure_dir_secure_no_reparse, lock_existing_path_by_handle};
+use process::{
+    enumerate_processes, enumerate_session_processes_and_explorers, inspect_live_spacesd_process,
+    process_session_id, query_foreground_window_process, query_full_image_name,
+    query_input_desktop_name, query_process_creation_time, query_token_user_sid_only,
+    sid_to_string,
 };
+use shutdown::{RealWinLocalShutdownApi, query_current_boot_id};
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
-const SE_GROUP_ENABLED: u32 = 0x0000_0004;
-const SE_GROUP_USE_FOR_DENY_ONLY: u32 = 0x0000_0010;
-const PROCESS_BASIC_INFORMATION_CLASS: u32 = 0;
-const PROCESS_COMMAND_LINE_INFORMATION: u32 = 60;
-const SYSTEM_BOOT_ENVIRONMENT_INFORMATION_CLASS: u32 = 90;
 
 /// Protected SDDL granting Full Access ONLY to `SYSTEM` (`SY`) and `Administrators` (`BA`).
 const SDDL_SYSTEM_ADMIN_ONLY: &str = "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)";
-
-#[repr(C)]
-struct ProcessBasicInformation {
-    exit_status: i32,
-    peb_base_address: *mut c_void,
-    affinity_mask: usize,
-    base_priority: i32,
-    unique_process_id: usize,
-    inherited_from_unique_process_id: usize,
-}
-
-#[repr(C)]
-struct UnicodeString {
-    length: u16,
-    maximum_length: u16,
-    buffer: *mut u16,
-}
-
-#[link(name = "ntdll")]
-unsafe extern "system" {
-    fn NtQueryInformationProcess(
-        process_handle: HANDLE,
-        process_information_class: u32,
-        process_information: *mut c_void,
-        process_information_length: u32,
-        return_length: *mut u32,
-    ) -> i32;
-
-    fn NtQuerySystemInformation(
-        system_information_class: u32,
-        system_information: *mut c_void,
-        system_information_length: u32,
-        return_length: *mut u32,
-    ) -> i32;
-}
 
 #[link(name = "kernel32")]
 unsafe extern "system" {
@@ -196,7 +100,9 @@ impl SessionProbe for WindowsPlatform {
         let winlogon = read_winlogon_hint();
         let contract = resolve_local_session_contract();
         let sessions = enumerate_wts_sessions();
-        let (explorers, session_procs) = enumerate_session_processes_and_explorers();
+        let Ok((explorers, session_procs)) = enumerate_session_processes_and_explorers() else {
+            return SessionProbeOutcome::NotReady("process_snapshot_unavailable".into());
+        };
         // Session 0 cannot observe interactive Session 1 foreground windows; only
         // call `probe_foreground_desktop` when already running in Session >= 1.
         let fg = if current_session_id().unwrap_or(0) >= 1 {
@@ -278,10 +184,10 @@ impl SystemOps for WindowsPlatform {
         }
     }
 
-    fn list_live_spacesd_processes(&self) -> Vec<LiveSpacesdProcess> {
+    fn list_live_spacesd_processes(&self) -> std::io::Result<Vec<LiveSpacesdProcess>> {
         let mut found = Vec::new();
         let mut seen_pids = BTreeSet::new();
-        for proc in enumerate_processes() {
+        for proc in enumerate_processes()? {
             if !proc.exe_name.eq_ignore_ascii_case("cua-spacesd.exe") {
                 continue;
             }
@@ -308,7 +214,7 @@ impl SystemOps for WindowsPlatform {
             }
         }
         found.sort_by_key(|p| p.identity.pid);
-        found
+        Ok(found)
     }
 
     fn ensure_secure_dir_system_only(&self, path: &Path) -> Result<(), String> {
@@ -466,11 +372,7 @@ impl SystemOps for WindowsPlatform {
         })
     }
 
-    fn schedule_ttl_shutdown(&self, delay_secs: u64) -> Result<(), String> {
-        self.schedule_ttl_shutdown_checked(delay_secs).map(|_| ())
-    }
-
-    fn schedule_ttl_shutdown_checked(&self, delay_secs: u64) -> Result<TtlScheduleStatus, String> {
+    fn schedule_ttl_shutdown(&self, delay_secs: u64) -> Result<TtlScheduleStatus, String> {
         let shutdown = system32_exe("shutdown.exe");
         let delay_str = delay_secs.to_string();
         let code = run_hidden(
@@ -491,12 +393,13 @@ impl SystemOps for WindowsPlatform {
         }
     }
 
-    fn shutdown_now(&self) -> Result<(), String> {
+    fn shutdown_now(&self) -> Result<(), ShutdownError> {
         let shutdown = system32_exe("shutdown.exe");
         let code = run_hidden(
             &shutdown,
             &["/s", "/t", "0", "/f", "/c", WIN_TTL_SHUTDOWN_MESSAGE],
-        )?;
+        )
+        .map_err(ShutdownError::Failed)?;
         classify_win_shutdown_now_exit(code)
     }
 
@@ -506,165 +409,6 @@ impl SystemOps for WindowsPlatform {
 
     fn current_boot_id(&self) -> Option<String> {
         query_current_boot_id()
-    }
-}
-
-fn query_current_boot_id() -> Option<String> {
-    // `SYSTEM_BOOT_ENVIRONMENT_INFORMATION` begins with the 16-byte kernel
-    // `BootIdentifier` GUID (fresh per boot, immune to NTP wall-clock jumps),
-    // followed by `FIRMWARE_TYPE` and `BootFlags` (32 bytes on x64).
-    let mut buf = vec![0u8; 32];
-    let mut needed: u32 = 0;
-    let status = unsafe {
-        NtQuerySystemInformation(
-            SYSTEM_BOOT_ENVIRONMENT_INFORMATION_CLASS,
-            buf.as_mut_ptr().cast(),
-            buf.len() as u32,
-            &mut needed,
-        )
-    };
-    if status == 0 {
-        return format_win_boot_identifier(&buf);
-    }
-    if (status == WIN_STATUS_INFO_LENGTH_MISMATCH || status == WIN_STATUS_BUFFER_TOO_SMALL)
-        && (16..=4096).contains(&needed)
-    {
-        buf.resize(needed as usize, 0);
-        let status2 = unsafe {
-            NtQuerySystemInformation(
-                SYSTEM_BOOT_ENVIRONMENT_INFORMATION_CLASS,
-                buf.as_mut_ptr().cast(),
-                buf.len() as u32,
-                &mut needed,
-            )
-        };
-        if status2 == 0 {
-            return format_win_boot_identifier(&buf);
-        }
-    }
-    None
-}
-
-struct RealWinLocalShutdownApi;
-
-impl WinLocalShutdownApi for RealWinLocalShutdownApi {
-    type Token = HANDLE;
-    type Luid = LUID;
-    type PrevState = TOKEN_PRIVILEGES;
-
-    fn open_current_process_token(&self) -> Result<Self::Token, u32> {
-        let mut token: HANDLE = null_mut();
-        // SAFETY: `GetCurrentProcess` returns a pseudo-handle; `token` is closed
-        // unconditionally by `close_token`.
-        let ok = unsafe {
-            OpenProcessToken(
-                GetCurrentProcess(),
-                TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY,
-                &mut token,
-            )
-        };
-        if ok == 0 || token.is_null() {
-            Err(unsafe { GetLastError() })
-        } else {
-            Ok(token)
-        }
-    }
-
-    fn lookup_local_shutdown_luid(&self) -> Result<Self::Luid, u32> {
-        let mut luid = LUID {
-            LowPart: 0,
-            HighPart: 0,
-        };
-        // SAFETY: `null()` scopes privilege lookup to the local computer only;
-        // `SE_SHUTDOWN_NAME` is a static NUL-terminated UTF-16 string.
-        let ok = unsafe { LookupPrivilegeValueW(null(), SE_SHUTDOWN_NAME, &mut luid) };
-        if ok == 0 {
-            Err(unsafe { GetLastError() })
-        } else {
-            Ok(luid)
-        }
-    }
-
-    fn enable_privilege(
-        &self,
-        token: &Self::Token,
-        luid: Self::Luid,
-    ) -> Result<Option<Self::PrevState>, WinPrivilegeEnableError> {
-        let new_state = TOKEN_PRIVILEGES {
-            PrivilegeCount: 1,
-            Privileges: [LUID_AND_ATTRIBUTES {
-                Luid: luid,
-                Attributes: SE_PRIVILEGE_ENABLED,
-            }],
-        };
-        let mut prev_state: TOKEN_PRIVILEGES = unsafe { std::mem::zeroed() };
-        let mut prev_len: u32 = 0;
-        // SAFETY: `token` has `TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY`; both
-        // `new_state` and `prev_state` hold 1 `LUID_AND_ATTRIBUTES` entry.
-        let (ok, err) = unsafe {
-            SetLastError(ERROR_SUCCESS);
-            let ok = AdjustTokenPrivileges(
-                *token,
-                0,
-                &new_state,
-                std::mem::size_of::<TOKEN_PRIVILEGES>() as u32,
-                &mut prev_state,
-                &mut prev_len,
-            );
-            let err = GetLastError();
-            (ok, err)
-        };
-        if ok == 0 {
-            return Err(WinPrivilegeEnableError::Win32(err));
-        }
-        if err == ERROR_NOT_ALL_ASSIGNED {
-            return Err(WinPrivilegeEnableError::NotAllAssigned);
-        }
-        if err != ERROR_SUCCESS {
-            return Err(WinPrivilegeEnableError::Win32(err));
-        }
-        match prev_state.PrivilegeCount {
-            0 => Ok(None),
-            1 => Ok(Some(prev_state)),
-            _ => Err(WinPrivilegeEnableError::Win32(ERROR_INSUFFICIENT_BUFFER)),
-        }
-    }
-
-    fn initiate_local_shutdown(
-        &self,
-        message: &str,
-        grace_period_secs: u32,
-        flags: u32,
-        reason: u32,
-    ) -> u32 {
-        let msg_w = to_wide(message);
-        // SAFETY: `null()` restricts shutdown strictly to the local computer
-        // (never an external device); `msg_w` is NUL-terminated UTF-16.
-        // `InitiateShutdownW` returns a Win32 error code directly (`0 == ERROR_SUCCESS`).
-        unsafe { InitiateShutdownW(null(), msg_w.as_ptr(), grace_period_secs, flags, reason) }
-    }
-
-    fn restore_privilege(&self, token: &Self::Token, prev: &Self::PrevState) -> Result<(), u32> {
-        // SAFETY: `prev` holds the single-entry `PreviousState` captured by
-        // `enable_privilege` on this same token handle.
-        let (ok, err) = unsafe {
-            SetLastError(ERROR_SUCCESS);
-            let ok = AdjustTokenPrivileges(*token, 0, prev, 0, null_mut(), null_mut());
-            let err = GetLastError();
-            (ok, err)
-        };
-        if ok == 0 || err != ERROR_SUCCESS {
-            Err(err)
-        } else {
-            Ok(())
-        }
-    }
-
-    fn close_token(&self, token: Self::Token) {
-        // SAFETY: `token` was opened by `OpenProcessToken` and is closed once.
-        unsafe {
-            CloseHandle(token);
-        }
     }
 }
 
@@ -1036,703 +780,5 @@ fn query_wts_string(session_id: u32, info_class: i32) -> String {
         let text = from_wide_ptr(ptr);
         WTSFreeMemory(ptr.cast());
         text
-    }
-}
-
-struct EnumeratedProcess {
-    pid: u32,
-    parent_pid: u32,
-    exe_name: String,
-}
-
-fn enumerate_processes() -> Vec<EnumeratedProcess> {
-    let mut out = Vec::new();
-    unsafe {
-        let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
-        if snap == INVALID_HANDLE_VALUE || snap.is_null() {
-            return out;
-        }
-        let mut entry: PROCESSENTRY32W = std::mem::zeroed();
-        entry.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as u32;
-        if Process32FirstW(snap, &mut entry) != 0 {
-            loop {
-                out.push(EnumeratedProcess {
-                    pid: entry.th32ProcessID,
-                    parent_pid: entry.th32ParentProcessID,
-                    exe_name: from_wide_slice(&entry.szExeFile),
-                });
-                if Process32NextW(snap, &mut entry) == 0 {
-                    break;
-                }
-            }
-        }
-        CloseHandle(snap);
-    }
-    out
-}
-
-fn process_session_id(pid: u32) -> Option<u32> {
-    let mut sid: u32 = 0;
-    let ok = unsafe { ProcessIdToSessionId(pid, &mut sid) };
-    (ok != 0).then_some(sid)
-}
-
-fn enumerate_session_processes_and_explorers() -> (Vec<ExplorerCandidate>, Vec<SessionProcessInfo>)
-{
-    let win_dir = std::env::var_os("SystemRoot")
-        .map(|s| PathBuf::from(s).join("explorer.exe"))
-        .unwrap_or_else(|| PathBuf::from(r"C:\Windows\explorer.exe"));
-    let expected_explorer = win_dir.to_string_lossy().to_ascii_lowercase();
-
-    let mut explorers = Vec::new();
-    let mut procs = Vec::new();
-    for proc in enumerate_processes() {
-        let Some(sid) = process_session_id(proc.pid) else {
-            continue;
-        };
-        if sid < 1 {
-            continue;
-        }
-        if proc.exe_name.eq_ignore_ascii_case("explorer.exe")
-            && let Some(cand) = inspect_explorer_process(proc.pid, sid, &expected_explorer)
-        {
-            explorers.push(cand);
-        }
-        if is_setup_check_exe(&proc.exe_name) {
-            procs.push(inspect_session_process_info(proc.pid, sid, proc.exe_name));
-        }
-    }
-    (explorers, procs)
-}
-
-fn inspect_session_process_info(pid: u32, session_id: u32, exe_name: String) -> SessionProcessInfo {
-    unsafe {
-        let proc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
-        if proc.is_null() {
-            return SessionProcessInfo {
-                pid,
-                session_id,
-                exe_name,
-                image_path: None,
-                package_full_name: None,
-                command_line: None,
-            };
-        }
-        let image_path = query_full_image_name(proc);
-        let package_full_name = query_process_package_full_name(proc);
-        let command_line = query_process_command_line(proc).into_option();
-        CloseHandle(proc);
-        SessionProcessInfo {
-            pid,
-            session_id,
-            exe_name,
-            image_path,
-            package_full_name,
-            command_line,
-        }
-    }
-}
-
-fn query_input_desktop_name() -> Option<String> {
-    unsafe {
-        let hdesk = OpenInputDesktop(0, 0, DESKTOP_READOBJECTS);
-        if hdesk.is_null() {
-            return None;
-        }
-        let mut needed: u32 = 0;
-        GetUserObjectInformationW(hdesk.cast(), UOI_NAME, null_mut(), 0, &mut needed);
-        let name = if needed > 0 {
-            let mut buf = vec![0u16; (needed as usize).div_ceil(2)];
-            if GetUserObjectInformationW(
-                hdesk.cast(),
-                UOI_NAME,
-                buf.as_mut_ptr().cast(),
-                needed,
-                &mut needed,
-            ) != 0
-            {
-                Some(from_wide_slice(&buf))
-            } else {
-                None
-            }
-        } else {
-            None
-        };
-        CloseDesktop(hdesk);
-        name
-    }
-}
-
-fn query_foreground_window_process(session_id: u32) -> Option<SessionProcessInfo> {
-    unsafe {
-        let hwnd = GetForegroundWindow();
-        if hwnd.is_null() {
-            return None;
-        }
-        let mut pid: u32 = 0;
-        GetWindowThreadProcessId(hwnd, &mut pid);
-        if pid == 0 {
-            return None;
-        }
-        let proc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
-        if proc.is_null() {
-            return None;
-        }
-        let image_path = query_full_image_name(proc);
-        let package_full_name = query_process_package_full_name(proc);
-        let command_line = query_process_command_line(proc).into_option();
-        CloseHandle(proc);
-        let exe_name = image_path
-            .as_deref()
-            .and_then(|p| Path::new(p).file_name())
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_default();
-        Some(SessionProcessInfo {
-            pid,
-            session_id,
-            exe_name,
-            image_path,
-            package_full_name,
-            command_line,
-        })
-    }
-}
-
-fn inspect_explorer_process(
-    pid: u32,
-    session_id: u32,
-    expected_explorer_lower: &str,
-) -> Option<ExplorerCandidate> {
-    unsafe {
-        let proc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
-        if proc.is_null() {
-            return None;
-        }
-
-        let Some(path) = query_full_image_name(proc) else {
-            CloseHandle(proc);
-            return None;
-        };
-        if crate::ops::normalize_exe_path(&path)
-            != crate::ops::normalize_exe_path(expected_explorer_lower)
-        {
-            CloseHandle(proc);
-            return None;
-        }
-
-        let mut token: HANDLE = null_mut();
-        if OpenProcessToken(proc, TOKEN_QUERY, &mut token) == 0 || token.is_null() {
-            CloseHandle(proc);
-            return None;
-        }
-
-        let owner = query_token_user(token);
-        let is_local_admin = token_is_local_admin(token);
-
-        CloseHandle(token);
-        CloseHandle(proc);
-
-        let (owner_username, owner_domain, owner_sid) = owner?;
-        Some(ExplorerCandidate {
-            pid,
-            session_id,
-            owner_username,
-            owner_domain,
-            owner_sid,
-            is_local_admin,
-        })
-    }
-}
-
-unsafe fn process_confirmed_exited(proc: HANDLE) -> bool {
-    let mut exit_code: u32 = 0;
-    unsafe { GetExitCodeProcess(proc, &mut exit_code) != 0 && exit_code != STILL_ACTIVE as u32 }
-}
-
-unsafe fn query_process_parent_pid(proc: HANDLE, expected_pid: u32) -> Option<u32> {
-    let mut info: ProcessBasicInformation = unsafe { std::mem::zeroed() };
-    let mut returned: u32 = 0;
-    let status = unsafe {
-        NtQueryInformationProcess(
-            proc,
-            PROCESS_BASIC_INFORMATION_CLASS,
-            (&mut info as *mut ProcessBasicInformation).cast(),
-            std::mem::size_of::<ProcessBasicInformation>() as u32,
-            &mut returned,
-        )
-    };
-    if status != 0 || info.unique_process_id != expected_pid as usize {
-        return None;
-    }
-    let ppid = u32::try_from(info.inherited_from_unique_process_id).ok()?;
-    (ppid != 0).then_some(ppid)
-}
-
-fn inspect_live_spacesd_process(
-    pid: u32,
-    snapshot_parent_pid: Option<u32>,
-    session_id: u32,
-) -> Option<LiveSpacesdProcess> {
-    unsafe {
-        let proc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
-        if proc.is_null() {
-            let err = std::io::Error::last_os_error().raw_os_error().unwrap_or(0) as u32;
-            return classify_win_pid_query_failure(pid, session_id, err);
-        }
-        // Skip already-terminated processes whose handle is still open in a parent
-        // (e.g., an exited encoder-probe child before try_wait() reaps it).
-        if process_confirmed_exited(proc) {
-            CloseHandle(proc);
-            return None;
-        }
-        // Cross-check parent PID directly from the opened process handle against
-        // the ToolHelp32 snapshot so PID recycling between snapshot and OpenProcess
-        // cannot spoof parent provenance.
-        let handle_parent_pid = query_process_parent_pid(proc, pid);
-        let exe_path = query_full_image_name(proc);
-        let creation_time_100ns = query_process_creation_time(proc);
-        let cmdline = query_process_command_line(proc);
-        let mut token: HANDLE = null_mut();
-        let owner_sid = if OpenProcessToken(proc, TOKEN_QUERY, &mut token) != 0 && !token.is_null()
-        {
-            let sid = query_token_user_sid_only(token);
-            CloseHandle(token);
-            sid
-        } else {
-            None
-        };
-        // Re-check after reading PEB/cmdline so a process torn down mid-inspection
-        // is not reported as a live process with missing command-line metadata.
-        let confirmed_exited = process_confirmed_exited(proc);
-        CloseHandle(proc);
-
-        classify_win_spacesd_probe(WinSpacesdProbe {
-            pid,
-            session_id,
-            snapshot_parent_pid,
-            handle_parent_pid,
-            confirmed_exited,
-            exe_path,
-            creation_time_100ns,
-            owner_sid,
-            cmdline,
-        })
-    }
-}
-
-unsafe fn query_process_creation_time(proc: HANDLE) -> Option<u64> {
-    let mut create: FILETIME = unsafe { std::mem::zeroed() };
-    let mut exit: FILETIME = unsafe { std::mem::zeroed() };
-    let mut kernel: FILETIME = unsafe { std::mem::zeroed() };
-    let mut user: FILETIME = unsafe { std::mem::zeroed() };
-    let ok = unsafe { GetProcessTimes(proc, &mut create, &mut exit, &mut kernel, &mut user) };
-    if ok == 0 {
-        return None;
-    }
-    Some((u64::from(create.dwHighDateTime) << 32) | u64::from(create.dwLowDateTime))
-}
-
-unsafe fn query_process_package_full_name(proc: HANDLE) -> Option<String> {
-    let mut len: u32 = 0;
-    let rc = unsafe { GetPackageFullName(proc, &mut len, null_mut()) };
-    if rc != ERROR_INSUFFICIENT_BUFFER || len == 0 {
-        return None;
-    }
-    let mut buf = vec![0u16; len as usize];
-    let rc2 = unsafe { GetPackageFullName(proc, &mut len, buf.as_mut_ptr()) };
-    if rc2 != ERROR_SUCCESS {
-        return None;
-    }
-    Some(from_wide_slice(&buf))
-}
-
-unsafe fn query_process_command_line(proc: HANDLE) -> WinCmdlineQuery {
-    let mut needed: u32 = 0;
-    let status = unsafe {
-        NtQueryInformationProcess(
-            proc,
-            PROCESS_COMMAND_LINE_INFORMATION,
-            null_mut(),
-            0,
-            &mut needed,
-        )
-    };
-    if status != WIN_STATUS_BUFFER_TOO_SMALL && status != WIN_STATUS_INFO_LENGTH_MISMATCH {
-        return classify_win_cmdline_error_status(status);
-    }
-    if needed < std::mem::size_of::<UnicodeString>() as u32 || needed > 128 * 1024 {
-        return WinCmdlineQuery::Unavailable;
-    }
-    let mut buf = vec![0u8; needed as usize];
-    let status2 = unsafe {
-        NtQueryInformationProcess(
-            proc,
-            PROCESS_COMMAND_LINE_INFORMATION,
-            buf.as_mut_ptr().cast(),
-            needed,
-            &mut needed,
-        )
-    };
-    if status2 != 0 {
-        return classify_win_cmdline_error_status(status2);
-    }
-    let us = unsafe { &*(buf.as_ptr().cast::<UnicodeString>()) };
-    if us.buffer.is_null() || us.length == 0 {
-        return WinCmdlineQuery::Unavailable;
-    }
-    let unit_count = (us.length as usize) / 2;
-    let slice = unsafe { std::slice::from_raw_parts(us.buffer, unit_count) };
-    WinCmdlineQuery::Available(OsString::from_wide(slice).to_string_lossy().into_owned())
-}
-
-unsafe fn query_full_image_name(proc: HANDLE) -> Option<String> {
-    let mut buf = vec![0u16; 1024];
-    let mut len = buf.len() as u32;
-    let ok =
-        unsafe { QueryFullProcessImageNameW(proc, PROCESS_NAME_WIN32, buf.as_mut_ptr(), &mut len) };
-    (ok != 0 && len > 0).then(|| {
-        OsString::from_wide(&buf[..len as usize])
-            .to_string_lossy()
-            .into_owned()
-    })
-}
-
-unsafe fn sid_to_string(sid: PSID) -> Option<String> {
-    if sid.is_null() {
-        return None;
-    }
-    let mut str_ptr: *mut u16 = null_mut();
-    let ok = unsafe { ConvertSidToStringSidW(sid, &mut str_ptr) };
-    if ok == 0 || str_ptr.is_null() {
-        return None;
-    }
-    let s = unsafe { from_wide_ptr(str_ptr) };
-    unsafe { LocalFree(str_ptr.cast()) };
-    Some(s)
-}
-
-unsafe fn lookup_account_sid(sid: PSID) -> Option<(String, String)> {
-    let mut name_len: u32 = 0;
-    let mut dom_len: u32 = 0;
-    let mut use_kind: SID_NAME_USE = 0;
-    unsafe {
-        LookupAccountSidW(
-            null(),
-            sid,
-            null_mut(),
-            &mut name_len,
-            null_mut(),
-            &mut dom_len,
-            &mut use_kind,
-        );
-    }
-    if name_len == 0 {
-        return None;
-    }
-    let mut name_buf = vec![0u16; name_len as usize];
-    let mut dom_buf = vec![0u16; dom_len.max(1) as usize];
-    let ok = unsafe {
-        LookupAccountSidW(
-            null(),
-            sid,
-            name_buf.as_mut_ptr(),
-            &mut name_len,
-            dom_buf.as_mut_ptr(),
-            &mut dom_len,
-            &mut use_kind,
-        )
-    };
-    if ok == 0 {
-        return None;
-    }
-    Some((from_wide_slice(&name_buf), from_wide_slice(&dom_buf)))
-}
-
-unsafe fn query_token_user_sid_only(token: HANDLE) -> Option<String> {
-    let mut needed: u32 = 0;
-    unsafe { GetTokenInformation(token, TokenUser, null_mut(), 0, &mut needed) };
-    if needed == 0 {
-        return None;
-    }
-    let mut buf = vec![0u8; needed as usize];
-    let ok = unsafe {
-        GetTokenInformation(
-            token,
-            TokenUser,
-            buf.as_mut_ptr().cast(),
-            needed,
-            &mut needed,
-        )
-    };
-    if ok == 0 {
-        return None;
-    }
-    let user = unsafe { &*(buf.as_ptr().cast::<TOKEN_USER>()) };
-    unsafe { sid_to_string(user.User.Sid) }
-}
-
-unsafe fn query_token_user(token: HANDLE) -> Option<(String, String, String)> {
-    let mut needed: u32 = 0;
-    unsafe { GetTokenInformation(token, TokenUser, null_mut(), 0, &mut needed) };
-    if needed == 0 {
-        return None;
-    }
-    let mut buf = vec![0u8; needed as usize];
-    let ok = unsafe {
-        GetTokenInformation(
-            token,
-            TokenUser,
-            buf.as_mut_ptr().cast(),
-            needed,
-            &mut needed,
-        )
-    };
-    if ok == 0 {
-        return None;
-    }
-    let user = unsafe { &*(buf.as_ptr().cast::<TOKEN_USER>()) };
-    let sid_str = unsafe { sid_to_string(user.User.Sid) }?;
-    let (name, domain) = unsafe { lookup_account_sid(user.User.Sid) }?;
-    Some((name, domain, sid_str))
-}
-
-unsafe fn token_is_local_admin(token: HANDLE) -> bool {
-    if unsafe { IsTokenRestricted(token) } != 0 {
-        return false;
-    }
-    // 1. Direct enabled BUILTIN\Administrators membership (elevated or UAC-disabled token).
-    if unsafe { token_has_group_sid_with_mask(token, LOCAL_ADMIN_SID, SE_GROUP_ENABLED) } {
-        return true;
-    }
-    // 2. UAC split token (e.g., standard medium-integrity explorer.exe): verify
-    // TokenElevationTypeLimited and inspect TokenLinkedToken for enabled admin SID.
-    let mut elev_type: TOKEN_ELEVATION_TYPE = 0;
-    let mut needed: u32 = 0;
-    let ok = unsafe {
-        GetTokenInformation(
-            token,
-            TokenElevationType,
-            (&mut elev_type as *mut TOKEN_ELEVATION_TYPE).cast(),
-            std::mem::size_of::<TOKEN_ELEVATION_TYPE>() as u32,
-            &mut needed,
-        )
-    };
-    if ok == 0 || elev_type != TokenElevationTypeLimited {
-        return false;
-    }
-    let mut linked: TOKEN_LINKED_TOKEN = unsafe { std::mem::zeroed() };
-    let mut linked_needed: u32 = 0;
-    let linked_ok = unsafe {
-        GetTokenInformation(
-            token,
-            TokenLinkedToken,
-            (&mut linked as *mut TOKEN_LINKED_TOKEN).cast(),
-            std::mem::size_of::<TOKEN_LINKED_TOKEN>() as u32,
-            &mut linked_needed,
-        )
-    };
-    if linked_ok != 0 && !linked.LinkedToken.is_null() {
-        let is_admin = unsafe {
-            IsTokenRestricted(linked.LinkedToken) == 0
-                && token_has_group_sid_with_mask(
-                    linked.LinkedToken,
-                    LOCAL_ADMIN_SID,
-                    SE_GROUP_ENABLED,
-                )
-        };
-        unsafe { CloseHandle(linked.LinkedToken) };
-        return is_admin;
-    }
-    // Without SeTcbPrivilege (e.g. non-SYSTEM probe), a non-restricted Limited
-    // UAC split token carries S-1-5-32-544 with SE_GROUP_USE_FOR_DENY_ONLY.
-    let err = std::io::Error::last_os_error().raw_os_error().unwrap_or(0) as u32;
-    if err == ERROR_ACCESS_DENIED || err == ERROR_PRIVILEGE_NOT_HELD {
-        return unsafe {
-            token_has_group_sid_with_mask(token, LOCAL_ADMIN_SID, SE_GROUP_USE_FOR_DENY_ONLY)
-        };
-    }
-    false
-}
-
-unsafe fn token_has_group_sid_with_mask(token: HANDLE, target_sid: &str, attr_mask: u32) -> bool {
-    let mut needed: u32 = 0;
-    unsafe { GetTokenInformation(token, TokenGroups, null_mut(), 0, &mut needed) };
-    if needed == 0 {
-        return false;
-    }
-    let mut buf = vec![0u8; needed as usize];
-    let ok = unsafe {
-        GetTokenInformation(
-            token,
-            TokenGroups,
-            buf.as_mut_ptr().cast(),
-            needed,
-            &mut needed,
-        )
-    };
-    if ok == 0 {
-        return false;
-    }
-    let groups = unsafe { &*(buf.as_ptr().cast::<TOKEN_GROUPS>()) };
-    let count = groups.GroupCount as usize;
-    let first: *const SID_AND_ATTRIBUTES = groups.Groups.as_ptr();
-    for i in 0..count {
-        let entry = unsafe { &*first.add(i) };
-        if (entry.Attributes & attr_mask) == 0 {
-            continue;
-        }
-        if let Some(sid) = unsafe { sid_to_string(entry.Sid) }
-            && sid.eq_ignore_ascii_case(target_sid)
-        {
-            return true;
-        }
-    }
-    false
-}
-
-/// Atomically creates `dir` with a protected SDDL `SECURITY_ATTRIBUTES` (zero
-/// world-readable window!), or when it already exists opens it with
-/// `FILE_FLAG_OPEN_REPARSE_POINT`, rejects NTFS junctions/symlinks, verifies
-/// ownership is `SYSTEM` (`S-1-5-18`) or `Administrators` (`S-1-5-32-544`),
-/// and sets the protected DACL directly by handle (`SetSecurityInfo`).
-fn ensure_dir_secure_no_reparse(dir: &Path, sddl: &str) -> Result<(), String> {
-    let sddl_w = to_wide(sddl);
-    let path_w: Vec<u16> = dir.as_os_str().encode_wide().chain(Some(0)).collect();
-    let mut sd: PSECURITY_DESCRIPTOR = null_mut();
-    unsafe {
-        if ConvertStringSecurityDescriptorToSecurityDescriptorW(
-            sddl_w.as_ptr(),
-            SDDL_REVISION_1,
-            &mut sd,
-            null_mut(),
-        ) == 0
-            || sd.is_null()
-        {
-            return Err("convert_sddl_failed".into());
-        }
-
-        let sa = SECURITY_ATTRIBUTES {
-            nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
-            lpSecurityDescriptor: sd,
-            bInheritHandle: 0,
-        };
-        let created = CreateDirectoryW(path_w.as_ptr(), &sa);
-        let create_err = std::io::Error::last_os_error().raw_os_error().unwrap_or(0) as u32;
-        LocalFree(sd.cast());
-
-        if created == 0 && create_err != ERROR_ALREADY_EXISTS {
-            return Err(format!("create_secure_dir_failed_{create_err}"));
-        }
-    }
-    // Always open handle with OPEN_REPARSE_POINT, verify not a junction, verify
-    // trusted owner, and apply protected DACL by handle!
-    lock_existing_path_by_handle(dir, sddl)
-}
-
-fn lock_existing_path_by_handle(path: &Path, sddl: &str) -> Result<(), String> {
-    let sddl_w = to_wide(sddl);
-    let path_w: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
-    unsafe {
-        let handle = CreateFileW(
-            path_w.as_ptr(),
-            READ_CONTROL | WRITE_DAC,
-            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-            null(),
-            OPEN_EXISTING,
-            FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
-            null_mut(),
-        );
-        if handle == INVALID_HANDLE_VALUE || handle.is_null() {
-            return Err("open_handle_for_acl_failed".into());
-        }
-
-        // Refuse junctions / symlinks / reparse points!
-        let mut info: BY_HANDLE_FILE_INFORMATION = std::mem::zeroed();
-        if GetFileInformationByHandle(handle, &mut info) == 0 {
-            CloseHandle(handle);
-            return Err("get_file_info_failed".into());
-        }
-        if (info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
-            CloseHandle(handle);
-            return Err("reparse_point_refused".into());
-        }
-
-        // Verify owner is SYSTEM (`S-1-5-18`) or BUILTIN\Administrators (`S-1-5-32-544`),
-        // preventing unprivileged pre-creation attacks under C:\ProgramData.
-        let mut owner_sid: PSID = null_mut();
-        let mut owner_sd: PSECURITY_DESCRIPTOR = null_mut();
-        let owner_rc = GetSecurityInfo(
-            handle,
-            SE_FILE_OBJECT,
-            OWNER_SECURITY_INFORMATION,
-            &mut owner_sid,
-            null_mut(),
-            null_mut(),
-            null_mut(),
-            &mut owner_sd,
-        );
-        if owner_rc != ERROR_SUCCESS || owner_sid.is_null() {
-            if !owner_sd.is_null() {
-                LocalFree(owner_sd.cast());
-            }
-            CloseHandle(handle);
-            return Err(format!("get_owner_failed_{owner_rc}"));
-        }
-        let owner_str = sid_to_string(owner_sid);
-        if !owner_sd.is_null() {
-            LocalFree(owner_sd.cast());
-        }
-        let trusted_owner = owner_str.as_deref().is_some_and(|s| {
-            s == "S-1-5-18"
-                || s == LOCAL_ADMIN_SID
-                || (s.starts_with("S-1-5-21-") && s.ends_with("-500"))
-        });
-        if !trusted_owner {
-            CloseHandle(handle);
-            return Err("untrusted_path_owner_refused".into());
-        }
-
-        let mut sd: PSECURITY_DESCRIPTOR = null_mut();
-        if ConvertStringSecurityDescriptorToSecurityDescriptorW(
-            sddl_w.as_ptr(),
-            SDDL_REVISION_1,
-            &mut sd,
-            null_mut(),
-        ) == 0
-            || sd.is_null()
-        {
-            CloseHandle(handle);
-            return Err("convert_sddl_failed".into());
-        }
-
-        let mut dacl_present: i32 = 0;
-        let mut p_dacl: *mut ACL = null_mut();
-        let mut dacl_defaulted: i32 = 0;
-        if GetSecurityDescriptorDacl(sd, &mut dacl_present, &mut p_dacl, &mut dacl_defaulted) == 0
-            || dacl_present == 0
-            || p_dacl.is_null()
-        {
-            LocalFree(sd.cast());
-            CloseHandle(handle);
-            return Err("extract_dacl_failed".into());
-        }
-
-        let set_rc = SetSecurityInfo(
-            handle,
-            SE_FILE_OBJECT,
-            DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
-            null_mut(),
-            null_mut(),
-            p_dacl,
-            null_mut(),
-        );
-        LocalFree(sd.cast());
-        CloseHandle(handle);
-
-        if set_rc != ERROR_SUCCESS {
-            return Err(format!("set_security_info_failed_{set_rc}"));
-        }
-
-        Ok(())
     }
 }

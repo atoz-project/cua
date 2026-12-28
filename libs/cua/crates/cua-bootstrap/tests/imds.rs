@@ -386,6 +386,44 @@ fn imds_invalid_control_or_framed_non_utf8_token_reports_channel_unavailable() {
 }
 
 #[test]
+fn imds_error_pages_do_not_override_status_classification() {
+    let (addr, _) = spawn_imds_server(vec![(
+        "PUT /latest/api/token",
+        "HTTP/1.1 429 Too Many Requests\r\nContent-Length: 8192\r\n\r\n".into(),
+    )]);
+    let mut client = AliyunImdsClient::new(addr, Duration::from_secs(2));
+    assert_eq!(
+        client.fetch_user_data(),
+        MetadataFetch::TransientError("imds_token_http_429".into())
+    );
+
+    for (status, expected) in [
+        (
+            302,
+            MetadataFetch::ChannelUnavailable("imds_redirect_forbidden_http_302".into()),
+        ),
+        (
+            503,
+            MetadataFetch::TransientError("imds_userdata_http_503".into()),
+        ),
+    ] {
+        let (addr, seen) = spawn_imds_server(vec![
+            (
+                "PUT /latest/api/token",
+                "HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\ntok".into(),
+            ),
+            (
+                "GET /latest/user-data",
+                format!("HTTP/1.1 {status} Error\r\nContent-Length: 70000\r\n\r\n"),
+            ),
+        ]);
+        let mut client = AliyunImdsClient::new(addr, Duration::from_secs(2));
+        assert_eq!(client.fetch_user_data(), expected);
+        assert_eq!(seen.lock().unwrap().len(), 2);
+    }
+}
+
+#[test]
 fn imds_token_redirect_reports_channel_unavailable_without_downgrade() {
     for status in [301u16, 302, 307, 308] {
         let resp = format!(

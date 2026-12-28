@@ -23,6 +23,20 @@ use crate::provider::detail;
 
 pub(crate) const DECOMMISSIONED_TAG_KEY: &str = "cua-decommissioned";
 
+// ecs-v1 consumes its handoff once. A power cycle retains that record but
+// loses its process. Deletion still uses stop_owned_instance directly.
+fn require_restartable(r: &Resource) -> Result<()> {
+    if r.extra.get(detail::WINDOWS_BOOTSTRAP).map(String::as_str)
+        == Some(super::image::BOOTSTRAP_ECS_V1)
+    {
+        return Err(Error::Unsupported {
+            provider: cua_sandbox_core::ProviderKind::Contrib,
+            op: "aliyun-ecs Windows ecs-v1 cannot resume after a stop. Create a new sandbox or use a standard image for suspend and resume".into(),
+        });
+    }
+    Ok(())
+}
+
 fn is_permission_denied(code: &str) -> bool {
     matches!(
         code,
@@ -474,6 +488,7 @@ impl AliyunEcs {
             if matches!(owned.state.as_str(), "terminated" | "deleted") {
                 return Err(Error::NotFound(format!("aliyun-ecs instance {}", r.id)));
             }
+            require_restartable(r)?;
             self.stop_owned_instance(conn, r, &owned.state, false).await
         })
         .await
@@ -502,6 +517,7 @@ impl AliyunEcs {
             if state == "running" {
                 return Ok(());
             }
+            require_restartable(r)?;
             if state == "stopping" {
                 for _ in 0..60 {
                     match self

@@ -8,6 +8,7 @@ use std::path::Path;
 
 use crate::engine::SystemOps;
 use crate::ops::{BootstrapPaths, LiveSpacesdProcess, ProcessIdentity, SpacesdInvocation};
+use crate::platform::{ShutdownError, TtlScheduleStatus};
 use crate::session::{SessionProbe, SessionProbeOutcome, VerifiedSession, WtsSessionInfo};
 
 pub struct UnsupportedPlatform;
@@ -35,8 +36,8 @@ impl SystemOps for UnsupportedPlatform {
         false
     }
 
-    fn list_live_spacesd_processes(&self) -> Vec<LiveSpacesdProcess> {
-        Vec::new()
+    fn list_live_spacesd_processes(&self) -> std::io::Result<Vec<LiveSpacesdProcess>> {
+        Ok(Vec::new())
     }
 
     fn ensure_secure_dir_system_only(&self, _path: &Path) -> Result<(), String> {
@@ -83,7 +84,7 @@ impl SystemOps for UnsupportedPlatform {
         Err("cua-bootstrap runtime requires Windows".into())
     }
 
-    fn schedule_ttl_shutdown(&self, _delay_secs: u64) -> Result<(), String> {
+    fn schedule_ttl_shutdown(&self, _delay_secs: u64) -> Result<TtlScheduleStatus, String> {
         Err("cua-bootstrap runtime requires Windows".into())
     }
 
@@ -91,8 +92,10 @@ impl SystemOps for UnsupportedPlatform {
         Err("cua-bootstrap runtime requires Windows".into())
     }
 
-    fn shutdown_now(&self) -> Result<(), String> {
-        Err("cua-bootstrap runtime requires Windows".into())
+    fn shutdown_now(&self) -> Result<(), ShutdownError> {
+        Err(ShutdownError::Failed(
+            "cua-bootstrap runtime requires Windows".into(),
+        ))
     }
 
     fn shutdown_now_override_scheduled(&self) -> Result<(), String> {
