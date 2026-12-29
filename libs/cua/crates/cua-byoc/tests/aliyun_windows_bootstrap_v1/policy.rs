@@ -306,6 +306,92 @@ async fn image_selection_classifies_ordinary_accepted_ecs_v1_and_fails_closed_on
 }
 
 #[tokio::test]
+async fn requested_windows_mode_is_checked_before_dry_run_and_create() {
+    let (api, s, store) = start_fake(Duration::from_millis(5)).await;
+    store.save("LTAI_TEST_AK:secret123").unwrap();
+    {
+        let mut f = s.lock().unwrap();
+        f.add_image(private_win_image("m-import", BTreeMap::new()));
+        f.add_image(private_win_image("m-ready", accepted_ecs_v1_tags(None)));
+        for (id, status) in [("m-a", "accepted"), ("m-uncertified", "candidate")] {
+            f.add_image(private_win_image(
+                id,
+                tags(&[
+                    ("cr-scenario", "cua"),
+                    ("cr-cua-disk", "standard"),
+                    ("cr-session-mode", "prewarmed-autologon"),
+                    ("cr-status", status),
+                    ("cr-cold-boot-verified", "true"),
+                ]),
+            ));
+        }
+        for (id, key, value) in [
+            ("m-partial", "cr-bootstrap-version", "1.0"),
+            ("m-adapter", "cr-bootstrap-adapter", "aliyun-ecs"),
+            ("m-disk", "cr-cua-disk", "system-only"),
+        ] {
+            f.add_image(private_win_image(id, tags(&[(key, value)])));
+        }
+    }
+    let mut c = conn(&api);
+    c.no_public_ip = true;
+    for (selector, reason) in [
+        ("ecs-v1:m-import", "requires ecs-v1"),
+        ("standard:m-ready", "requires standard"),
+        ("m-partial", "missing cr-cua-bootstrap"),
+        ("m-adapter", "missing cr-cua-bootstrap"),
+        ("m-disk", "missing cr-cua-bootstrap"),
+        ("m-uncertified", "cr-status"),
+        ("ecs-v1:", "invalid Windows image selector"),
+        ("ecs-v1:ecs-v1:m-ready", "invalid Windows image selector"),
+    ] {
+        let spec = ProvisionSpec {
+            family: "windows".into(),
+            runtime: "native".into(),
+            ttl_secs: 3600,
+            cloud_image_id: Some(selector.into()),
+            ..Default::default()
+        };
+        let err = api.prepare_provision(&c, &spec).await.unwrap_err();
+        assert!(
+            matches!(&err, Error::InvalidArgument(msg) if msg.contains(reason)),
+            "{selector}: {err}"
+        );
+        let report = api.preflight_provision(&c, &spec).await;
+        assert!(!report.ok(), "{selector}: {:?}", report.checks);
+    }
+    assert_eq!(s.lock().unwrap().count_calls("RunInstances"), 0);
+    let unresolved = ProvisionSpec {
+        family: "windows".into(),
+        runtime: "native".into(),
+        prepared: true,
+        disk_gb: 60,
+        tags: model::tags("owner-1", "sb", "test-unresolved", 0),
+        cloud_image_id: Some("ecs-v1:m-ready".into()),
+        ..Default::default()
+    };
+    let err = api.provision(&c, &unresolved).await.unwrap_err();
+    assert!(
+        matches!(&err, Error::InvalidArgument(msg) if msg.contains("unresolved image selector")),
+        "{err}"
+    );
+    assert_eq!(s.lock().unwrap().count_calls("RunInstances"), 0);
+    let plain = api
+        .validate_image_id(&c, "standard:m-import", "windows")
+        .await
+        .unwrap();
+    assert_eq!(plain.image_id, "m-import");
+    assert_eq!(plain.bootstrap, WindowsBootstrapMode::Standard);
+    assert_eq!(
+        api.validate_image_id(&c, "standard:m-a", "windows")
+            .await
+            .unwrap()
+            .bootstrap,
+        WindowsBootstrapMode::Standard
+    );
+}
+
+#[tokio::test]
 async fn accelerated_per_create_preflight_enforces_launch_constraints_before_dry_run() {
     let (api, s, store) = start_fake(Duration::from_millis(5)).await;
     store.save("LTAI_TEST_AK:secret123").unwrap();
@@ -319,7 +405,7 @@ async fn accelerated_per_create_preflight_enforces_launch_constraints_before_dry
         family: "windows".into(),
         runtime: "native".into(),
         ttl_secs: 3600,
-        cloud_image_id: Some("m-preflight-v1".into()),
+        cloud_image_id: Some("ecs-v1:m-preflight-v1".into()),
         ..Default::default()
     };
     for (spec, reason) in [

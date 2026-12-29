@@ -604,6 +604,16 @@ impl CloudApi for AliyunEcs {
             self.with_verified_account(conn, None, |verified_account| async move {
                 let mut resolved_spec;
                 let spec = if spec.prepared {
+                    if spec
+                        .cloud_image_id
+                        .as_deref()
+                        .is_some_and(|id| id.contains(':'))
+                    {
+                        return Err(Error::InvalidArgument(
+                            "aliyun-ecs: prepared request contains an unresolved image selector"
+                                .into(),
+                        ));
+                    }
                     validate_disk_gb(spec.disk_gb)?;
                     spec
                 } else {

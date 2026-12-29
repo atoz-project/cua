@@ -85,7 +85,7 @@ async fn accelerated_static_and_account_create_emit_v1_envelope_with_fresh_deplo
                 vpc_id: Some("vpc-snat-1".into()),
                 vswitch_id: Some("vsw-snat-1".into()),
                 no_public_ip: true,
-                windows_image_id: Some("m-accel-static".into()),
+                windows_image_id: Some("ecs-v1:m-accel-static".into()),
                 ..Default::default()
             },
             ..Default::default()

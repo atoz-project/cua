@@ -60,12 +60,20 @@ instances consume a single handoff on first boot. Stopping one would leave
 the handoff on disk without its running process, so Cua refuses to suspend
 it or restart it after an external stop. Delete it and create a new instance.
 
+For an accelerated deployment, select `--cloud-image-id ecs-v1:m-…` on create
+or `--windows-image-id ecs-v1:m-…` as the connection default. Use
+`standard:m-…` to require the ordinary path. A per-create selection overrides
+the connection default. Cua checks the requested mode against the selected
+image before dry run or provisioning. Only the raw ID goes to ECS.
+
 An explicitly requested private (`ImageOwnerAlias=self`) Windows image tagged
 with `cr-cua-bootstrap=ecs-v1`, `cr-status=accepted`, and
 `cr-cold-boot-verified=true` (with optional `cr-cua-disk=standard` or
-`system-only`) switches `bootstrap_mode` to `ecs-v1`. Images without
-`cr-cua-bootstrap` stay on the `standard` path; unknown, unaccepted, unverified,
-or non-private tagged images fail closed before provisioning. When
+`system-only`) switches `bootstrap_mode` to `ecs-v1`. Bare IDs keep automatic
+selection. A Windows image without `cr-cua-bootstrap` uses `standard` unless
+accelerated-only metadata remains or the caller required acceleration, in
+which case creation fails. Images declaring `cr-scenario=cua` also require
+acceptance and cold-boot verification in standard mode. When
 `cr-cua-disk=system-only` is set, `DescribeImages.DiskDeviceMappings` must
 declare strictly one `system` disk (missing, unknown, or attached-disk layouts
 fail closed).

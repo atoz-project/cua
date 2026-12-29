@@ -220,6 +220,20 @@ fn validate_system_only_disk_layout(img: &Value, image_id: &str) -> Result<()> {
     Ok(())
 }
 
+fn require_cold_boot(tags: &BTreeMap<String, String>, image_id: &str) -> Result<()> {
+    for (key, required) in [
+        (TAG_CR_STATUS, CR_STATUS_ACCEPTED),
+        (TAG_COLD_BOOT_VERIFIED, COLD_BOOT_VERIFIED_TRUE),
+    ] {
+        if tags.get(key).map(String::as_str) != Some(required) {
+            return Err(Error::InvalidArgument(format!(
+                "aliyun-ecs: Cloud Image ID {image_id:?} requires tag {key}={required:?}"
+            )));
+        }
+    }
+    Ok(())
+}
+
 fn classify_image_bootstrap(
     img: &Value,
     image_id: &str,
@@ -229,6 +243,26 @@ fn classify_image_bootstrap(
 ) -> Result<WindowsBootstrapMode> {
     let tags = parse_image_tags(img, image_id)?;
     let Some(cap) = tags.get(TAG_CUA_BOOTSTRAP).map(String::as_str) else {
+        // These tags are emitted only for accelerated images. A partial tag
+        // copy must not route the stock logon script into an accelerated VM.
+        if os_type.eq_ignore_ascii_case("windows")
+            && (tags.contains_key("cr-bootstrap-version")
+                || tags.contains_key("cr-bootstrap-adapter")
+                || tags
+                    .get(TAG_CUA_DISK)
+                    .is_some_and(|mode| mode != DISK_STANDARD))
+        {
+            return Err(Error::InvalidArgument(format!(
+                "aliyun-ecs: Cloud Image ID {image_id:?} has incomplete bootstrap metadata (missing {TAG_CUA_BOOTSTRAP})"
+            )));
+        }
+        if os_type.eq_ignore_ascii_case("windows")
+            && tags
+                .get("cr-scenario")
+                .is_some_and(|scenario| scenario == "cua")
+        {
+            require_cold_boot(&tags, image_id)?;
+        }
         return Ok(WindowsBootstrapMode::Standard);
     };
 
@@ -259,19 +293,7 @@ fn classify_image_bootstrap(
         )));
     }
 
-    let status = tags.get(TAG_CR_STATUS).map(String::as_str);
-    if status != Some(CR_STATUS_ACCEPTED) {
-        return Err(Error::InvalidArgument(format!(
-            "aliyun-ecs: Cloud Image ID {image_id:?} with {TAG_CUA_BOOTSTRAP}={BOOTSTRAP_ECS_V1} requires tag {TAG_CR_STATUS}={CR_STATUS_ACCEPTED:?} (got {status:?})"
-        )));
-    }
-
-    let cold_boot = tags.get(TAG_COLD_BOOT_VERIFIED).map(String::as_str);
-    if cold_boot != Some(COLD_BOOT_VERIFIED_TRUE) {
-        return Err(Error::InvalidArgument(format!(
-            "aliyun-ecs: Cloud Image ID {image_id:?} with {TAG_CUA_BOOTSTRAP}={BOOTSTRAP_ECS_V1} requires tag {TAG_COLD_BOOT_VERIFIED}={COLD_BOOT_VERIFIED_TRUE:?} (got {cold_boot:?})"
-        )));
-    }
+    require_cold_boot(&tags, image_id)?;
 
     let disk_mode = match tags.get(TAG_CUA_DISK).map(String::as_str) {
         None | Some(DISK_STANDARD) => WindowsDiskMode::Standard,
@@ -359,6 +381,32 @@ pub(crate) fn pick_official_image(arr: &[Value], is_windows: bool) -> Option<&Va
         })
 }
 
+/// A mode prefix belongs to this selection only. Always return the provider's
+/// raw ID for DescribeImages, RunInstances and the saved resource.
+fn image_selection<'a>(raw: &'a str, os: &str) -> Result<(&'a str, Option<&'a str>)> {
+    let raw = raw.trim();
+    if raw.is_empty() {
+        return Err(Error::InvalidArgument(
+            "aliyun-ecs: Cloud Image ID cannot be empty".into(),
+        ));
+    }
+    let Some((mode, id)) = raw.split_once(':') else {
+        return Ok((raw, None));
+    };
+    if !os.eq_ignore_ascii_case("windows")
+        || !matches!(mode, BOOTSTRAP_ECS_V1 | "standard")
+        || id.is_empty()
+        || id.contains(':')
+        || id.contains(char::is_whitespace)
+    {
+        return Err(Error::InvalidArgument(
+            "aliyun-ecs: invalid Windows image selector, expected ecs-v1:<id> or standard:<id>"
+                .into(),
+        ));
+    }
+    Ok((id, Some(mode)))
+}
+
 /// Validates an explicit Cloud Image ID (custom `m-xxx`, shared, marketplace, or official)
 /// in `region` via `ecs:DescribeImages` without `ImageOwnerAlias=system`.
 pub(crate) async fn validate_image_id(
@@ -368,12 +416,7 @@ pub(crate) async fn validate_image_id(
     image_id: &str,
     expected_os: &str,
 ) -> Result<ResolvedCloudImage> {
-    let image_id = image_id.trim();
-    if image_id.is_empty() {
-        return Err(Error::InvalidArgument(
-            "aliyun-ecs: Cloud Image ID cannot be empty".into(),
-        ));
-    }
+    let (image_id, required) = image_selection(image_id, expected_os)?;
     let profile_hint = api.profile_hint(conn);
     let v = api
         .call_ok(
@@ -426,6 +469,14 @@ pub(crate) async fn validate_image_id(
         .to_string();
     let bootstrap =
         classify_image_bootstrap(img, &resolved_id, &os_type, owner_alias.as_deref(), true)?;
+    if let Some(mode) = required
+        && mode != bootstrap.as_str()
+    {
+        return Err(Error::InvalidArgument(format!(
+            "aliyun-ecs: Cloud Image ID {resolved_id:?} requires {mode} but metadata selects {}",
+            bootstrap.as_str()
+        )));
+    }
     Ok(ResolvedCloudImage {
         image_id: resolved_id,
         os_type,

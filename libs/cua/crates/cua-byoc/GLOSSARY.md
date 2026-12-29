@@ -12,6 +12,10 @@ _Avoid_: cloud name, `provider:subservice`
 A cloud provider's operating-system image identifier (such as an Alibaba Cloud ECS `m-xxx` custom image or official OS image) used to boot a cloud VM.
 _Avoid_: sandbox image, container image
 
+**Windows Image Selector**:
+A **Cloud Image ID** and an optional required first-boot mode for a Windows **Direct VM Sandbox**. The requirement belongs to the deployment choosing the image.
+_Avoid_: image tag, provider ID
+
 **Sandbox Image**:
 A Cua workload family or container image reference (such as `linux`, `linux-slim`, or `windows`) describing the target environment rather than the cloud vendor's VM template.
 _Avoid_: ECS image ID, VM template
