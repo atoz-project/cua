@@ -17,12 +17,12 @@ pub(super) fn validate_bootstrap(
     spec: Option<&ProvisionSpec>,
     bootstrap: WindowsBootstrapMode,
 ) -> Result<()> {
-    if !bootstrap.is_accelerated() {
+    if bootstrap == WindowsBootstrapMode::Standard {
         return Ok(());
     }
     if !conn.no_public_ip {
         return Err(Error::InvalidArgument(format!(
-            "aliyun-ecs: accelerated bootstrap ({}) requires --no-public-ip (isolated private instance without a public IP)",
+            "aliyun-ecs: desktop bootstrap ({}) requires --no-public-ip (isolated private instance without a public IP)",
             bootstrap.as_str()
         )));
     }
@@ -30,19 +30,19 @@ pub(super) fn validate_bootstrap(
     let Some(spec) = spec else { return Ok(()) };
     if spec.family != "windows" || (!spec.runtime.is_empty() && spec.runtime != "native") {
         return Err(Error::InvalidArgument(format!(
-            "aliyun-ecs: accelerated bootstrap ({}) applies only to Windows native Direct VM sandboxes",
+            "aliyun-ecs: desktop bootstrap ({}) applies only to Windows native Direct VM sandboxes",
             bootstrap.as_str()
         )));
     }
     if spec.is_host() || spec.peer_ports.is_some() {
         return Err(Error::InvalidArgument(format!(
-            "aliyun-ecs: accelerated bootstrap ({}) allows only isolated single-sandbox instances (not pool hosts or peer-port groups)",
+            "aliyun-ecs: desktop bootstrap ({}) allows only isolated single-sandbox instances (not pool hosts or peer-port groups)",
             bootstrap.as_str()
         )));
     }
     if spec.ttl_secs == 0 {
         return Err(Error::InvalidArgument(format!(
-            "aliyun-ecs: accelerated bootstrap ({}) requires a finite TTL (temporary instance; ttl must be > 0)",
+            "aliyun-ecs: desktop bootstrap ({}) requires a finite TTL (temporary instance; ttl must be > 0)",
             bootstrap.as_str()
         )));
     }

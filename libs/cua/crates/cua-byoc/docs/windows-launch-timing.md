@@ -92,8 +92,10 @@ a different request or a size above the connection limit stops deployment.
 For more space, select a desktop tested at the larger size. The guest
 does not relocate Windows Recovery to resize the disk during startup.
 
-Accelerated launches require `--no-public-ip`, an isolated single-sandbox VM,
-and a finite TTL, keep direct `RunInstances` system disk only, preserve a fresh
+Both prewarmed and accelerated launches require `--no-public-ip`, an
+isolated single-sandbox VM and a finite TTL.
+
+Accelerated launches use only the system disk on `RunInstances`, preserve a fresh
 per-instance `RunInstances.Password` for the Deploy Account (never placed in
 the accelerated config/UserData, persistent records, or logs), and deliver a
 strict v1 `[powershell]` envelope rendered by `cua-bootstrap`. Redacted guest

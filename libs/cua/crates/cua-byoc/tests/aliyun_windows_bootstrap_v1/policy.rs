@@ -500,22 +500,42 @@ async fn ordinary_custom_image_dry_run_and_preparation_share_the_family_disk_flo
 }
 
 #[tokio::test]
-async fn accelerated_per_create_preflight_enforces_launch_constraints_before_dry_run() {
+async fn desktop_launch_constraints_apply_to_both_baked_modes_before_dry_run() {
+    for (mode, metadata) in [
+        ("ecs-v1", accepted_ecs_v1_tags(None)),
+        (
+            "prewarmed",
+            tags(&[
+                ("cr-scenario", "cua"),
+                ("cr-session-mode", "prewarmed-autologon"),
+                ("cr-status", "accepted"),
+                ("cr-cold-boot-verified", "true"),
+            ]),
+        ),
+    ] {
+        assert_baked_desktop_constraints(mode, metadata).await;
+    }
+}
+
+async fn assert_baked_desktop_constraints(mode: &str, metadata: BTreeMap<String, String>) {
     let (api, s, store) = start_fake(Duration::from_millis(5)).await;
     store.save("LTAI_TEST_AK:secret123").unwrap();
-    s.lock().unwrap().add_image(private_win_image(
-        "m-preflight-v1",
-        accepted_ecs_v1_tags(None),
-    ));
+    s.lock()
+        .unwrap()
+        .add_image(private_win_image("m-preflight-v1", metadata));
     let mut c = conn(&api);
-    c.no_public_ip = true;
     let valid = ProvisionSpec {
         family: "windows".into(),
         runtime: "native".into(),
         ttl_secs: 3600,
-        cloud_image_id: Some("ecs-v1:m-preflight-v1".into()),
+        cloud_image_id: Some(format!("{mode}:m-preflight-v1")),
         ..Default::default()
     };
+    c.no_public_ip = false;
+    assert!(!api.preflight_provision(&c, &valid).await.ok());
+    let err = api.prepare_provision(&c, &valid).await.unwrap_err();
+    assert!(err.to_string().contains("--no-public-ip"), "{mode}: {err}");
+    c.no_public_ip = true;
     for (spec, reason) in [
         (
             ProvisionSpec {
@@ -539,6 +559,8 @@ async fn accelerated_per_create_preflight_enforces_launch_constraints_before_dry
             "isolated",
         ),
     ] {
+        let err = api.prepare_provision(&c, &spec).await.unwrap_err();
+        assert!(err.to_string().contains(reason), "{mode}: {err}");
         let report = api.preflight_provision(&c, &spec).await;
         assert!(
             report.checks.iter().any(|check| {
