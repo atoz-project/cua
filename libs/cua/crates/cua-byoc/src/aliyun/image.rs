@@ -33,6 +33,11 @@ pub const TAG_CUA_DISK: &str = "cr-cua-disk";
 pub const DISK_STANDARD: &str = "standard";
 /// Dedicated no-data-disk experiment variant on [`TAG_CUA_DISK`].
 pub const DISK_SYSTEM_ONLY: &str = "system-only";
+const TAG_SCENARIO: &str = "cr-scenario";
+const TAG_SESSION: &str = "cr-session-mode";
+const TAG_ADAPTER: &str = "cr-bootstrap-adapter";
+const CUA_SCENARIO: &str = "cua";
+const PREWARMED_SESSION: &str = "prewarmed-autologon";
 
 /// Resolved Alibaba Cloud ECS Cloud Image ID and metadata.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -119,7 +124,13 @@ fn is_en_image(img: &Value) -> bool {
 fn is_contract_tag_key(k: &str) -> bool {
     matches!(
         k,
-        TAG_CUA_BOOTSTRAP | TAG_CR_STATUS | TAG_COLD_BOOT_VERIFIED | TAG_CUA_DISK
+        TAG_CUA_BOOTSTRAP
+            | TAG_CR_STATUS
+            | TAG_COLD_BOOT_VERIFIED
+            | TAG_CUA_DISK
+            | TAG_SCENARIO
+            | TAG_SESSION
+            | TAG_ADAPTER
     )
 }
 
@@ -232,10 +243,12 @@ fn validate_system_only_disk_layout(img: &Value, image_id: &str) -> Result<()> {
     Ok(())
 }
 
-fn require_cold_boot(tags: &BTreeMap<String, String>, image_id: &str) -> Result<()> {
+fn require_accepted_desktop(tags: &BTreeMap<String, String>, image_id: &str) -> Result<()> {
     for (key, required) in [
         (TAG_CR_STATUS, CR_STATUS_ACCEPTED),
         (TAG_COLD_BOOT_VERIFIED, COLD_BOOT_VERIFIED_TRUE),
+        (TAG_SCENARIO, CUA_SCENARIO),
+        (TAG_SESSION, PREWARMED_SESSION),
     ] {
         if tags.get(key).map(String::as_str) != Some(required) {
             return Err(Error::InvalidArgument(format!(
@@ -257,37 +270,34 @@ fn classify_image_bootstrap(
     let Some(cap) = tags.get(TAG_CUA_BOOTSTRAP).map(String::as_str) else {
         // These tags are emitted only for accelerated images. A partial tag
         // copy must not route the stock logon script into an accelerated VM.
-        if os_type.eq_ignore_ascii_case("windows")
-            && (tags.contains_key("cr-bootstrap-version")
-                || tags.contains_key("cr-bootstrap-adapter")
-                || tags
-                    .get(TAG_CUA_DISK)
-                    .is_some_and(|mode| mode != DISK_STANDARD))
+        if !os_type.eq_ignore_ascii_case("windows") {
+            return Ok(WindowsBootstrapMode::Standard);
+        }
+        if tags.contains_key("cr-bootstrap-version")
+            || tags.contains_key(TAG_ADAPTER)
+            || tags
+                .get(TAG_CUA_DISK)
+                .is_some_and(|mode| mode != DISK_STANDARD)
         {
             return Err(Error::InvalidArgument(format!(
                 "aliyun-ecs: Cloud Image ID {image_id:?} has incomplete bootstrap metadata (missing {TAG_CUA_BOOTSTRAP})"
             )));
         }
-        if os_type.eq_ignore_ascii_case("windows") {
-            let scenario = tags.get("cr-scenario").map(String::as_str);
-            let session = tags.get("cr-session-mode").map(String::as_str);
-            if scenario == Some("cua") || session == Some("prewarmed-autologon") {
-                if scenario != Some("cua") || session != Some("prewarmed-autologon") {
-                    return Err(Error::InvalidArgument(format!(
-                        "aliyun-ecs: Cloud Image ID {image_id:?} requires cr-scenario=cua and cr-session-mode=prewarmed-autologon"
-                    )));
-                }
-                if !explicit_request
-                    || owner_alias != Some("self")
-                    || img["IsPublic"].as_bool() != Some(false)
-                {
-                    return Err(Error::InvalidArgument(format!(
-                        "aliyun-ecs: Cloud Image ID {image_id:?} requires an explicitly requested private self-owned image"
-                    )));
-                }
-                require_cold_boot(&tags, image_id)?;
-                return Ok(WindowsBootstrapMode::AliyunPrewarmed);
+        if tags.get(TAG_SCENARIO).map(String::as_str) == Some(CUA_SCENARIO)
+            || tags.get(TAG_SESSION).map(String::as_str) == Some(PREWARMED_SESSION)
+            || tags.contains_key(TAG_CUA_DISK)
+            || tags.contains_key("cr-spacesd-version")
+        {
+            if !explicit_request
+                || owner_alias != Some("self")
+                || img["IsPublic"].as_bool() != Some(false)
+            {
+                return Err(Error::InvalidArgument(format!(
+                    "aliyun-ecs: Cloud Image ID {image_id:?} requires an explicitly requested private self-owned image"
+                )));
             }
+            require_accepted_desktop(&tags, image_id)?;
+            return Ok(WindowsBootstrapMode::AliyunPrewarmed);
         }
         return Ok(WindowsBootstrapMode::Standard);
     };
@@ -319,7 +329,12 @@ fn classify_image_bootstrap(
         )));
     }
 
-    require_cold_boot(&tags, image_id)?;
+    require_accepted_desktop(&tags, image_id)?;
+    if tags.get(TAG_ADAPTER).is_some_and(|v| v != "aliyun-ecs") {
+        return Err(Error::InvalidArgument(format!(
+            "aliyun-ecs: Cloud Image ID {image_id:?} conflicts with {TAG_ADAPTER}=aliyun-ecs"
+        )));
+    }
 
     let disk_mode = match tags.get(TAG_CUA_DISK).map(String::as_str) {
         None | Some(DISK_STANDARD) => WindowsDiskMode::Standard,

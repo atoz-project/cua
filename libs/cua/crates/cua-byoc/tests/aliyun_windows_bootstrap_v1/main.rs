@@ -69,6 +69,8 @@ fn private_win_image(id: &str, image_tags: BTreeMap<String, String>) -> FakeImag
 fn accepted_ecs_v1_tags(disk: Option<&str>) -> BTreeMap<String, String> {
     let mut t = tags(&[
         ("cr-cua-bootstrap", "ecs-v1"),
+        ("cr-scenario", "cua"),
+        ("cr-session-mode", "prewarmed-autologon"),
         ("cr-status", "accepted"),
         ("cr-cold-boot-verified", "true"),
     ]);

@@ -313,6 +313,21 @@ async fn requested_windows_mode_is_checked_before_dry_run_and_create() {
         let mut f = s.lock().unwrap();
         f.add_image(private_win_image("m-import", BTreeMap::new()));
         f.add_image(private_win_image("m-ready", accepted_ecs_v1_tags(None)));
+        for (id, key, value) in [
+            ("m-other-scenario", "cr-scenario", Some("another")),
+            ("m-other-session", "cr-session-mode", Some("interactive")),
+            ("m-no-session", "cr-session-mode", None),
+            ("m-no-scenario", "cr-scenario", None),
+            ("m-wrong-adapter", "cr-bootstrap-adapter", Some("another")),
+        ] {
+            let mut metadata = accepted_ecs_v1_tags(None);
+            if let Some(value) = value {
+                metadata.insert(key.into(), value.into());
+            } else {
+                metadata.remove(key);
+            }
+            f.add_image(private_win_image(id, metadata));
+        }
         for (id, status) in [("m-a", "accepted"), ("m-uncertified", "candidate")] {
             f.add_image(private_win_image(
                 id,
@@ -329,6 +344,8 @@ async fn requested_windows_mode_is_checked_before_dry_run_and_create() {
             ("m-partial", "cr-bootstrap-version", "1.0"),
             ("m-adapter", "cr-bootstrap-adapter", "aliyun-ecs"),
             ("m-disk", "cr-cua-disk", "system-only"),
+            ("m-standard-only", "cr-cua-disk", "standard"),
+            ("m-version-alone", "cr-spacesd-version", "1.2.3"),
         ] {
             f.add_image(private_win_image(id, tags(&[(key, value)])));
         }
@@ -344,7 +361,14 @@ async fn requested_windows_mode_is_checked_before_dry_run_and_create() {
         ("m-partial", "missing cr-cua-bootstrap"),
         ("m-adapter", "missing cr-cua-bootstrap"),
         ("m-disk", "missing cr-cua-bootstrap"),
+        ("m-standard-only", "cr-status"),
+        ("m-version-alone", "cr-status"),
         ("m-uncertified", "cr-status"),
+        ("ecs-v1:m-other-scenario", "cr-scenario"),
+        ("m-other-session", "cr-session-mode"),
+        ("ecs-v1:m-no-session", "cr-session-mode"),
+        ("m-no-scenario", "cr-scenario"),
+        ("ecs-v1:m-wrong-adapter", "cr-bootstrap-adapter"),
         ("ecs-v1:", "invalid Windows image selector"),
         ("ecs-v1:ecs-v1:m-ready", "invalid Windows image selector"),
     ] {

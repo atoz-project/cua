@@ -71,13 +71,13 @@ or `--windows-image-id ecs-v1:m-…` as the connection default. Use
 the connection default. Cua checks the requested mode against the selected
 image before dry run or provisioning. Only the raw ID goes to ECS.
 
-An explicitly requested private (`ImageOwnerAlias=self`) Windows image tagged
-with `cr-cua-bootstrap=ecs-v1`, `cr-status=accepted`, and
-`cr-cold-boot-verified=true` (with optional `cr-cua-disk=standard` or
-`system-only`) switches `bootstrap_mode` to `ecs-v1`. Bare IDs keep automatic
-selection. A private self-owned image tagged `cr-scenario=cua` and
-`cr-session-mode=prewarmed-autologon` without an accelerated capability
-selects `prewarmed`. It must also be accepted and cold-boot verified.
+Both baked modes require an explicitly requested private Windows image
+(`ImageOwnerAlias=self`, `IsPublic=false`) with `cr-scenario=cua`,
+`cr-session-mode=prewarmed-autologon`, `cr-status=accepted`, and
+`cr-cold-boot-verified=true`. An image with `cr-cua-bootstrap=ecs-v1`
+selects `ecs-v1`. Its optional `cr-bootstrap-adapter` must equal `aliyun-ecs`.
+An accepted desktop without accelerated tags selects `prewarmed`.
+Bare IDs keep automatic selection.
 Incomplete or contradictory metadata stops creation. A bare ID with no
 scenario metadata selects `standard`. For a required mode always supply
 the prefix, including after import. When
