@@ -44,6 +44,7 @@ cua-auth.workspace = true
 cua-home.workspace = true
 async-trait.workspace = true
 base64.workspace = true
+miniz_oxide = "0.8"
 humantime.workspace = true
 rand.workspace = true
 serde.workspace = true

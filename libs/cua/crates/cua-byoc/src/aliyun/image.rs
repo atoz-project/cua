@@ -256,12 +256,26 @@ fn classify_image_bootstrap(
                 "aliyun-ecs: Cloud Image ID {image_id:?} has incomplete bootstrap metadata (missing {TAG_CUA_BOOTSTRAP})"
             )));
         }
-        if os_type.eq_ignore_ascii_case("windows")
-            && tags
-                .get("cr-scenario")
-                .is_some_and(|scenario| scenario == "cua")
-        {
-            require_cold_boot(&tags, image_id)?;
+        if os_type.eq_ignore_ascii_case("windows") {
+            let scenario = tags.get("cr-scenario").map(String::as_str);
+            let session = tags.get("cr-session-mode").map(String::as_str);
+            if scenario == Some("cua") || session == Some("prewarmed-autologon") {
+                if scenario != Some("cua") || session != Some("prewarmed-autologon") {
+                    return Err(Error::InvalidArgument(format!(
+                        "aliyun-ecs: Cloud Image ID {image_id:?} requires cr-scenario=cua and cr-session-mode=prewarmed-autologon"
+                    )));
+                }
+                if !explicit_request
+                    || owner_alias != Some("self")
+                    || img["IsPublic"].as_bool() != Some(false)
+                {
+                    return Err(Error::InvalidArgument(format!(
+                        "aliyun-ecs: Cloud Image ID {image_id:?} requires an explicitly requested private self-owned image"
+                    )));
+                }
+                require_cold_boot(&tags, image_id)?;
+                return Ok(WindowsBootstrapMode::AliyunPrewarmed);
+            }
         }
         return Ok(WindowsBootstrapMode::Standard);
     };
@@ -394,13 +408,13 @@ fn image_selection<'a>(raw: &'a str, os: &str) -> Result<(&'a str, Option<&'a st
         return Ok((raw, None));
     };
     if !os.eq_ignore_ascii_case("windows")
-        || !matches!(mode, BOOTSTRAP_ECS_V1 | "standard")
+        || !matches!(mode, BOOTSTRAP_ECS_V1 | "prewarmed" | "standard")
         || id.is_empty()
         || id.contains(':')
         || id.contains(char::is_whitespace)
     {
         return Err(Error::InvalidArgument(
-            "aliyun-ecs: invalid Windows image selector, expected ecs-v1:<id> or standard:<id>"
+            "aliyun-ecs: invalid Windows image selector, expected ecs-v1:<id>, prewarmed:<id> or standard:<id>"
                 .into(),
         ));
     }

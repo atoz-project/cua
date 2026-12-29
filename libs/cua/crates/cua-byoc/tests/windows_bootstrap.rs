@@ -75,7 +75,13 @@ fn decode_put(script: &str, name: &str) -> Option<String> {
 }
 
 fn decode_wts_cs(script: &str) -> Option<String> {
-    decode_put(script, "wts.cs")
+    let (_, data) = script.split_once("[IO.MemoryStream]::new([byte[]](Dec '")?;
+    let (payload, _) = data.split_once("'))")?;
+    let compressed = base64::engine::general_purpose::STANDARD
+        .decode(payload)
+        .ok()?;
+    let code = miniz_oxide::inflate::decompress_to_vec(&compressed).ok()?;
+    String::from_utf8(code).ok()
 }
 
 /// The top-level `if ($reuseUser) { ... } else { ... }` that chooses between a
@@ -479,6 +485,36 @@ fn registry_and_finally_cleanup_guards() {
 }
 
 #[test]
+fn ordinary_boot_cannot_overwrite_a_prewarmed_session_or_run_on_an_early_image() {
+    let ps = windows_user_data(&boot_cfg(
+        &static_join(),
+        &BTreeMap::new(),
+        3600,
+        None,
+        "test",
+    ));
+    let reject_accel = ps
+        .find("requires ecs-v1")
+        .expect("reject an unlabelled accelerated image");
+    assert!(reject_accel < ps.find("New-Item -ItemType Directory").unwrap());
+    let pin = ps
+        .find("$pin =")
+        .expect("pin the prewarmed user before WTS discovery");
+    let probe = ps.find("Add-Type -Path").unwrap();
+    let reject_missing = ps
+        .find("prewarmed session unavailable")
+        .expect("fail closed");
+    assert!(pin < probe && probe < reject_missing);
+    assert!(reject_missing < ps.find("& net.exe user").unwrap());
+    assert!(reject_missing < ps.find("Log \"staging secrets").unwrap());
+    assert!(ps.contains("if ($pin -and -not $reuseUser)"));
+    assert!(ps.contains("[CuaWts]::Console()"));
+    let cs = decode_wts_cs(&ps).unwrap();
+    assert!(cs.contains("WTSGetActiveConsoleSessionId"));
+    assert!(cs.contains("WindowsIdentity"));
+}
+
+#[test]
 fn oobe_explorer_does_not_suppress_target_user_autologon_reboot() {
     let j = static_join();
     let env = BTreeMap::new();
@@ -524,7 +560,7 @@ fn active_local_admin_desktop_session_is_reused_without_autologon_or_reboot() {
     for want in [
         "WTSEnumerateSessionsW",
         "WTSQuerySessionInformationW",
-        "CharSet=CharSet.Unicode",
+        "CharSet = CharSet.Unicode",
         "WTSFreeMemory",
     ] {
         assert!(wts.contains(want), "wts.cs missing {want}: {wts}");
@@ -550,7 +586,7 @@ fn active_local_admin_desktop_session_is_reused_without_autologon_or_reboot() {
 
     for want in [
         "Add-Type -Path (Join-Path $sys 'wts.cs')",
-        "[CuaWts]::HasGroup($ep,'S-1-5-32-544')",
+        "[CuaWts]::HasGroup($ep,'S-1-5-32-544',$owner)",
         "ExpPids $s | Select-Object -First 1",
         "$un -ieq 'defaultuser0'",
     ] {
@@ -763,7 +799,7 @@ fn discovery_poll_isolates_each_attempt_and_skips_wmi() {
     let body = &ps[loop_open..loop_close];
     for want in [
         "ExpPids $s | Select-Object -First 1",
-        "[CuaWts]::HasGroup($ep,'S-1-5-32-544')",
+        "[CuaWts]::HasGroup($ep,'S-1-5-32-544',$owner)",
         "Log 'session probe attempt failed'",
     ] {
         assert!(body.contains(want), "settle attempt missing {want}: {body}");
@@ -811,7 +847,7 @@ fn guest_boot_log_stage_markers_distinguish_dispatch_and_task_start_without_secr
         "Log 'userdata start'",
         "Log \"wts compiled elapsed_ms=$($bw.ElapsedMilliseconds-$t0)\"",
         "Log \"session probe start settle_ms=$settleMs\"",
-        "Log \"session probe done outcome=$(if($reuseUser){'reuse'}else{'fallback'}) attempts=$tries elapsed_ms=$($sw.ElapsedMilliseconds)\"",
+        "Log \"session probe done outcome=$(if($reuseUser){'reuse'}elseif($pin){'unavailable'}else{'fallback'}) attempts=$tries elapsed_ms=$($sw.ElapsedMilliseconds)\"",
         "Log \"reusing active local-admin desktop session $u\"",
         "Log \"ensuring active local admin account $u\"",
         "Log 'starting cua-spacesd in the active desktop session'",
@@ -930,12 +966,7 @@ fn system_only_helper_scripts_ship_as_ascii_here_strings() {
     let env = BTreeMap::new();
     let ps = windows_user_data(&boot_cfg(&j, &env, 8 * 3600, None, "WinPass!1234Abcd"));
 
-    for name in [
-        "wts.cs",
-        "tscon-recover.ps1",
-        "reboot-wait.ps1",
-        "expire-check.ps1",
-    ] {
+    for name in ["tscon-recover.ps1", "reboot-wait.ps1", "expire-check.ps1"] {
         let body = decode_put(&ps, name).unwrap_or_else(|| panic!("missing {name}"));
         assert!(
             body.is_ascii(),
@@ -1057,7 +1088,7 @@ fn local_admin_check_reads_explorer_token_groups_without_account_translation() {
         "a fixed buffer truncates a token carrying many group SIDs: {wts}"
     );
     assert!(
-        wts.contains("GetTokenInformation(t,2,IntPtr.Zero,0,out len);"),
+        wts.contains("GetTokenInformation(t, 2, IntPtr.Zero, 0, out len);"),
         "the buffer must be sized from the token itself: {wts}"
     );
     assert!(
@@ -1065,7 +1096,7 @@ fn local_admin_check_reads_explorer_token_groups_without_account_translation() {
         "{wts}"
     );
     assert!(
-        wts.contains("Marshal.ReadIntPtr(b,o+i*o*2)"),
+        wts.contains("Marshal.ReadIntPtr(b, o + i * o * 2)"),
         "SID_AND_ATTRIBUTES strides at IntPtr.Size * 2 on x64 and x86: {wts}"
     );
     assert!(
@@ -1073,20 +1104,27 @@ fn local_admin_check_reads_explorer_token_groups_without_account_translation() {
         "zero single quotes: the payload sits in a PowerShell here-string: {wts}"
     );
     assert!(
-        ps.contains("[CuaWts]::HasGroup($ep,'S-1-5-32-544')"),
+        ps.contains("[CuaWts]::HasGroup($ep,'S-1-5-32-544',$owner)"),
         "discovery must ask the explorer.exe token for the Administrators SID: {ps}"
     );
     assert!(ps.contains("$un -ieq 'defaultuser0'"), "{ps}");
 }
 
 #[test]
-fn tscon_recover_fallback_uses_locale_free_wts_disconnected_state() {
+fn disconnect_never_selects_an_arbitrary_session() {
     let j = static_join();
     let env = BTreeMap::new();
     let ps = windows_user_data(&boot_cfg(&j, &env, 0, None, "WinPass!1234Abcd"));
     let tscon = decode_put(&ps, "tscon-recover.ps1").unwrap();
 
-    assert!(tscon.contains("EventID=24"), "{tscon}");
+    assert!(ps.contains("EventID=24"));
+    assert!(!tscon.contains("Get-WinEvent") && !tscon.contains("$d[0]"));
+    let guard = tscon
+        .find("[CuaWts]::HasGroup")
+        .expect("verify process owner");
+    assert!(guard < tscon.find("tscon.exe").unwrap());
+    assert!(tscon.contains("$p.Count -ne 1"));
+    assert!(tscon.contains("desktop.sid") && ps.contains("PutT (Join-Path $sys 'desktop.sid')"));
     assert!(
         tscon.contains("Add-Type -Path (Join-Path $PSScriptRoot 'wts.cs')"),
         "tscon-recover.ps1 must compile the sibling wts.cs: {tscon}"

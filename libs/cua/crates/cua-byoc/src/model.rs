@@ -823,6 +823,9 @@ pub enum WindowsBootstrapMode {
     /// Ordinary Vminit PowerShell `UserData` path (`bootstrap::win::windows_user_data`).
     #[default]
     Standard,
+    /// A verified Cua desktop image with a fixed local sandbox account and
+    /// regular Vminit UserData. Never bootstrap a replacement account here.
+    AliyunPrewarmed,
     /// Accelerated Alibaba Cloud ECS v1 bootstrap (`cr-cua-bootstrap=ecs-v1`)
     /// using `cua_bootstrap::Config::user_data()`.
     AliyunEcsV1 {
@@ -841,6 +844,7 @@ impl WindowsBootstrapMode {
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Standard => "standard",
+            Self::AliyunPrewarmed => "prewarmed",
             Self::AliyunEcsV1 { .. } => "ecs-v1",
         }
     }

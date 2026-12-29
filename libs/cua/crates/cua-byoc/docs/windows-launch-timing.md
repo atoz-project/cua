@@ -16,7 +16,7 @@ interval. Client and guest UTC timestamps may differ due to clock skew.
 
 | Stage | Interpretation |
 | --- | --- |
-| `pre_launch` | Elapsed time since the provider began handling create. Includes `prepare_provision_ms`, `prepare_join_ms`, and `bootstrap_mode` (`standard` or `ecs-v1`). |
+| `pre_launch` | Elapsed time since the provider began handling create. Includes `prepare_provision_ms`, `prepare_join_ms`, and `bootstrap_mode` (`standard`, `prewarmed` or `ecs-v1`). |
 | `run_instances_request`, `run_instances_response` | One ECS launch attempt per candidate zone. `network_ms` measures network preparation and `bootstrap_mode` records the selected Windows contract. Response `elapsed_ms` measures the API call, including internal retries. |
 | `provision` | Duration of the cloud provision call, including network work, launch attempts, and the follow-up metadata request. |
 | `static_relay_wait_start` | Start of the authenticated readiness check and its time budget. |
@@ -38,6 +38,10 @@ milliseconds since the PowerShell bootstrap started.
   outcome, attempt count and elapsed time. Bare images probe once. Prewarmed
   images probe immediately, then sleep up to 500 ms between attempts for up to
   42 seconds. One attempt means the retry interval contributed no delay.
+  A prewarmed desktop must be the local console, with matching Winlogon,
+  local account, WTS and Explorer identities. A timeout or mismatch stops
+  setup before staging credentials. The prewarmed script contains no
+  password reset, AutoLogon configuration or reboot path.
 - `starting cua-spacesd in the active desktop session` precedes task dispatch.
   The separate launcher writes `task start sid=…` just before running
   `cua-spacesd join`. This marker is best effort. Check the process start time
@@ -62,7 +66,8 @@ it or restart it after an external stop. Delete it and create a new instance.
 
 For an accelerated deployment, select `--cloud-image-id ecs-v1:m-…` on create
 or `--windows-image-id ecs-v1:m-…` as the connection default. Use
-`standard:m-…` to require the ordinary path. A per-create selection overrides
+`prewarmed:m-…` for a baked Cua desktop with ordinary Vminit and
+`standard:m-…` for a generic Windows image. A per-create selection overrides
 the connection default. Cua checks the requested mode against the selected
 image before dry run or provisioning. Only the raw ID goes to ECS.
 
@@ -70,10 +75,12 @@ An explicitly requested private (`ImageOwnerAlias=self`) Windows image tagged
 with `cr-cua-bootstrap=ecs-v1`, `cr-status=accepted`, and
 `cr-cold-boot-verified=true` (with optional `cr-cua-disk=standard` or
 `system-only`) switches `bootstrap_mode` to `ecs-v1`. Bare IDs keep automatic
-selection. A Windows image without `cr-cua-bootstrap` uses `standard` unless
-accelerated-only metadata remains or the caller required acceleration, in
-which case creation fails. Images declaring `cr-scenario=cua` also require
-acceptance and cold-boot verification in standard mode. When
+selection. A private self-owned image tagged `cr-scenario=cua` and
+`cr-session-mode=prewarmed-autologon` without an accelerated capability
+selects `prewarmed`. It must also be accepted and cold-boot verified.
+Incomplete or contradictory metadata stops creation. A bare ID with no
+scenario metadata selects `standard`. For a required mode always supply
+the prefix, including after import. When
 `cr-cua-disk=system-only` is set, `DescribeImages.DiskDeviceMappings` must
 declare strictly one `system` disk (missing, unknown, or attached-disk layouts
 fail closed).

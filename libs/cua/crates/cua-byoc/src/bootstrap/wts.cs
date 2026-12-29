@@ -4,8 +4,7 @@
 // Locale-free wtsapi32 + process-token probe shared by the Windows first-boot
 // UserData script and tscon-recover.ps1. Compiled by `Add-Type -Path` under
 // .NET Framework 4.x (C# 5), so: no inline `out` declarations, no expression
-// bodies, no string interpolation, and zero single quotes (the whole file is
-// emitted inside a PowerShell single-quoted here-string).
+// bodies or string interpolation.
 using System;
 using System.Collections.Generic;
 using System.Runtime.InteropServices;
@@ -34,6 +33,9 @@ public static class CuaWts {
     [DllImport("kernel32.dll")]
     static extern bool CloseHandle(IntPtr h);
 
+    [DllImport("kernel32.dll", EntryPoint = "WTSGetActiveConsoleSessionId")]
+    public static extern int Console();
+
     [DllImport("advapi32.dll")]
     static extern bool OpenProcessToken(IntPtr p, uint a, out IntPtr t);
 
@@ -59,11 +61,11 @@ public static class CuaWts {
         return ids;
     }
 
-    // WTSUserName (WTSInfoClass 5) of one session, empty when it has none.
-    public static string User(int sessionId) {
+    // WTSUserName (5) or WTSDomainName (7) for the same session.
+    public static string User(int sessionId, int field = 5) {
         IntPtr p;
         int n;
-        if (!WTSQuerySessionInformationW(IntPtr.Zero, sessionId, 5, out p, out n)) return "";
+        if (!WTSQuerySessionInformationW(IntPtr.Zero, sessionId, field, out p, out n)) return "";
         try {
             return Marshal.PtrToStringUni(p);
         } finally {
@@ -77,13 +79,19 @@ public static class CuaWts {
     // does, and the check stays locale-free. The two-call sizing pattern sizes
     // the buffer from the token itself, so a token carrying many group SIDs
     // never fails with ERROR_INSUFFICIENT_BUFFER.
-    public static bool HasGroup(int processId, string groupSid) {
+    public static bool HasGroup(int processId, string groupSid, string ownerSid) {
         IntPtr p = OpenProcess(0x1000, false, processId);
         if (p == IntPtr.Zero) return false;
         try {
             IntPtr t;
             if (!OpenProcessToken(p, 8, out t)) return false;
             try {
+                // Match the owner and group on the same process token.
+                if (!String.IsNullOrEmpty(ownerSid)) {
+                    using (var id = new WindowsIdentity(t)) {
+                        if (id.User == null || id.User.Value != ownerSid) return false;
+                    }
+                }
                 int len = 0;
                 GetTokenInformation(t, 2, IntPtr.Zero, 0, out len);
                 if (len <= 0) return false;

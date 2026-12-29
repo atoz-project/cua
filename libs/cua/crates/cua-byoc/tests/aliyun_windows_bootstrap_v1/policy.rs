@@ -337,6 +337,9 @@ async fn requested_windows_mode_is_checked_before_dry_run_and_create() {
     c.no_public_ip = true;
     for (selector, reason) in [
         ("ecs-v1:m-import", "requires ecs-v1"),
+        ("prewarmed:m-import", "requires prewarmed"),
+        ("prewarmed:m-ready", "requires prewarmed"),
+        ("standard:m-a", "requires standard"),
         ("standard:m-ready", "requires standard"),
         ("m-partial", "missing cr-cua-bootstrap"),
         ("m-adapter", "missing cr-cua-bootstrap"),
@@ -383,11 +386,11 @@ async fn requested_windows_mode_is_checked_before_dry_run_and_create() {
     assert_eq!(plain.image_id, "m-import");
     assert_eq!(plain.bootstrap, WindowsBootstrapMode::Standard);
     assert_eq!(
-        api.validate_image_id(&c, "standard:m-a", "windows")
+        api.validate_image_id(&c, "prewarmed:m-a", "windows")
             .await
             .unwrap()
             .bootstrap,
-        WindowsBootstrapMode::Standard
+        WindowsBootstrapMode::AliyunPrewarmed
     );
 }
 

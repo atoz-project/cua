@@ -1447,6 +1447,7 @@ dependencies = [
  "hex",
  "hmac 0.12.1",
  "humantime",
+ "miniz_oxide 0.8.9",
  "rand 0.9.5",
  "reqwest 0.12.28",
  "serde",
