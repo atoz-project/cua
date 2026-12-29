@@ -395,6 +395,111 @@ async fn requested_windows_mode_is_checked_before_dry_run_and_create() {
 }
 
 #[tokio::test]
+async fn baked_desktops_preserve_capacity_in_preflight_pricing_and_launch() {
+    let (api, s, store) = start_fake(Duration::from_millis(5)).await;
+    store.save("LTAI_TEST_AK:secret123").unwrap();
+    let mut c = conn(&api);
+    c.no_public_ip = true;
+    for (id, size, metadata) in [
+        (
+            "m-small",
+            40,
+            tags(&[
+                ("cr-scenario", "cua"),
+                ("cr-session-mode", "prewarmed-autologon"),
+                ("cr-status", "accepted"),
+                ("cr-cold-boot-verified", "true"),
+            ]),
+        ),
+        ("m-typical", 60, accepted_ecs_v1_tags(None)),
+        ("m-large", 80, accepted_ecs_v1_tags(None)),
+        ("m-unknown", 0, accepted_ecs_v1_tags(None)),
+    ] {
+        let mut image = private_win_image(id, metadata);
+        image.size_gb = size;
+        s.lock().unwrap().add_image(image);
+        let mut spec = ProvisionSpec {
+            family: "windows".into(),
+            runtime: "native".into(),
+            ttl_secs: 3600,
+            cloud_image_id: Some(id.into()),
+            ..Default::default()
+        };
+        for wrong in [size + 40, size.saturating_sub(10)] {
+            spec.disk_gb = wrong;
+            let before = s.lock().unwrap().count_calls("RunInstances");
+            let err = api.prepare_provision(&c, &spec).await.unwrap_err();
+            assert!(matches!(err, Error::InvalidArgument(_)), "{err}");
+            assert!(!api.preflight_provision(&c, &spec).await.ok());
+            assert_eq!(s.lock().unwrap().count_calls("RunInstances"), before);
+        }
+        if size == 0 {
+            continue;
+        }
+        c.max_size = model::MaxSize::parse(&format!("8x32x{}", size - 1));
+        spec.disk_gb = 0;
+        let before = s.lock().unwrap().count_calls("RunInstances");
+        let err = api.prepare_provision(&c, &spec).await.unwrap_err();
+        assert!(err.to_string().contains("--max-size"), "{err}");
+        assert!(!api.preflight_provision(&c, &spec).await.ok());
+        assert_eq!(s.lock().unwrap().count_calls("RunInstances"), before);
+        c.max_size = model::MaxSize::parse(&format!("8x32x{size}"));
+        for requested in [0, size] {
+            spec.disk_gb = requested;
+            let prep = api.prepare_provision(&c, &spec).await.unwrap();
+            assert_eq!(prep.sizing.as_ref().unwrap().disk_gb, Some(size));
+            let mut prepared = spec.clone();
+            prep.apply_to(&mut prepared);
+            assert_eq!(cua_byoc::aliyun::system_disk_for(&prepared).0, size);
+            let report = api.preflight_provision(&c, &spec).await;
+            assert!(report.ok(), "{:?}", report.checks);
+            assert!(
+                report.checks.iter().any(|check| {
+                    check.detail.contains(prep.windows_bootstrap.as_str())
+                        && check.detail.contains(&format!("{size} GiB"))
+                }),
+                "{:?}",
+                report.checks
+            );
+            let run = s.lock().unwrap().calls_for("RunInstances").pop().unwrap();
+            assert_eq!(run.params["DryRun"], "true");
+            assert_eq!(run.params["SystemDisk.Size"], size.to_string());
+        }
+        c.max_size = None;
+    }
+}
+
+#[tokio::test]
+async fn ordinary_custom_image_dry_run_and_preparation_share_the_family_disk_floor() {
+    let (api, s, store) = start_fake(Duration::from_millis(5)).await;
+    store.save("LTAI_TEST_AK:secret123").unwrap();
+    let mut c = conn(&api);
+    let mut image = private_win_image("m-ordinary", BTreeMap::new());
+    image.size_gb = 30;
+    s.lock().unwrap().add_image(image);
+    let spec = ProvisionSpec {
+        family: "windows".into(),
+        runtime: "native".into(),
+        ttl_secs: 3600,
+        cloud_image_id: Some("standard:m-ordinary".into()),
+        disk_gb: 40,
+        ..Default::default()
+    };
+    c.max_size = model::MaxSize::parse("8x32x40");
+    let err = api.prepare_provision(&c, &spec).await.unwrap_err();
+    assert!(err.to_string().contains("--max-size"), "{err}");
+    assert!(!api.preflight_provision(&c, &spec).await.ok());
+    assert_eq!(s.lock().unwrap().count_calls("RunInstances"), 0);
+    c.max_size = None;
+    let prep = api.prepare_provision(&c, &spec).await.unwrap();
+    assert_eq!(prep.sizing.unwrap().disk_gb, Some(60));
+    let report = api.preflight_provision(&c, &spec).await;
+    assert!(report.ok(), "{:?}", report.checks);
+    let run = s.lock().unwrap().calls_for("RunInstances").pop().unwrap();
+    assert_eq!(run.params["SystemDisk.Size"], "60");
+}
+
+#[tokio::test]
 async fn accelerated_per_create_preflight_enforces_launch_constraints_before_dry_run() {
     let (api, s, store) = start_fake(Duration::from_millis(5)).await;
     store.save("LTAI_TEST_AK:secret123").unwrap();

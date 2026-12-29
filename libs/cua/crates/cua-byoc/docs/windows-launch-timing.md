@@ -85,6 +85,13 @@ the prefix, including after import. When
 declare strictly one `system` disk (missing, unknown, or attached-disk layouts
 fail closed).
 
+For `prewarmed` and `ecs-v1`, leave the system disk size unset or request
+exactly the image's `Size` in GiB. The selected image determines the size
+used for preflight, the price estimate and instance creation. A missing size,
+a different request or a size above the connection limit stops deployment.
+For more space, select a desktop tested at the larger size. The guest
+does not relocate Windows Recovery to resize the disk during startup.
+
 Accelerated launches require `--no-public-ip`, an isolated single-sandbox VM,
 and a finite TTL, keep direct `RunInstances` system disk only, preserve a fresh
 per-instance `RunInstances.Password` for the Deploy Account (never placed in

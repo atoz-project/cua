@@ -11,7 +11,7 @@ use serde_json::Value;
 
 use super::AliyunEcs;
 use super::client::ECS_API_VERSION;
-use super::sizing::system_disk_for;
+use super::sizing;
 use crate::api::Result;
 use crate::model::{Connection, ProvisionSpec, WindowsBootstrapMode, WindowsDiskMode};
 
@@ -49,6 +49,18 @@ pub struct ResolvedCloudImage {
     pub owner_alias: Option<String>,
     /// Selected Windows bootstrap contract derived from `DescribeImages` metadata and tags.
     pub bootstrap: WindowsBootstrapMode,
+}
+
+impl ResolvedCloudImage {
+    /// A baked desktop is verified only at its original system disk size.
+    pub(super) fn pinned_disk_gb(&self) -> Option<u32> {
+        match self.bootstrap {
+            WindowsBootstrapMode::Standard => None,
+            WindowsBootstrapMode::AliyunPrewarmed | WindowsBootstrapMode::AliyunEcsV1 { .. } => {
+                self.size_gb
+            }
+        }
+    }
 }
 
 fn is_headless_windows(img: &Value) -> bool {
@@ -483,6 +495,14 @@ pub(crate) async fn validate_image_id(
         .to_string();
     let bootstrap =
         classify_image_bootstrap(img, &resolved_id, &os_type, owner_alias.as_deref(), true)?;
+    if bootstrap != WindowsBootstrapMode::Standard {
+        let size = size_gb.ok_or_else(|| {
+            Error::InvalidArgument(format!(
+                "aliyun-ecs: baked desktop {resolved_id:?} is missing a valid system disk Size"
+            ))
+        })?;
+        sizing::validate_capped_disk(conn, size)?;
+    }
     if let Some(mode) = required
         && mode != bootstrap.as_str()
     {
@@ -628,7 +648,9 @@ pub(crate) async fn resolve_image_id(
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
         });
-    resolve_image_id_for_instance_type(api, conn, spec, instance_type_hint).await
+    let image = resolve_image_id_for_instance_type(api, conn, spec, instance_type_hint).await?;
+    sizing::image_disk_gb(conn, spec, &image)?;
+    Ok(image)
 }
 
 /// Resolves Cloud Image ID in precedence order within `spec.region_or(conn)`,
@@ -669,19 +691,6 @@ pub(crate) async fn resolve_image_id_for_instance_type(
                 .await?
         }
     };
-    let requested_or_default = if spec.disk_gb > 0 {
-        spec.disk_gb
-    } else {
-        system_disk_for(spec).0
-    };
-    if let Some(min_gb) = resolved.size_gb
-        && requested_or_default < min_gb
-    {
-        return Err(Error::InvalidArgument(format!(
-            "aliyun-ecs: requested disk size {requested_or_default} GiB is smaller than Cloud Image ID {:?} minimum size ({min_gb} GiB)",
-            resolved.image_id
-        )));
-    }
     if resolved.os_type.is_empty() {
         resolved.os_type = target_os.to_string();
     }

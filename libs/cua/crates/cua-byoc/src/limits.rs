@@ -33,6 +33,22 @@ pub fn check_new_machine(
     check_new_machine_with_disk(conn, title, vcpus, memory_mb, None, usd_per_hour, spent)
 }
 
+/// Apply the connection's disk limit to an actual or requested disk size.
+pub(crate) fn check_disk_limit(conn: &Connection, title: &str, d: u32) -> Result<()> {
+    if let Some(max) = conn.max_size
+        && let Some(max_d) = max.disk_gib
+        && d > max_d
+    {
+        return Err(Error::InvalidArgument(format!(
+            "refused: {title} allows disks up to {max_d} GB, and this one needs {d} GB. \
+                 Ask for a smaller disk, or raise the limit with \
+                 `cua cloud connect {} --max-size {}x{}x<disk_gb>`.",
+            conn.provider, max.vcpu, max.mem_gib,
+        )));
+    }
+    Ok(())
+}
+
 /// [`check_new_machine`] plus optional boot disk size (`disk_gb`) checked
 /// against `conn.max_size.disk_gib` when set.
 pub fn check_new_machine_with_disk(
@@ -59,17 +75,9 @@ pub fn check_new_machine_with_disk(
                 conn.provider,
             )));
         }
-        if let Some(d) = disk_gb
-            && !max.fits_disk(d)
-            && let Some(max_d) = max.disk_gib
-        {
-            return Err(Error::InvalidArgument(format!(
-                "refused: {title} allows disks up to {max_d} GB, and this one needs {d} GB. \
-                 Ask for a smaller disk, or raise the limit with \
-                 `cua cloud connect {} --max-size {}x{}x<disk_gb>`.",
-                conn.provider, max.vcpu, max.mem_gib,
-            )));
-        }
+    }
+    if let Some(disk_gb) = disk_gb {
+        check_disk_limit(conn, title, disk_gb)?;
     }
     if let Some(budget) = conn.budget_usd_month {
         if spent >= budget {

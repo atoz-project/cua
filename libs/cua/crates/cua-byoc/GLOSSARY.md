@@ -13,7 +13,7 @@ A cloud provider's operating-system image identifier (such as an Alibaba Cloud E
 _Avoid_: sandbox image, container image
 
 **Windows Image Selector**:
-A **Cloud Image ID** and an optional required first-boot mode for a Windows **Direct VM Sandbox**. The requirement belongs to the deployment choosing the image.
+A **Cloud Image ID** and an optional required first-boot mode for a Windows **Direct VM Sandbox**. The deployment chooses the required mode. Verified prewarmed and accelerated desktops inherit the image’s tested system disk capacity.
 _Avoid_: image tag, provider ID
 
 **Sandbox Image**:

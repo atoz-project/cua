@@ -34,10 +34,10 @@ async fn accelerated_static_and_account_create_emit_v1_envelope_with_fresh_deplo
             available_ip_address_count: Some(128),
             ..Default::default()
         });
-        f.add_image(private_win_image(
-            "m-accel-static",
-            accepted_ecs_v1_tags(Some("standard")),
-        ));
+        let mut desktop =
+            private_win_image("m-accel-static", accepted_ecs_v1_tags(Some("standard")));
+        desktop.size_gb = 80;
+        f.add_image(desktop);
         f.add_image(private_win_image(
             "m-ordinary-stock",
             tags(&[("cr-status", "accepted"), ("cr-cold-boot-verified", "true")]),
@@ -122,6 +122,7 @@ async fn accelerated_static_and_account_create_emit_v1_envelope_with_fresh_deplo
         run_call.params.get("ImageId").map(String::as_str),
         Some("m-accel-static")
     );
+    assert_eq!(run_call.params["SystemDisk.Size"], "80");
     assert_eq!(
         run_call
             .params

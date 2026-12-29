@@ -69,7 +69,7 @@ use crate::bootstrap::{VmBoot, WindowsVmBoot, cloud_init, linux_native_cloud_ini
 use crate::model::{self, Connection, ProvisionSpec, Resource, Tier, now};
 use crate::relay::{ConnectionRelay, RelayAccess};
 use crate::state::Store;
-use crate::target::{create_family, resolve_kind_and_runtime, validate_custom_create_options};
+use crate::target::{CreateTarget, create_family, resolve_create_target, resolve_kind_and_runtime};
 
 /// How long a new cloud machine may take to come online on the relay: a
 /// VM's first boot installs Docker or runs Windows `vminit`, binary download, and AutoLogon reboot.
@@ -888,20 +888,13 @@ impl cua_sandbox_core::Provider for CloudSandboxes {
             && matches!(family, "linux" | "linux-slim")
             && effective_runtime == "native";
         crate::bootstrap::validate_env_keys(&spec.env, is_linux_native)?;
-        let (cloud_image_id, spec_instance_type) =
-            validate_custom_create_options(self.api.as_ref(), spec)?;
-        let explicit_machine_type = spec_instance_type.or_else(|| {
-            conn.instance_type
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_string)
-        });
-        let machine_type_explicit = explicit_machine_type.is_some();
-        let mut machine_type = explicit_machine_type.unwrap_or_else(|| offer.machine_type.clone());
-        let disk_gb = spec
-            .disk_gb
-            .unwrap_or_else(|| self.api.default_disk_gb(family));
+        let CreateTarget {
+            cloud_image_id,
+            instance_type,
+            disk_gb,
+        } = resolve_create_target(self.api.as_ref(), &conn, family, spec)?;
+        let machine_type_explicit = instance_type.is_some();
+        let mut machine_type = instance_type.unwrap_or_else(|| offer.machine_type.clone());
         let owner = self.store.owner_id().map_err(Self::io)?;
         let created = now();
         let ttl_secs = match spec.ttl {

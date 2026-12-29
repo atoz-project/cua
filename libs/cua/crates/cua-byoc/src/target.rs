@@ -288,10 +288,18 @@ pub(crate) fn resolve_kind_and_runtime(
     Ok(("container", rt))
 }
 
-pub(crate) fn validate_custom_create_options(
+pub(crate) struct CreateTarget {
+    pub cloud_image_id: Option<String>,
+    pub instance_type: Option<String>,
+    pub disk_gb: u32,
+}
+
+pub(crate) fn resolve_create_target(
     api: &dyn CloudApi,
+    conn: &Connection,
+    family: &str,
     spec: &ProviderCreate,
-) -> Result<(Option<String>, Option<String>)> {
+) -> Result<CreateTarget> {
     if spec.disk_gb == Some(0) {
         return Err(Error::InvalidArgument(
             "disk_gb must be greater than 0".into(),
@@ -324,7 +332,30 @@ pub(crate) fn validate_custom_create_options(
             ));
         }
     }
-    Ok((cloud_image_id, spec_instance_type))
+    let instance_type = spec_instance_type.or_else(|| {
+        conn.instance_type
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+    });
+    // A Windows image can require its own capacity. Preserve omission
+    // until the provider knows which image it will boot.
+    let disk_gb = match spec.disk_gb {
+        Some(size) => size,
+        None if api.supports_custom_image_and_sizing()
+            && family == "windows"
+            && (cloud_image_id.is_some() || conn.windows_image_id.is_some()) =>
+        {
+            0
+        }
+        None => api.default_disk_gb(family),
+    };
+    Ok(CreateTarget {
+        cloud_image_id,
+        instance_type,
+        disk_gb,
+    })
 }
 
 #[cfg(test)]

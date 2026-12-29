@@ -86,12 +86,67 @@ pub(crate) fn default_instance_type_for(family: &str) -> &'static str {
 
 /// Resolves the `(size_gib, category)` system disk parameters for `spec`.
 pub fn system_disk_for(spec: &ProvisionSpec) -> (u32, &'static str) {
+    if spec.windows_bootstrap != model::WindowsBootstrapMode::Standard && spec.disk_gb > 0 {
+        return (spec.disk_gb, "cloud_essd");
+    }
     let min_gb = if spec.family == "windows" {
         WINDOWS_DEFAULT_DISK_GB
     } else {
         LINUX_DEFAULT_DISK_GB
     };
     (spec.disk_gb.max(min_gb), "cloud_essd")
+}
+
+/// Check requests before any ECS lookup. Windows images selected by ID
+/// may carry their own size, so the family floor must wait for DescribeImages.
+pub(super) fn validate_requested_disk(conn: &Connection, spec: &ProvisionSpec) -> Result<()> {
+    if spec.disk_gb != 0 {
+        validate_capped_disk(conn, spec.disk_gb)?;
+    }
+    if spec.family != "windows"
+        || (spec.cloud_image_id.is_none() && conn.windows_image_id.is_none())
+    {
+        validate_capped_disk(conn, system_disk_for(spec).0)?;
+    }
+    Ok(())
+}
+
+pub(super) fn validate_capped_disk(conn: &Connection, size: u32) -> Result<u32> {
+    validate_disk_gb(size)?;
+    crate::limits::check_disk_limit(conn, super::TITLE, size)?;
+    Ok(size)
+}
+
+/// Use the same validated capacity in preflight, pricing and provisioning.
+pub(super) fn image_disk_gb(
+    conn: &Connection,
+    spec: &ProvisionSpec,
+    image: &super::ResolvedCloudImage,
+) -> Result<u32> {
+    if let Some(size) = image.pinned_disk_gb() {
+        if spec.disk_gb != 0 && spec.disk_gb != size {
+            return Err(Error::InvalidArgument(format!(
+                "aliyun-ecs: baked desktop {:?} requires exactly {size} GiB, requested {} GiB",
+                image.image_id, spec.disk_gb
+            )));
+        }
+        return Ok(size);
+    }
+    let effective = system_disk_for(spec).0;
+    let requested = if spec.disk_gb != 0 {
+        spec.disk_gb
+    } else {
+        effective
+    };
+    if let Some(min_gb) = image.size_gb
+        && requested < min_gb
+    {
+        return Err(Error::InvalidArgument(format!(
+            "aliyun-ecs: requested disk size {requested} GiB is smaller than Cloud Image ID {:?} minimum size ({min_gb} GiB)",
+            image.image_id
+        )));
+    }
+    validate_capped_disk(conn, effective)
 }
 
 pub(crate) fn is_with_stock_category(cat: Option<&str>) -> bool {
@@ -699,6 +754,29 @@ pub(crate) async fn resolve_dynamic_instance_type_for_spec(
         Ok(sel) => sel,
         Err(_) => default_instance_selection(spec),
     }
+}
+
+pub(super) async fn select_compute(
+    api: &AliyunEcs,
+    conn: &Connection,
+    region: &str,
+    spec: &ProvisionSpec,
+) -> Result<ResolvedInstanceSelection> {
+    let explicit = spec.machine_type.trim();
+    if !spec.machine_type_explicit
+        && (explicit.is_empty() || explicit == default_instance_type_for(&spec.family))
+    {
+        return Ok(resolve_dynamic_instance_type_for_spec(api, conn, region, spec).await);
+    }
+    let (vcpus, memory_mb, usd_per_hour) =
+        lookup_instance_type(api, conn, region, explicit).await?;
+    Ok(ResolvedInstanceSelection {
+        instance_type: explicit.to_string(),
+        vcpus,
+        memory_mb,
+        usd_per_hour,
+        stock_zones: Vec::new(),
+    })
 }
 
 pub(crate) fn kinds_for(conn: &Connection) -> Vec<CloudKind> {

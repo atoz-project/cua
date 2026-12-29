@@ -63,6 +63,8 @@ use client::{
 };
 use net::{NetLocks, NetworkConfig};
 
+const TITLE: &str = "Alibaba Cloud ECS";
+
 /// Default Alibaba Cloud region when neither `--region` nor a CLI profile specifies one.
 pub const DEFAULT_REGION: &str = "cn-hangzhou";
 
@@ -301,7 +303,7 @@ impl CloudApi for AliyunEcs {
     }
 
     fn title(&self) -> &'static str {
-        "Alibaba Cloud ECS"
+        TITLE
     }
 
     fn tier(&self) -> Tier {
@@ -502,12 +504,7 @@ impl CloudApi for AliyunEcs {
         spec: &ProvisionSpec,
     ) -> Result<PreparedProvision> {
         Self::validate_family_runtime(spec)?;
-        if spec.disk_gb > 0 {
-            validate_disk_gb(spec.disk_gb)?;
-        }
-        let (effective_disk_gb, _disk_category) = system_disk_for(spec);
-        validate_disk_gb(effective_disk_gb)?;
-        let disk_usd = f64::from(effective_disk_gb) * ESSD_USD_PER_GB_HOUR;
+        sizing::validate_requested_disk(conn, spec)?;
 
         let region = spec.region_or(conn).to_string();
         let mut effective_conn = conn.clone();
@@ -516,53 +513,26 @@ impl CloudApi for AliyunEcs {
         }
 
         self.with_verified_account(conn, None, |_| async move {
-            let explicit = spec.machine_type.trim();
-            let (instance_type, vcpus, memory_mb, inst_usd, stock_zones) = if spec
-                .machine_type_explicit
-                || (!explicit.is_empty()
-                    && explicit != sizing::default_instance_type_for(&spec.family))
-            {
-                let (vcpus, memory_mb, inst_usd) =
-                    sizing::lookup_instance_type(self, &effective_conn, &region, explicit).await?;
-                (explicit.to_string(), vcpus, memory_mb, inst_usd, None)
-            } else {
-                let sel = sizing::resolve_dynamic_instance_type_for_spec(
-                    self,
-                    &effective_conn,
-                    &region,
-                    spec,
-                )
-                .await;
-                let zones = (!sel.stock_zones.is_empty()).then_some(sel.stock_zones);
-                (
-                    sel.instance_type,
-                    sel.vcpus,
-                    sel.memory_mb,
-                    sel.usd_per_hour,
-                    zones,
-                )
-            };
-
+            let compute = sizing::select_compute(self, &effective_conn, &region, spec).await?;
             let resolved_image = image::resolve_image_id_for_instance_type(
                 self,
                 &effective_conn,
                 spec,
-                Some(&instance_type),
+                Some(&compute.instance_type),
             )
             .await?;
-
             launch::validate_bootstrap(&effective_conn, Some(spec), resolved_image.bootstrap)?;
-
+            let disk_gb = sizing::image_disk_gb(&effective_conn, spec, &resolved_image)?;
             Ok(PreparedProvision {
                 sizing: Some(ResolvedSizing {
-                    machine_type: Some(instance_type),
-                    vcpus,
-                    memory_mb,
-                    disk_gb: Some(effective_disk_gb),
-                    usd_per_hour: inst_usd + disk_usd,
+                    machine_type: Some(compute.instance_type),
+                    vcpus: compute.vcpus,
+                    memory_mb: compute.memory_mb,
+                    disk_gb: Some(disk_gb),
+                    usd_per_hour: compute.usd_per_hour + f64::from(disk_gb) * ESSD_USD_PER_GB_HOUR,
                 }),
                 cloud_image_id: Some(resolved_image.image_id),
-                candidate_zones: stock_zones,
+                candidate_zones: (!compute.stock_zones.is_empty()).then_some(compute.stock_zones),
                 windows_bootstrap: resolved_image.bootstrap,
             })
         })
@@ -615,6 +585,7 @@ impl CloudApi for AliyunEcs {
                         ));
                     }
                     validate_disk_gb(spec.disk_gb)?;
+                    sizing::validate_capped_disk(&effective_conn, system_disk_for(spec).0)?;
                     spec
                 } else {
                     let prep = self.prepare_provision(conn, spec).await?;

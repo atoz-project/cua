@@ -867,7 +867,8 @@ pub struct ProvisionSpec {
     /// Whether `machine_type` was explicitly requested by the user/connection
     /// (`--instance-type`), disabling automatic availability fallback.
     pub machine_type_explicit: bool,
-    /// Boot disk in GiB.
+    /// Boot disk in GiB. Before preparation, zero defers the choice
+    /// to the provider. A user-supplied zero is rejected at entry.
     pub disk_gb: u32,
     /// VM tier: the cloud-init user data (runs the image with Docker and
     /// joins the relay).
