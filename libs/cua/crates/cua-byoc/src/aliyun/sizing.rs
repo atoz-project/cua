@@ -117,6 +117,29 @@ pub(super) fn validate_capped_disk(conn: &Connection, size: u32) -> Result<u32> 
     Ok(size)
 }
 
+impl super::ResolvedCloudImage {
+    /// A baked desktop is verified only at its original system disk size.
+    pub(super) fn pinned_disk_gb(&self) -> Option<u32> {
+        match self.bootstrap {
+            model::WindowsBootstrapMode::Standard => None,
+            model::WindowsBootstrapMode::AliyunPrewarmed
+            | model::WindowsBootstrapMode::AliyunEcsV1 { .. } => self.size_gb,
+        }
+    }
+
+    pub(super) fn for_instance_type(self, instance_type: Option<&str>) -> Result<Self> {
+        if let Some(profile) = self.vm_profile.as_deref()
+            && Some(profile) != instance_type
+        {
+            return Err(Error::InvalidArgument(format!(
+                "aliyun-ecs: baked desktop {:?} requires --instance-type {profile}",
+                self.image_id
+            )));
+        }
+        Ok(self)
+    }
+}
+
 /// Use the same validated capacity in preflight, pricing and provisioning.
 pub(super) fn image_disk_gb(
     conn: &Connection,

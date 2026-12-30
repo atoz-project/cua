@@ -59,18 +59,6 @@ pub struct ResolvedCloudImage {
     pub vm_profile: Option<String>,
 }
 
-impl ResolvedCloudImage {
-    /// A baked desktop is verified only at its original system disk size.
-    pub(super) fn pinned_disk_gb(&self) -> Option<u32> {
-        match self.bootstrap {
-            WindowsBootstrapMode::Standard => None,
-            WindowsBootstrapMode::AliyunPrewarmed | WindowsBootstrapMode::AliyunEcsV1 { .. } => {
-                self.size_gb
-            }
-        }
-    }
-}
-
 fn is_headless_windows(img: &Value) -> bool {
     ["ImageId", "ImageName", "OSName", "OSNameEn"]
         .into_iter()
@@ -272,6 +260,11 @@ fn classify_image_bootstrap(
 ) -> Result<(WindowsBootstrapMode, Option<String>)> {
     let mut tags = parse_image_tags(img, image_id)?;
     let vm_profile = tags.remove(TAG_VM_PROFILE);
+    if tags.contains_key("cr-deployment") && vm_profile.is_none() {
+        return Err(Error::InvalidArgument(format!(
+            "aliyun-ecs: Cloud Image ID {image_id:?} is missing {TAG_VM_PROFILE}"
+        )));
+    }
     let Some(cap) = tags.get(TAG_CUA_BOOTSTRAP).map(String::as_str) else {
         // These tags are emitted only for accelerated images. A partial tag
         // copy must not route the stock logon script into an accelerated VM.
@@ -717,15 +710,7 @@ pub(crate) async fn resolve_image_id_for_instance_type(
     if resolved.os_type.is_empty() {
         resolved.os_type = target_os.to_string();
     }
-    if let Some(profile) = resolved.vm_profile.as_deref()
-        && Some(profile) != instance_type
-    {
-        return Err(Error::InvalidArgument(format!(
-            "aliyun-ecs: baked desktop {:?} requires --instance-type {profile}",
-            resolved.image_id
-        )));
-    }
-    Ok(resolved)
+    resolved.for_instance_type(instance_type)
 }
 
 #[cfg(test)]

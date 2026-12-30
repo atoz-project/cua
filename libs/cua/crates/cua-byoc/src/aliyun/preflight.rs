@@ -438,7 +438,9 @@ pub(crate) async fn run_preflight_test(api: &AliyunEcs, conn: &Connection) -> Te
             (&conn.linux_image_id, "linux", "linux_image", linux_type),
         ] {
             if let Some(id) = id {
-                let image = image::validate_image_id(api, conn, &conn.region, id, os).await;
+                let image = image::validate_image_id(api, conn, &conn.region, id, os)
+                    .await
+                    .and_then(|image| image.for_instance_type(Some(&instance_type)));
                 if let Some(image) = check_image(&mut t, conn, None, check, image) {
                     dry_run_targets.push((image, instance_type));
                 }

@@ -450,8 +450,30 @@ async fn vm_capture_requires_matching_hardware_before_dry_run_or_create() {
     );
     assert!(!api.preflight_provision(&c, &spec).await.ok());
     assert_eq!(s.lock().unwrap().count_calls("RunInstances"), 0);
+    c.windows_image_id = Some("ecs-v1:m-vm".into());
+    c.instance_type = Some("ecs.c6.xlarge".into());
+    let report = api.test(&c).await;
+    assert!(
+        report
+            .checks
+            .iter()
+            .any(|x| x.detail.contains("--instance-type ecs.hfc6.xlarge")),
+        "{:?}",
+        report.checks
+    );
+    assert_eq!(s.lock().unwrap().count_calls("RunInstances"), 0);
     spec.machine_type = "ecs.hfc6.xlarge".into();
     api.prepare_provision(&c, &spec).await.unwrap();
+    let mut partial = accepted_ecs_v1_tags(None);
+    partial.insert("cr-deployment".into(), "imds-v1".into());
+    s.lock()
+        .unwrap()
+        .add_image(private_win_image("m-incomplete", partial));
+    let err = api
+        .validate_image_id(&c, "m-incomplete", "windows")
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("cr-vm-profile"));
 }
 
 #[tokio::test]
