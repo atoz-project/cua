@@ -464,6 +464,17 @@ async fn vm_capture_requires_matching_hardware_before_dry_run_or_create() {
     assert_eq!(s.lock().unwrap().count_calls("RunInstances"), 0);
     spec.machine_type = "ecs.hfc6.xlarge".into();
     api.prepare_provision(&c, &spec).await.unwrap();
+    c.instance_type = Some("ecs.hfc6.xlarge".into());
+    spec.machine_type = "ecs.c7.xlarge".into();
+    spec.machine_type_explicit = false;
+    api.resolve_image_id(&c, &spec).await.unwrap();
+    let prepared = api.prepare_provision(&c, &spec).await.unwrap();
+    assert_eq!(
+        prepared.sizing.unwrap().machine_type.as_deref(),
+        Some("ecs.hfc6.xlarge")
+    );
+    spec.machine_type_explicit = true;
+    assert!(api.resolve_image_id(&c, &spec).await.is_err());
     let mut partial = accepted_ecs_v1_tags(None);
     partial.insert("cr-deployment".into(), "imds-v1".into());
     s.lock()

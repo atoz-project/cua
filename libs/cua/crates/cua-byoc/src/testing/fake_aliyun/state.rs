@@ -324,6 +324,7 @@ impl FakeImage {
         }
         if let Some(is_public) = self.is_public {
             item["IsPublic"] = json!(is_public);
+            item["IsSelfShared"] = json!("False");
         }
         if let Some(ref mappings) = self.disk_device_mappings {
             let rows: Vec<Value> = mappings

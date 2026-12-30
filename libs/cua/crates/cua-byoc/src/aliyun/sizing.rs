@@ -779,18 +779,39 @@ pub(crate) async fn resolve_dynamic_instance_type_for_spec(
     }
 }
 
+/// Apply the same precedence to image checks, preflight and provisioning.
+/// An implicit family default is a placeholder, not an explicit machine choice.
+pub(super) fn configured_instance_type<'a>(
+    conn: &'a Connection,
+    spec: &'a ProvisionSpec,
+) -> Result<Option<&'a str>> {
+    let requested = spec.machine_type.trim();
+    if spec.machine_type_explicit && requested.is_empty() {
+        return Err(Error::InvalidArgument(
+            "aliyun-ecs: instance_type cannot be empty".into(),
+        ));
+    }
+    if spec.machine_type_explicit
+        || (!requested.is_empty() && requested != default_instance_type_for(&spec.family))
+    {
+        return Ok(Some(requested));
+    }
+    Ok(conn
+        .instance_type
+        .as_deref()
+        .map(str::trim)
+        .filter(|v| !v.is_empty()))
+}
+
 pub(super) async fn select_compute(
     api: &AliyunEcs,
     conn: &Connection,
     region: &str,
     spec: &ProvisionSpec,
 ) -> Result<ResolvedInstanceSelection> {
-    let explicit = spec.machine_type.trim();
-    if !spec.machine_type_explicit
-        && (explicit.is_empty() || explicit == default_instance_type_for(&spec.family))
-    {
+    let Some(explicit) = configured_instance_type(conn, spec)? else {
         return Ok(resolve_dynamic_instance_type_for_spec(api, conn, region, spec).await);
-    }
+    };
     let (vcpus, memory_mb, usd_per_hour) =
         lookup_instance_type(api, conn, region, explicit).await?;
     Ok(ResolvedInstanceSelection {

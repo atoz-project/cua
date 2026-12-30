@@ -12,7 +12,7 @@ use super::AliyunEcs;
 use super::client::{ECS_API_VERSION, STS_API_VERSION, validate_region};
 use super::existing_vpc::{self, ExistingVpcInfo};
 use super::sizing::{
-    default_instance_type_for, image_disk_gb, lookup_instance_type, query_available_instance_types,
+    configured_instance_type, image_disk_gb, lookup_instance_type, query_available_instance_types,
     target_compute_for, try_resolve_dynamic_instance_type_for_spec, validate_requested_disk,
 };
 use super::{image, launch};
@@ -529,27 +529,12 @@ pub(crate) async fn run_preflight_for_spec(
         .as_ref()
         .map(|info| (info.vpc_id.as_str(), info.vswitch_id.as_str()));
 
-    let spec_explicit = spec.machine_type.trim();
-    let explicit_type = if spec.machine_type_explicit {
-        if spec_explicit.is_empty() {
-            t.check(
-                "machine",
-                false,
-                "aliyun-ecs: instance_type cannot be empty",
-            );
+    let explicit_type = match configured_instance_type(&effective_conn, spec) {
+        Ok(machine) => machine.map(str::to_owned),
+        Err(err) => {
+            t.check("machine", false, err.to_string());
             return t;
         }
-        Some(spec_explicit.to_string())
-    } else if !spec_explicit.is_empty() && spec_explicit != default_instance_type_for(&spec.family)
-    {
-        Some(spec_explicit.to_string())
-    } else {
-        effective_conn
-            .instance_type
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_string)
     };
 
     let target_type = if let Some(ref custom_type) = explicit_type {

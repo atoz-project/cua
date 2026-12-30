@@ -260,6 +260,16 @@ fn classify_image_bootstrap(
 ) -> Result<(WindowsBootstrapMode, Option<String>)> {
     let mut tags = parse_image_tags(img, image_id)?;
     let vm_profile = tags.remove(TAG_VM_PROFILE);
+    if vm_profile.is_some()
+        && img["IsSelfShared"].as_bool() != Some(false)
+        && !img["IsSelfShared"]
+            .as_str()
+            .is_some_and(|v| v.eq_ignore_ascii_case("false"))
+    {
+        return Err(Error::InvalidArgument(format!(
+            "aliyun-ecs: VM image {image_id:?} requires IsSelfShared=false"
+        )));
+    }
     if tags.contains_key("cr-deployment") && vm_profile.is_none() {
         return Err(Error::InvalidArgument(format!(
             "aliyun-ecs: Cloud Image ID {image_id:?} is missing {TAG_VM_PROFILE}"
@@ -656,14 +666,7 @@ pub(crate) async fn resolve_image_id(
     conn: &Connection,
     spec: &ProvisionSpec,
 ) -> Result<ResolvedCloudImage> {
-    let instance_type_hint = (!spec.machine_type.trim().is_empty())
-        .then_some(spec.machine_type.trim())
-        .or_else(|| {
-            conn.instance_type
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-        });
+    let instance_type_hint = sizing::configured_instance_type(conn, spec)?;
     let image = resolve_image_id_for_instance_type(api, conn, spec, instance_type_hint).await?;
     sizing::image_disk_gb(conn, spec, &image)?;
     Ok(image)
@@ -678,34 +681,24 @@ pub(crate) async fn resolve_image_id_for_instance_type(
     instance_type: Option<&str>,
 ) -> Result<ResolvedCloudImage> {
     let region = spec.region_or(conn);
-    let target_os = if spec.family == "windows" {
-        "windows"
+    let (target_os, default) = if spec.family == "windows" {
+        ("windows", conn.windows_image_id.as_deref())
     } else {
-        "linux"
+        ("linux", conn.linux_image_id.as_deref())
     };
-    let mut resolved = if let Some(per_create) = spec
-        .cloud_image_id
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        let mut img = validate_image_id(api, conn, region, per_create, target_os).await?;
-        img.source = "per-create";
-        img
+    let requested = [
+        ("per-create", spec.cloud_image_id.as_deref()),
+        ("connection-default", default),
+    ]
+    .into_iter()
+    .find_map(|(source, raw)| Some((source, raw?.trim())).filter(|(_, id)| !id.is_empty()));
+    let mut resolved = if let Some((source, id)) = requested {
+        let mut image = validate_image_id(api, conn, region, id, target_os).await?;
+        image.source = source;
+        image
     } else {
-        let conn_default = if target_os == "windows" {
-            conn.windows_image_id.as_deref()
-        } else {
-            conn.linux_image_id.as_deref()
-        };
-        if let Some(def_id) = conn_default.map(str::trim).filter(|s| !s.is_empty()) {
-            let mut img = validate_image_id(api, conn, region, def_id, target_os).await?;
-            img.source = "connection-default";
-            img
-        } else {
-            resolve_official_image_for_instance_type(api, conn, region, target_os, instance_type)
-                .await?
-        }
+        resolve_official_image_for_instance_type(api, conn, region, target_os, instance_type)
+            .await?
     };
     if resolved.os_type.is_empty() {
         resolved.os_type = target_os.to_string();
@@ -716,6 +709,22 @@ pub(crate) async fn resolve_image_id_for_instance_type(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn vm_images_require_positive_unshared_evidence() {
+        for shared in [
+            serde_json::json!(true),
+            serde_json::json!("True"),
+            Value::Null,
+        ] {
+            let img = serde_json::json!({"IsSelfShared": shared, "Tags": {"Tag": [
+                {"TagKey": TAG_VM_PROFILE, "TagValue": "ecs.hfc6.xlarge"}
+            ]}});
+            let err =
+                classify_image_bootstrap(&img, "m-vm", "windows", Some("self"), true).unwrap_err();
+            assert!(err.to_string().contains("IsSelfShared"));
+        }
+    }
 
     #[test]
     fn pick_official_image_requires_explicit_available_status() {
