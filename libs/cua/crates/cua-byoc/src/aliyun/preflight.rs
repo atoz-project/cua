@@ -117,6 +117,38 @@ fn format_scope(region: &str, target_zone: Option<&str>) -> String {
     }
 }
 
+async fn preflight_types(
+    api: &AliyunEcs,
+    conn: &Connection,
+    target_zone: Option<&str>,
+    spec: Option<&ProvisionSpec>,
+    t: &mut Tested,
+) -> Option<Vec<String>> {
+    // A previously resolved automatic choice may populate machine_type.
+    // Only the original request or connection authorizes non-replenishing stock.
+    let explicit = match spec {
+        Some(spec) if spec.machine_type_explicit => Some(spec.machine_type.trim()),
+        _ => conn.instance_type.as_deref().map(str::trim),
+    };
+    match query_available_instance_types(api, conn, &conn.region, None, None, target_zone, explicit)
+        .await
+    {
+        Ok(available) if !available.is_empty() => {
+            return Some(available.into_iter().map(|(name, _)| name).collect());
+        }
+        Ok(_) => {
+            let scope = format_scope(&conn.region, target_zone);
+            t.check(
+                "machine",
+                false,
+                format!("no PostPaid ECS instance types available in {scope}"),
+            );
+        }
+        Err(e) => t.check("machine", false, e.to_string()),
+    }
+    None
+}
+
 async fn validate_explicit_instance_type(
     api: &AliyunEcs,
     conn: &Connection,
@@ -282,33 +314,8 @@ pub(crate) async fn run_preflight_test(api: &AliyunEcs, conn: &Connection) -> Te
         .as_ref()
         .map(|info| (info.vpc_id.as_str(), info.vswitch_id.as_str()));
 
-    let available_types: Vec<String> = match query_available_instance_types(
-        api,
-        conn,
-        &conn.region,
-        None,
-        None,
-        target_zone,
-    )
-    .await
-    {
-        Ok(available) => {
-            let list: Vec<String> = available.into_iter().map(|(id, _)| id).collect();
-            if list.is_empty() {
-                let scope = format_scope(&conn.region, target_zone);
-                t.check(
-                    "machine",
-                    false,
-                    format!("no PostPaid ECS instance types available in {scope}"),
-                );
-                return t;
-            }
-            list
-        }
-        Err(e) => {
-            t.check("machine", false, e.to_string());
-            return t;
-        }
+    let Some(available_types) = preflight_types(api, conn, target_zone, None, &mut t).await else {
+        return t;
     };
 
     let windows_only = conn.windows_image_id.is_some() && conn.linux_image_id.is_none();
@@ -538,33 +545,10 @@ pub(crate) async fn run_preflight_for_spec(
     };
 
     let target_type = if let Some(ref custom_type) = explicit_type {
-        let available_types: Vec<String> = match query_available_instance_types(
-            api,
-            &effective_conn,
-            &region,
-            None,
-            None,
-            target_zone,
-        )
-        .await
-        {
-            Ok(available) => {
-                let list: Vec<String> = available.into_iter().map(|(id, _)| id).collect();
-                if list.is_empty() {
-                    let scope = format_scope(&region, target_zone);
-                    t.check(
-                        "machine",
-                        false,
-                        format!("no PostPaid ECS instance types available in {scope}"),
-                    );
-                    return t;
-                }
-                list
-            }
-            Err(e) => {
-                t.check("machine", false, e.to_string());
-                return t;
-            }
+        let Some(available_types) =
+            preflight_types(api, &effective_conn, target_zone, Some(spec), &mut t).await
+        else {
+            return t;
         };
         let Some(validated) = validate_explicit_instance_type(
             api,

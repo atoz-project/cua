@@ -507,3 +507,83 @@ async fn direct_provision_unprepared_cloud_image_id_runs_prepare_and_fails_valid
     cua_byoc::api::PreparedProvision::default().apply_to(&mut spec);
     assert!(spec.prepared);
 }
+
+#[tokio::test]
+async fn preflight_allows_remaining_stock_only_for_the_requested_type_and_zone() {
+    let (api, state, _) = start_fake(Duration::from_millis(5)).await;
+    api.stage_secret(&Target {
+        provider: "aliyun-ecs".into(),
+        token: Some("LTAI_TEST_AK:secret123".into()),
+        ..Default::default()
+    });
+    let sku = "ecs.c6.xlarge";
+    let zone = |id: &str, stock: &str| {
+        serde_json::json!({
+            "RegionId": "cn-beijing", "ZoneId": id, "Status":"Available",
+            "AvailableResources":{"AvailableResource":[{
+                "Type":"InstanceType","SupportedResources":{"SupportedResource":[
+                    {"Value":sku, "Status":"Available", "StatusCategory":stock}
+                ]}
+            }]}
+        })
+    };
+    let mut conn = model::Connection {
+        provider: "aliyun-ecs".into(),
+        region: "cn-beijing".into(),
+        ..Default::default()
+    };
+    conn.vpc_id = Some("vpc-stock".into());
+    conn.vswitch_id = Some("vsw-stock".into());
+    conn.instance_type = Some(sku.into());
+    {
+        let mut f = state.lock().unwrap();
+        f.add_instance_type(sku, 4, 8.0);
+        f.seed_vpc(FakeVpc {
+            vpc_id: "vpc-stock".into(),
+            region_id: conn.region.clone(),
+            status: "Available".into(),
+            ..Default::default()
+        });
+        f.seed_vswitch(FakeVSwitch {
+            vpc_id: "vpc-stock".into(),
+            vswitch_id: "vsw-stock".into(),
+            zone_id: "cn-beijing-h".into(),
+            region_id: conn.region.clone(),
+            status: "Available".into(),
+            available_ip_address_count: Some(64),
+            ..Default::default()
+        });
+        f.available_zones_override = Some(vec![zone("cn-beijing-h", "ClosedWithStock")]);
+    }
+    let connected = api.test(&conn).await;
+    assert!(connected.ok(), "{:?}", connected.checks);
+    conn.instance_type = None;
+    let mut spec = ProvisionSpec {
+        family: "windows".into(),
+        runtime: "native".into(),
+        disk_gb: 100,
+        machine_type: sku.into(),
+        machine_type_explicit: true,
+        ..Default::default()
+    };
+    let created = api.preflight_provision(&conn, &spec).await;
+    assert!(created.ok(), "{:?}", created.checks);
+    {
+        let f = state.lock().unwrap();
+        let dry_runs = f.calls_for("RunInstances");
+        assert!(dry_runs.len() >= 2);
+        for call in dry_runs {
+            assert_eq!(call.params["InstanceType"], sku);
+            assert_eq!(call.params["DryRun"], "true");
+        }
+        assert!(f.instances.is_empty());
+    }
+    spec.machine_type_explicit = false;
+    assert!(!api.preflight_provision(&conn, &spec).await.ok());
+    spec.machine_type_explicit = true;
+    state.lock().unwrap().available_zones_override = Some(vec![
+        zone("cn-beijing-h", "WithoutStock"),
+        zone("cn-beijing-i", "ClosedWithStock"),
+    ]);
+    assert!(!api.preflight_provision(&conn, &spec).await.ok());
+}

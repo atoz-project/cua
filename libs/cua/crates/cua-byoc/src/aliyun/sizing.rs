@@ -172,10 +172,6 @@ pub(super) fn image_disk_gb(
     validate_capped_disk(conn, effective)
 }
 
-pub(crate) fn is_with_stock_category(cat: Option<&str>) -> bool {
-    cat.map(str::trim) == Some("WithStock")
-}
-
 pub(crate) fn target_compute_for(spec: &ProvisionSpec) -> (u32, u32) {
     match spec.family.as_str() {
         "windows" => {
@@ -464,6 +460,7 @@ pub(crate) async fn query_available_instance_types(
     target_vcpus: Option<u32>,
     target_mem_gib: Option<u32>,
     target_zone: Option<&str>,
+    explicit_type: Option<&str>,
 ) -> Result<Vec<(String, Vec<String>)>> {
     let profile_hint = api.profile_hint(conn);
     let ecs = api.ecs_endpoint(region);
@@ -521,13 +518,7 @@ pub(crate) async fn query_available_instance_types(
                 .into_iter()
                 .flatten()
             {
-                if sr["Status"].as_str() == Some("Available")
-                    && is_with_stock_category(sr["StatusCategory"].as_str())
-                    && let Some(val) = sr["Value"]
-                        .as_str()
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                {
+                if let Some(val) = super::zones::available_instance_type(sr, explicit_type) {
                     let entry = zones_by_type.entry(val.to_string()).or_insert_with(|| {
                         order.push(val.to_string());
                         Vec::new()
@@ -739,6 +730,7 @@ pub(crate) async fn try_resolve_dynamic_instance_type_for_spec(
             Some(target_vcpus),
             mem_filter,
             target_zone.as_deref(),
+            None,
         )
         .await?;
         if cands.is_empty() {
@@ -878,12 +870,6 @@ mod tests {
 
     #[test]
     fn dynamic_instance_selection_filters_exclusions_and_ranks_mainstream_over_burstable() {
-        assert!(!is_with_stock_category(None));
-        assert!(!is_with_stock_category(Some("")));
-        assert!(is_with_stock_category(Some("WithStock")));
-        assert!(!is_with_stock_category(Some("ClosedWithStock")));
-        assert!(!is_with_stock_category(Some("WithoutStock")));
-
         for excluded in [
             ("ecs.c8y.xlarge", Some("ARM"), None),
             ("ecs.g8y.large", None, None),
