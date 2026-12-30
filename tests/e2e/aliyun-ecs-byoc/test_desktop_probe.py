@@ -958,13 +958,13 @@ class ProbeOrchestrationTests(unittest.TestCase):
             self.assertEqual(r3.error_code, "form_exited_early")
             self.assertEqual(cli3.typed, [])
 
-            # 4. Driver delivery stall (type_timeout) terminates the form process and retries.
+            # 4. Driver stall waits for the previous remote form to exit before retrying.
             c4 = FakeClock()
             cli4 = FakeCli(c4, type_rcs=[subprocess.TimeoutExpired(["cua"], 15.0), 0])
             r4 = self._run(home, cli4, c4, max_t3_attempts=2)
             self.assertTrue(r4.ok and r4.readback_matched and r4.window_closed)
             self.assertEqual(r4.failure_counts, {"type_timeout": 1})
-            self.assertTrue(cli4.procs[0].terminated)
+            self.assertEqual(cli4.procs[0].returncode, 0)
             self.assertEqual(len(cli4.procs), 2)
 
             # 5. Unconfirmed focus in readback result fails closed even when digits match.

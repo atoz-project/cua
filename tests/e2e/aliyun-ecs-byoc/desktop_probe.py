@@ -795,12 +795,17 @@ def probe(
         if len(digits) != DIGIT_COUNT or not digits.isascii() or not digits.isdigit():
             raise ValueError("digit_generator must return 12 ASCII decimal digits")
         trial_id = secrets.token_hex(6)
+        # The guest timer starts when the form opens. Its lifetime must include
+        # foreground confirmation as well as input, within the same T3 budget.
+        now = clock()
+        ready_deadline = min(t3_deadline, now + max(0.5, ready_timeout))
+        form_deadline = min(t3_deadline, ready_deadline + form_timeout)
         form_argv = ps_argv(
             build_textbox_form_script(
                 trial_id=trial_id,
                 expected_session=expected_session,
                 expected_user=expected_user,
-                timeout_ms=int(form_timeout * 1000),
+                timeout_ms=int((form_deadline - now) * 1000),
             )
         )
         ready_argv = ps_argv(build_desktop_inspect_script(ready_trial_id=trial_id))
@@ -822,9 +827,8 @@ def probe(
                 break
             continue
 
-        abort_target_mismatch = False
+        abort_retry = False
         try:
-            ready_deadline = min(t3_deadline, clock() + max(0.5, ready_timeout))
             ready_id, err = wait_ready(proc, ready_argv, ready_deadline, t3_deadline)
             fg_ok = ready_id is not None and err is None
             if ready_id is not None and err is None:
@@ -832,7 +836,7 @@ def probe(
                 target_err = _verify_do_target_file(safe_name, home_dir)
                 if target_err is not None:
                     err = target_err
-                    abort_target_mismatch = True
+                    abort_retry = True
                 elif proc.poll() is not None:
                     err = _classify_early_form_exit(proc)
                 elif clock() >= t3_deadline:
@@ -851,9 +855,8 @@ def probe(
                 if rem <= 0:
                     err = "t3_timeout"
                 else:
-                    wait_s = min(form_timeout + 5.0, rem)
                     matched, closed, err = _read_t3_result(
-                        proc, digits, expected_session, ready_id[0], ready_id[1], wait_s
+                        proc, digits, expected_session, ready_id[0], ready_id[1], rem
                     )
                     if matched and closed and err is None:
                         done_at = clock()
@@ -863,6 +866,14 @@ def probe(
                             return finish(
                                 True, None, max(0.0, done_at - started_monotonic), True, True, True
                             )
+            # Terminating the local CLI does not close a remote topmost form.
+            # Wait for it before another attempt, without extending the T3 stage.
+            if not abort_retry and attempt + 1 < attempt_limit and proc.poll() is None:
+                try:
+                    proc.communicate(timeout=max(0.0, t3_deadline - clock()))
+                    abort_retry = proc.returncode != 0
+                except (*_TIMEOUTS, *_CLI_ERRS):
+                    abort_retry = True
         finally:
             _cleanup_proc(proc)
 
@@ -870,7 +881,7 @@ def probe(
         last_err = err or "t3_timeout"
         failures[last_err] += 1
         if (
-            abort_target_mismatch
+            abort_retry
             or last_err == "t3_timeout"
             or attempt + 1 >= attempt_limit
             or not sleep_until(t3_deadline, retry_interval)
