@@ -419,6 +419,42 @@ async fn requested_windows_mode_is_checked_before_dry_run_and_create() {
 }
 
 #[tokio::test]
+async fn vm_capture_requires_matching_hardware_before_dry_run_or_create() {
+    let (api, s, store) = start_fake(Duration::from_millis(5)).await;
+    store.save("LTAI_TEST_AK:secret123").unwrap();
+    let mut c = conn(&api);
+    c.no_public_ip = true;
+    let mut metadata = accepted_ecs_v1_tags(None);
+    metadata.insert("cr-vm-profile".into(), "ecs.hfc6.xlarge".into());
+    let mut image = private_win_image("m-vm", metadata);
+    image.size_gb = 60;
+    {
+        let mut fake = s.lock().unwrap();
+        fake.add_image(image);
+        fake.add_instance_type("ecs.hfc6.xlarge", 4, 8.0);
+        fake.add_instance_type("ecs.c6.xlarge", 4, 8.0);
+    }
+    let mut spec = ProvisionSpec {
+        family: "windows".into(),
+        runtime: "native".into(),
+        machine_type: "ecs.c6.xlarge".into(),
+        machine_type_explicit: true,
+        ttl_secs: 3600,
+        cloud_image_id: Some("ecs-v1:m-vm".into()),
+        ..Default::default()
+    };
+    let err = api.prepare_provision(&c, &spec).await.unwrap_err();
+    assert!(
+        err.to_string().contains("--instance-type ecs.hfc6.xlarge"),
+        "{err}"
+    );
+    assert!(!api.preflight_provision(&c, &spec).await.ok());
+    assert_eq!(s.lock().unwrap().count_calls("RunInstances"), 0);
+    spec.machine_type = "ecs.hfc6.xlarge".into();
+    api.prepare_provision(&c, &spec).await.unwrap();
+}
+
+#[tokio::test]
 async fn baked_desktops_preserve_capacity_in_preflight_pricing_and_launch() {
     let (api, s, store) = start_fake(Duration::from_millis(5)).await;
     store.save("LTAI_TEST_AK:secret123").unwrap();

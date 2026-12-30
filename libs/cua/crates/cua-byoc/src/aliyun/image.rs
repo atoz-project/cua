@@ -35,6 +35,7 @@ pub const DISK_STANDARD: &str = "standard";
 pub const DISK_SYSTEM_ONLY: &str = "system-only";
 const TAG_SCENARIO: &str = "cr-scenario";
 const TAG_SESSION: &str = "cr-session-mode";
+const TAG_VM_PROFILE: &str = "cr-vm-profile";
 const TAG_ADAPTER: &str = "cr-bootstrap-adapter";
 const CUA_SCENARIO: &str = "cua";
 const PREWARMED_SESSION: &str = "prewarmed-autologon";
@@ -54,6 +55,8 @@ pub struct ResolvedCloudImage {
     pub owner_alias: Option<String>,
     /// Selected Windows bootstrap contract derived from `DescribeImages` metadata and tags.
     pub bootstrap: WindowsBootstrapMode,
+    /// Exact ECS hardware profile required by a VM-mode Windows capture.
+    pub vm_profile: Option<String>,
 }
 
 impl ResolvedCloudImage {
@@ -131,6 +134,7 @@ fn is_contract_tag_key(k: &str) -> bool {
             | TAG_SCENARIO
             | TAG_SESSION
             | TAG_ADAPTER
+            | TAG_VM_PROFILE
     )
 }
 
@@ -265,13 +269,14 @@ fn classify_image_bootstrap(
     os_type: &str,
     owner_alias: Option<&str>,
     explicit_request: bool,
-) -> Result<WindowsBootstrapMode> {
-    let tags = parse_image_tags(img, image_id)?;
+) -> Result<(WindowsBootstrapMode, Option<String>)> {
+    let mut tags = parse_image_tags(img, image_id)?;
+    let vm_profile = tags.remove(TAG_VM_PROFILE);
     let Some(cap) = tags.get(TAG_CUA_BOOTSTRAP).map(String::as_str) else {
         // These tags are emitted only for accelerated images. A partial tag
         // copy must not route the stock logon script into an accelerated VM.
         if !os_type.eq_ignore_ascii_case("windows") {
-            return Ok(WindowsBootstrapMode::Standard);
+            return Ok((WindowsBootstrapMode::Standard, None));
         }
         if tags.contains_key("cr-bootstrap-version")
             || tags.contains_key(TAG_ADAPTER)
@@ -286,6 +291,7 @@ fn classify_image_bootstrap(
         if tags.get(TAG_SCENARIO).map(String::as_str) == Some(CUA_SCENARIO)
             || tags.get(TAG_SESSION).map(String::as_str) == Some(PREWARMED_SESSION)
             || tags.contains_key(TAG_CUA_DISK)
+            || vm_profile.is_some()
             || tags.contains_key("cr-spacesd-version")
         {
             if !explicit_request
@@ -297,9 +303,9 @@ fn classify_image_bootstrap(
                 )));
             }
             require_accepted_desktop(&tags, image_id)?;
-            return Ok(WindowsBootstrapMode::AliyunPrewarmed);
+            return Ok((WindowsBootstrapMode::AliyunPrewarmed, vm_profile));
         }
-        return Ok(WindowsBootstrapMode::Standard);
+        return Ok((WindowsBootstrapMode::Standard, None));
     };
 
     if !explicit_request {
@@ -349,7 +355,7 @@ fn classify_image_bootstrap(
         }
     };
 
-    Ok(WindowsBootstrapMode::AliyunEcsV1 { disk_mode })
+    Ok((WindowsBootstrapMode::AliyunEcsV1 { disk_mode }, vm_profile))
 }
 
 fn parse_size_and_owner(img: &Value, default_owner: Option<&str>) -> (Option<u32>, Option<String>) {
@@ -508,7 +514,7 @@ pub(crate) async fn validate_image_id(
         .unwrap_or(image_id)
         .trim()
         .to_string();
-    let bootstrap =
+    let (bootstrap, vm_profile) =
         classify_image_bootstrap(img, &resolved_id, &os_type, owner_alias.as_deref(), true)?;
     if bootstrap != WindowsBootstrapMode::Standard {
         let size = size_gb.ok_or_else(|| {
@@ -533,6 +539,7 @@ pub(crate) async fn validate_image_id(
         source: "explicit",
         owner_alias,
         bootstrap,
+        vm_profile,
     })
 }
 
@@ -634,7 +641,7 @@ pub(crate) async fn resolve_official_image_for_instance_type(
         .to_string();
     let (size_gb, owner_alias) = parse_size_and_owner(&img, Some("system"));
     let os_type = if is_windows { "windows" } else { "linux" };
-    let bootstrap =
+    let (bootstrap, vm_profile) =
         classify_image_bootstrap(&img, &image_id, os_type, owner_alias.as_deref(), false)?;
     Ok(ResolvedCloudImage {
         image_id,
@@ -643,6 +650,7 @@ pub(crate) async fn resolve_official_image_for_instance_type(
         source: "official-fallback",
         owner_alias,
         bootstrap,
+        vm_profile,
     })
 }
 
@@ -708,6 +716,14 @@ pub(crate) async fn resolve_image_id_for_instance_type(
     };
     if resolved.os_type.is_empty() {
         resolved.os_type = target_os.to_string();
+    }
+    if let Some(profile) = resolved.vm_profile.as_deref()
+        && Some(profile) != instance_type
+    {
+        return Err(Error::InvalidArgument(format!(
+            "aliyun-ecs: baked desktop {:?} requires --instance-type {profile}",
+            resolved.image_id
+        )));
     }
     Ok(resolved)
 }
