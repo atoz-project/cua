@@ -471,6 +471,9 @@ def _read_t3_result(
     return True, True, None
 
 
+_COMMAND_TIMEOUT = 15.0
+
+
 def probe(
     binary: str | Path,
     name: str,
@@ -482,9 +485,11 @@ def probe(
     expected_user: str | None = DEFAULT_EXPECTED_USER,
     t2_timeout: float = 30.0,
     t3_timeout: float = 45.0,
-    ready_timeout: float = 12.0,
+    # On a cold ECS desktop the form and the first foreground read start
+    # concurrently. Allow another read of the same form within the T3 deadline.
+    ready_timeout: float = 30.0,
     form_timeout: float = 20.0,
-    cmd_timeout: float = 15.0,
+    cmd_timeout: float | None = None,
     retry_interval: float = 1.0,
     max_t3_attempts: int = 3,
     min_width: int = 320,
@@ -528,11 +533,13 @@ def probe(
     counters = _StageCounters()
     t2_seconds: float | None = None
 
-    def run_cli(argv: list[str], *, deadline: float) -> subprocess.CompletedProcess[str]:
+    def run_cli(
+        argv: list[str], *, deadline: float, default_timeout: float = _COMMAND_TIMEOUT
+    ) -> subprocess.CompletedProcess[str]:
         rem = deadline - clock()
         if rem <= 0:
             raise TimeoutError("stage_budget_exceeded")
-        call_timeout = min(cmd_timeout, rem)
+        call_timeout = min(default_timeout if cmd_timeout is None else cmd_timeout, rem)
         return runner(
             argv,
             env=dict(proc_env),
@@ -565,9 +572,10 @@ def probe(
         prefix: str,
         *,
         deadline: float,
+        default_timeout: float = _COMMAND_TIMEOUT,
     ) -> tuple[dict[str, object] | None, str | None]:
         try:
-            res = run_cli(argv, deadline=deadline)
+            res = run_cli(argv, deadline=deadline, default_timeout=default_timeout)
         except _TIMEOUTS:
             return None, f"{prefix}_timeout"
         except _CLI_ERRS:
@@ -638,6 +646,7 @@ def probe(
                 _T3_READY_SCHEMA,
                 "ready_check",
                 deadline=min(ready_deadline, stage_deadline),
+                default_timeout=math.inf,  # bounded by ready_deadline or an explicit command cap
             )
             if proc.poll() is not None:
                 return None, _classify_early_form_exit(proc)

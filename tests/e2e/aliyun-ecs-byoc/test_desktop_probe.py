@@ -443,6 +443,45 @@ class ProbeOrchestrationTests(unittest.TestCase):
             self.assertFalse(any(p.exists() for p in cli.shot_paths))
             self.assertNotIn(digits, json.dumps(res.to_dict()))
 
+    def test_a_stalled_first_desktop_inspection_leaves_time_for_retry(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            clock = FakeClock()
+            class StalledFirstInspect(FakeCli):
+                def run(self, argv: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+                    if not self.timeouts:
+                        self.timeouts.append(kwargs["timeout"])
+                        self.clock.sleep(kwargs["timeout"])
+                        raise subprocess.TimeoutExpired(argv, kwargs["timeout"])
+                    return super().run(argv, **kwargs)
+
+            cli = StalledFirstInspect(clock)
+            result = self._run(Path(tmp), cli, clock)
+            self.assertTrue(result.ok, result.failure_counts)
+            self.assertEqual(result.t2_attempts, 2)
+            self.assertEqual(cli.timeouts[:2], [15.0, 14.0])
+
+    def test_first_foreground_read_can_race_a_slow_form_launch(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            clock = FakeClock()
+            latencies = iter((15.2, 7.5))
+
+            def delayed_read(_home: Path, _procs: list[FakePopen]) -> None:
+                latency = next(latencies)
+                budget = cli.timeouts[-1] or 0
+                clock.sleep(min(budget, latency))
+                if latency > budget:
+                    raise subprocess.TimeoutExpired(["cua"], budget)
+
+            cli = FakeCli(
+                clock,
+                on_ready_check=delayed_read,
+                ready_checks=[_ready_confirmed(ready_file=False), _ready_confirmed()],
+            )
+            result = self._run(Path(tmp), cli, clock, max_t3_attempts=1)
+            self.assertTrue(result.ok, result.failure_counts)
+            self.assertEqual(len(cli.typed), 1)
+            self.assertTrue(result.foreground_confirmed and result.readback_matched and result.window_closed)
+
     def test_blocked_wrong_desktop_and_t3_wwahost_have_no_typing_side_effects(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             home = Path(tmp) / "home"

@@ -72,10 +72,12 @@ def build_desktop_inspect_script(*, ready_trial_id: str | None = None) -> str:
         cs = _WIN32_BASE_CS.format(cls="R", extra="")
         return (
             f"{ps_head}Add-Type @'\n{cs}'@\n"
-            "$s=(gps -Id $PID).SessionId;$fg=[R]::GetForegroundWindow();$fp=[uint32][R]::P($fg)\n"
             f"$rp=Join-Path $env:TEMP 'cua-t3-{ready_trial_id}.ready';$rf=$false;$fh=0;$fpid=0\n"
+            # Let the form finish creating its marker before sampling the foreground.
+            "for($i=0;$i -lt 20 -and -not [IO.File]::Exists($rp);$i++){Start-Sleep -Milliseconds 100}\n"
             "if(Test-Path -LiteralPath $rp){try{$j=[IO.File]::ReadAllText($rp)|ConvertFrom-Json;"
             "$rf=$true;$fh=[int64]$j.hwnd;$fpid=[int64]$j.pid}catch{}}\n"
+            "$s=(gps -Id $PID).SessionId;$fg=[R]::GetForegroundWindow();$fp=[uint32][R]::P($fg)\n"
             "$o=[ordered]@{ready_file=$rf;form_hwnd=$fh;form_pid=$fpid;fg_hwnd=$fg.ToInt64();"
             "fg_pid=[int64]$fp;fg_process=[R]::PN($fp);input_desktop=[R]::N();"
             "session=$s;active_console_session=[int64]([uint32][R]::WTSGetActiveConsoleSessionId())}\n"
