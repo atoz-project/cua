@@ -409,6 +409,8 @@ pub(crate) use static_relay::{
     clear_env_tokens, clear_static_relay_token, load_static_relay_token, probe_relay_check,
     remove_env_token, save_static_relay_token,
 };
+#[cfg(test)]
+pub(crate) use static_relay::{load_env_token, save_env_token};
 
 /// The relay gateway bearer: the account token plus this device's
 /// session header, fetched per call.

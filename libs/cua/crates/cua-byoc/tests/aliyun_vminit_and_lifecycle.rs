@@ -5719,10 +5719,20 @@ async fn failed_create_reports_allocated_origin_and_initializing_rollback_conver
     assert_eq!(record.region, "cn-hangzhou");
     let message = err.to_string();
     assert!(
+        message.contains("stopped before its sandbox came online")
+            && !message.contains("instance is initializing"),
+        "rollback failure must not replace the original create error: {message}"
+    );
+    assert!(
         message.contains(&format!("instance {}", record.id))
             && message.contains("cn-hangzhou")
             && message.contains("123456789012"),
         "create error must expose exact ID and origin: {message}"
+    );
+    assert_eq!(
+        fix.s.lock().unwrap().count_calls("DeleteInstance"),
+        4,
+        "persistent Initializing must exhaust the bounded rollback retry budget"
     );
     assert!(fix.s.lock().unwrap().instances.contains_key(&record.id));
 

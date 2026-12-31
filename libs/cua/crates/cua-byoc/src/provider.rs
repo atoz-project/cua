@@ -386,13 +386,33 @@ impl CloudSandboxes {
         }
     }
 
+    /// Returns `(durably_settled, confirmed_deleted)`.
     async fn rollback_delete_concrete(
         &self,
         scoped: &Connection,
         owner: &str,
         r: &Resource,
-    ) -> bool {
-        match self.api.delete(scoped, r, owner).await {
+    ) -> (bool, bool) {
+        let mut result = self.api.delete(scoped, r, owner).await;
+        let mut retry = 1;
+        while let Err(e) = &result {
+            if !retryable_rollback_delete_error(self.api.name(), &r.resource_type, e) {
+                break;
+            }
+            let Some(wait) = crate::api::retry_backoff(retry) else {
+                break;
+            };
+            tracing::info!(
+                resource = %r.id,
+                retry,
+                delay_ms = wait.as_millis(),
+                "transient Aliyun initialization during rollback; retrying delete"
+            );
+            tokio::time::sleep(wait).await;
+            result = self.api.delete(scoped, r, owner).await;
+            retry += 1;
+        }
+        match result {
             Ok(()) => {
                 let _ = self.store.mark_confirmed_deleted(r, &scoped.account);
                 let forgotten = self.store.forget(r).is_ok();
@@ -403,7 +423,7 @@ impl CloudSandboxes {
                     "ok",
                     "the create failed",
                 ));
-                forgotten
+                (forgotten, true)
             }
             Err(e) => {
                 self.store.audit(audit::of_resource(
@@ -416,8 +436,9 @@ impl CloudSandboxes {
                 tracing::warn!(resource = %r.id, "rollback left it for the sweeper: {e}");
                 let mut failed = r.clone();
                 failed.set_failed_create(None);
-                self.refresh_record(scoped, owner, &failed).await
-                    || self.store.record(failed).is_ok()
+                let recorded = self.refresh_record(scoped, owner, &failed).await
+                    || self.store.record(failed).is_ok();
+                (recorded, false)
             }
         }
     }
@@ -455,6 +476,7 @@ impl CloudSandboxes {
         machine: &str,
     ) -> bool {
         let mut all_settled = true;
+        let mut all_deleted = true;
         for r in made {
             let scoped = crate::sweep::scoped_connection(conn, r);
             if r.id.is_empty() {
@@ -480,6 +502,7 @@ impl CloudSandboxes {
                     }
                     crate::sweep::PendingDisposition::InGrace => {
                         all_settled = false;
+                        all_deleted = false;
                     }
                     crate::sweep::PendingDisposition::Owned(matched) => {
                         // Persist cleanup intent before issuing async deletion so a crash
@@ -495,11 +518,13 @@ impl CloudSandboxes {
                                 &format!("could not bind pending record to {}: {e}", found.id),
                             );
                             all_settled = false;
+                            all_deleted = false;
                             continue;
                         }
-                        if !self.rollback_delete_concrete(&scoped, owner, &found).await {
-                            all_settled = false;
-                        }
+                        let (settled, deleted) =
+                            self.rollback_delete_concrete(&scoped, owner, &found).await;
+                        all_settled &= settled;
+                        all_deleted &= deleted;
                     }
                     crate::sweep::PendingDisposition::OwnedMany(found_list) => {
                         let mut claimable = true;
@@ -537,9 +562,11 @@ impl CloudSandboxes {
                                 "multiple matching instances could not be uniquely bound for rollback",
                             );
                             all_settled = false;
+                            all_deleted = false;
                             continue;
                         }
                         let mut all_settled_group = true;
+                        let mut all_deleted_group = true;
                         for found in found_list {
                             let mut concrete = merge_refreshed_record(r, found);
                             concrete.set_failed_create(None);
@@ -550,15 +577,16 @@ impl CloudSandboxes {
                                     &format!("could not persist concrete cleanup row: {e}"),
                                 );
                                 all_settled_group = false;
+                                all_deleted_group = false;
                                 continue;
                             }
-                            if !self
+                            let (settled, deleted) = self
                                 .rollback_delete_concrete(&scoped, owner, &concrete)
-                                .await
-                            {
-                                all_settled_group = false;
-                            }
+                                .await;
+                            all_settled_group &= settled;
+                            all_deleted_group &= deleted;
                         }
+                        all_deleted &= all_deleted_group;
                         if all_settled_group {
                             if self.store.forget(r).is_err() {
                                 all_settled = false;
@@ -575,15 +603,16 @@ impl CloudSandboxes {
                     crate::sweep::PendingDisposition::Keep { state, reason, .. } => {
                         self.retain_pending_rollback(r, state.as_deref(), &reason);
                         all_settled = false;
+                        all_deleted = false;
                     }
                 }
                 continue;
             }
-            if !self.rollback_delete_concrete(&scoped, owner, r).await {
-                all_settled = false;
-            }
+            let (settled, deleted) = self.rollback_delete_concrete(&scoped, owner, r).await;
+            all_settled &= settled;
+            all_deleted &= deleted;
         }
-        if !machine.is_empty() {
+        if all_deleted && !machine.is_empty() {
             self.forget_connection_machine(conn, machine).await;
         }
         all_settled
@@ -654,6 +683,18 @@ impl CloudSandboxes {
             });
         Some(bootlog::summary(path.as_deref(), &lines))
     }
+}
+
+#[cfg(feature = "aliyun-ecs")]
+fn retryable_rollback_delete_error(api_name: &str, resource_type: &str, error: &Error) -> bool {
+    api_name == "aliyun-ecs"
+        && resource_type == "instance"
+        && crate::aliyun::client::is_retryable_rollback_delete_error(error)
+}
+
+#[cfg(not(feature = "aliyun-ecs"))]
+fn retryable_rollback_delete_error(_api_name: &str, _resource_type: &str, _error: &Error) -> bool {
+    false
 }
 
 /// A state a machine does not come back from on its own.
@@ -1692,6 +1733,8 @@ mod tests {
         name: &'static str,
         outcomes: std::sync::Mutex<std::collections::VecDeque<DescribeOutcome>>,
         calls: std::sync::atomic::AtomicUsize,
+        delete_outcomes: std::sync::Mutex<std::collections::VecDeque<Result<()>>>,
+        delete_calls: std::sync::atomic::AtomicUsize,
     }
 
     impl ScriptedDescribeApi {
@@ -1700,11 +1743,23 @@ mod tests {
                 name,
                 outcomes: std::sync::Mutex::new(outcomes.into()),
                 calls: std::sync::atomic::AtomicUsize::new(0),
+                delete_outcomes: std::sync::Mutex::new(std::collections::VecDeque::new()),
+                delete_calls: std::sync::atomic::AtomicUsize::new(0),
             }
+        }
+
+        fn with_delete_outcomes(name: &'static str, outcomes: Vec<Result<()>>) -> Self {
+            let mut api = Self::new(name, vec![]);
+            api.delete_outcomes = std::sync::Mutex::new(outcomes.into());
+            api
         }
 
         fn calls(&self) -> usize {
             self.calls.load(Ordering::SeqCst)
+        }
+
+        fn delete_calls(&self) -> usize {
+            self.delete_calls.load(Ordering::SeqCst)
         }
     }
 
@@ -1760,7 +1815,12 @@ mod tests {
             Ok(())
         }
         async fn delete(&self, _c: &Connection, _r: &Resource, _o: &str) -> Result<()> {
-            Ok(())
+            self.delete_calls.fetch_add(1, Ordering::SeqCst);
+            self.delete_outcomes
+                .lock()
+                .unwrap()
+                .pop_front()
+                .unwrap_or(Ok(()))
         }
         async fn list_owned(&self, _c: &Connection, _o: &str) -> Result<Vec<Resource>> {
             Ok(vec![])
@@ -2085,5 +2145,112 @@ mod tests {
             };
             assert_eq!(m, &stopped_grace_err("i-acct"));
         }
+    }
+
+    fn initializing_delete_error() -> Error {
+        Error::Cloud(
+            "aliyun-ecs: DeleteInstance: IncorrectInstanceStatus.Initializing: instance is initializing"
+                .into(),
+        )
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn rollback_retries_only_initializing_and_keeps_static_identity_until_deleted() {
+        let conn = Connection {
+            provider: "aliyun-ecs".into(),
+            region: "cn-hangzhou".into(),
+            extras: crate::model::ConnectionExtras {
+                relay_url: Some("http://127.0.0.1:1".into()),
+                relay_mode: Some(cua_sandbox_core::byoc::RelayMode::Static),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+
+        // Initializing once, then confirmed deletion: retry once and clean up both
+        // the exact instance record and its Static Relay connection identity.
+        let home = tempfile::tempdir().unwrap();
+        let api = Arc::new(ScriptedDescribeApi::with_delete_outcomes(
+            "aliyun-ecs",
+            vec![Err(initializing_delete_error()), Ok(())],
+        ));
+        let sb = test_sandboxes(api.clone(), home.path());
+        let r = test_instance("i-transient");
+        sb.store.record(r.clone()).unwrap();
+        crate::relay::save_env_token(
+            Some(home.path()),
+            "aliyun-ecs",
+            &r.machine,
+            "transient-env-secret",
+        )
+        .unwrap();
+        assert!(sb.rollback(&conn, "owner", &[r], "m-test").await);
+        assert_eq!(api.delete_calls(), 2);
+        assert!(sb.store.resources().unwrap().is_empty());
+        assert!(
+            crate::relay::load_env_token(Some(home.path()), "aliyun-ecs", "m-test")
+                .unwrap()
+                .is_none(),
+            "confirmed rollback deletion must remove Static Relay env_token"
+        );
+
+        // Persistent Initializing exhausts the existing three-retry budget. The
+        // failed-create record and connection identity remain for a later sweep.
+        let home = tempfile::tempdir().unwrap();
+        let api = Arc::new(ScriptedDescribeApi::with_delete_outcomes(
+            "aliyun-ecs",
+            (0..4).map(|_| Err(initializing_delete_error())).collect(),
+        ));
+        let sb = test_sandboxes(api.clone(), home.path());
+        let r = test_instance("i-persistent");
+        sb.store.record(r.clone()).unwrap();
+        crate::relay::save_env_token(
+            Some(home.path()),
+            "aliyun-ecs",
+            &r.machine,
+            "persistent-env-secret",
+        )
+        .unwrap();
+        assert!(
+            sb.rollback(&conn, "owner", std::slice::from_ref(&r), "m-test")
+                .await
+        );
+        assert_eq!(api.delete_calls(), 4);
+        let retained = sb.store.resources().unwrap();
+        assert_eq!(retained.len(), 1);
+        assert_eq!(retained[0].id, r.id);
+        assert_eq!(retained[0].state, "failed");
+        assert_eq!(
+            crate::relay::load_env_token(Some(home.path()), "aliyun-ecs", "m-test").unwrap(),
+            Some("persistent-env-secret".into()),
+            "unverified rollback deletion must retain Static Relay env_token"
+        );
+
+        // A different IncorrectInstanceStatus code is not Initializing and is
+        // never retried; its Static Relay identity is retained as well.
+        let home = tempfile::tempdir().unwrap();
+        let api = Arc::new(ScriptedDescribeApi::with_delete_outcomes(
+            "aliyun-ecs",
+            vec![Err(Error::Cloud(
+                "aliyun-ecs: DeleteInstance: IncorrectInstanceStatus: wrong state".into(),
+            ))],
+        ));
+        let sb = test_sandboxes(api.clone(), home.path());
+        crate::relay::save_env_token(
+            Some(home.path()),
+            "aliyun-ecs",
+            "m-test",
+            "nonretryable-env-secret",
+        )
+        .unwrap();
+        assert!(
+            sb.rollback(&conn, "owner", &[test_instance("i-final")], "m-test")
+                .await
+        );
+        assert_eq!(api.delete_calls(), 1);
+        assert_eq!(
+            crate::relay::load_env_token(Some(home.path()), "aliyun-ecs", "m-test").unwrap(),
+            Some("nonretryable-env-secret".into())
+        );
     }
 }

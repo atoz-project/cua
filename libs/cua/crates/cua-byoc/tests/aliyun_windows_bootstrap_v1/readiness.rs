@@ -554,7 +554,7 @@ async fn accelerated_static_deadline_timeout_and_termination_decommission_rollba
 
     // 3. When DeleteInstance is denied by RAM SCP during accelerated rollback, existing ECS
     //    decommission fallback stops with StopCharging, keeps finite AutoReleaseTime, tags
-    //    cua-decommissioned=true, retains the failed record for sweep, and removes env_token.
+    //    cua-decommissioned=true, and retains both the failed record and Static Relay identity.
     {
         let mut f = s.lock().unwrap();
         f.boot_fail = Some(BootFailMode::StopImmediately);
@@ -591,7 +591,7 @@ async fn accelerated_static_deadline_timeout_and_termination_decommission_rollba
         cua_auth::Store::File(home.path().join("credentials.json"))
             .load_secret("byoc-env-tokens-aliyun-ecs")
             .unwrap()
-            .is_none(),
-        "SCP-constrained rollback must still remove Static Relay env_token"
+            .is_some(),
+        "SCP-constrained rollback must retain Static Relay env_token while deletion is unverified"
     );
 }
