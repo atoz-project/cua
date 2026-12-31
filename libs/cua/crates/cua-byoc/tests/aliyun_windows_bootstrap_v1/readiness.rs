@@ -594,4 +594,84 @@ async fn accelerated_static_deadline_timeout_and_termination_decommission_rollba
             .is_some(),
         "SCP-constrained rollback must retain Static Relay env_token while deletion is unverified"
     );
+
+    // 4. Out-of-band disappearance is verified absent by sweep. Its retained Static
+    //    Relay identity survives while a second live record uses the machine, then
+    //    is cleaned when that final record is also verified absent.
+    let store = cua_byoc::Store::new(home.path());
+    let retained = store
+        .resources()
+        .unwrap()
+        .into_iter()
+        .find(|r| r.sandbox == "aliyun-ecs:win-accel-scp-rollback")
+        .expect("SCP rollback record remains for verified-absent cleanup");
+    let machine = retained.machine.clone();
+    let owner = store.owner_id().unwrap();
+    let mut in_use = model::Resource {
+        provider: "aliyun-ecs".into(),
+        id: "i-accel-still-in-use".into(),
+        resource_type: "instance".into(),
+        name: "i-accel-still-in-use".into(),
+        region: "cn-hangzhou".into(),
+        machine: machine.clone(),
+        sandbox: "aliyun-ecs:win-accel-still-in-use".into(),
+        state: "running".into(),
+        ..Default::default()
+    };
+    in_use.tags = model::tags(&owner, &in_use.sandbox, &machine, 0);
+    in_use.extra.insert("account".into(), "123456789012".into());
+    store.record(in_use.clone()).unwrap();
+    {
+        let mut f = s.lock().unwrap();
+        f.instances.clear();
+        f.seed_instance(cua_byoc::testing::fake_aliyun::FakeInstance {
+            instance_id: in_use.id.clone(),
+            instance_name: in_use.name.clone(),
+            region_id: in_use.region.clone(),
+            status: "Running".into(),
+            tags: in_use.tags.clone(),
+            ..Default::default()
+        });
+    }
+    sandboxes
+        .clouds()
+        .unwrap()
+        .sweep(Some("aliyun-ecs"), false, false)
+        .await
+        .unwrap();
+    assert!(
+        !store
+            .resources()
+            .unwrap()
+            .iter()
+            .any(|r| r.id == retained.id)
+    );
+    assert!(store.resources().unwrap().iter().any(|r| r.id == in_use.id));
+    assert!(
+        cua_auth::Store::File(home.path().join("credentials.json"))
+            .load_secret("byoc-env-tokens-aliyun-ecs")
+            .unwrap()
+            .is_some(),
+        "verified-absent cleanup must not remove a machine identity still in use"
+    );
+
+    s.lock().unwrap().instances.clear();
+    let final_sweep = sandboxes
+        .clouds()
+        .unwrap()
+        .sweep(Some("aliyun-ecs"), false, false)
+        .await
+        .unwrap();
+    let final_records = store.resources().unwrap();
+    assert!(
+        !final_records.iter().any(|r| r.id == in_use.id),
+        "final sweep: {final_sweep:?}; records: {final_records:?}"
+    );
+    assert!(
+        cua_auth::Store::File(home.path().join("credentials.json"))
+            .load_secret("byoc-env-tokens-aliyun-ecs")
+            .unwrap()
+            .is_none(),
+        "verified-absent final record must clean its Static Relay env_token"
+    );
 }

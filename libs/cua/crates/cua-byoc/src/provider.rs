@@ -1729,6 +1729,7 @@ mod tests {
 
     type DescribeOutcome = Result<Option<(String, BTreeMap<String, String>)>>;
 
+    #[cfg_attr(not(feature = "aliyun-ecs"), allow(dead_code))]
     struct ScriptedDescribeApi {
         name: &'static str,
         outcomes: std::sync::Mutex<std::collections::VecDeque<DescribeOutcome>>,
@@ -1737,6 +1738,7 @@ mod tests {
         delete_calls: std::sync::atomic::AtomicUsize,
     }
 
+    #[cfg_attr(not(feature = "aliyun-ecs"), allow(dead_code))]
     impl ScriptedDescribeApi {
         fn new(name: &'static str, outcomes: Vec<DescribeOutcome>) -> Self {
             Self {
@@ -2147,6 +2149,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "aliyun-ecs")]
     fn initializing_delete_error() -> Error {
         Error::Cloud(
             "aliyun-ecs: DeleteInstance: IncorrectInstanceStatus.Initializing: instance is initializing"
@@ -2154,6 +2157,7 @@ mod tests {
         )
     }
 
+    #[cfg(feature = "aliyun-ecs")]
     #[tokio::test(start_paused = true)]
     async fn rollback_retries_only_initializing_and_keeps_static_identity_until_deleted() {
         let conn = Connection {

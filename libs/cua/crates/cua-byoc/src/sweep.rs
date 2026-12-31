@@ -957,7 +957,28 @@ pub async fn sweep_provider(
                     if is_absent {
                         let _ = store.mark_confirmed_deleted(rec, &conn.account);
                     }
-                    let _ = store.forget(rec);
+                    if store.forget(rec).is_ok()
+                        && is_absent
+                        && !rec.machine.is_empty()
+                        && !rec.has_untrusted_relay_machine()
+                        && matches!(
+                            store.is_machine_in_use_excluding(
+                                &rec.provider,
+                                &rec.machine,
+                                (!rec.id.is_empty()).then_some(rec.id.as_str()),
+                            ),
+                            Ok(false)
+                        )
+                    {
+                        crate::relay::ConnectionRelay::cleanup_deleted_machine_for_resource(
+                            conn,
+                            store,
+                            &rec.provider,
+                            &rec.machine,
+                            (!rec.id.is_empty()).then_some(rec.id.as_str()),
+                            t,
+                        );
+                    }
                 }
                 w.state = "gone".into();
                 out.push(CloudSweepItem {
