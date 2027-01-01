@@ -85,6 +85,7 @@ jobs:
       tag: ${{ steps.v.outputs.tag }}
       publish: ${{ steps.v.outputs.publish }}
       prerelease: ${{ steps.v.outputs.prerelease }}
+      macos_arm64_wheel: ${{ steps.wheel.outputs.runner }}
     permissions:
       contents: read
     steps:
@@ -125,6 +126,21 @@ jobs:
             echo "publish=$PUBLISH"
             echo "prerelease=$PRERELEASE"
           } >> "$GITHUB_OUTPUT"
+      # Opt in one reviewed SDK commit at a time. Keep signing and publishing
+      # on hosted runners, and keep the Intel wheel on Intel hardware.
+      - id: wheel
+        name: Select the macOS ARM64 wheel runner
+        shell: bash
+        env:
+          APPROVED_SHA: ${{ vars.CUA_SDK_MACOS_WHEEL_SHA }}
+        run: |
+          runner='"macos-15"'
+          if [[ "$GITHUB_REPOSITORY" == atoz-project/cua &&
+                "$GITHUB_REF" == refs/tags/cua-sdk-v* &&
+                "$GITHUB_SHA" == "$APPROVED_SHA" ]]; then
+            runner='["self-hosted","macOS","ARM64"]'
+          fi
+          echo "runner=$runner" >> "$GITHUB_OUTPUT"
 
   native:
     needs: version
@@ -402,7 +418,11 @@ jobs:
           - { platform: linux, arch: x86_64, runner: ubuntu-latest, native: linux-x64-gnu, lib: libcua_sdk.so }
           - { platform: linux, arch: arm64, runner: ubuntu-24.04-arm, native: linux-arm64-gnu, lib: libcua_sdk.so }
           # One wheel per macOS arch: a universal2 wheel is over PyPI's 100 MB file limit.
-          - { platform: darwin, arch: arm64, runner: macos-15, native: darwin-arm64, lib: libcua_sdk.dylib }
+          - platform: darwin
+            arch: arm64
+            runner: ${{ fromJSON(needs.version.outputs.macos_arm64_wheel) }}
+            native: darwin-arm64
+            lib: libcua_sdk.dylib
           - { platform: darwin, arch: x86_64, runner: macos-15-intel, native: darwin-x64, lib: libcua_sdk.dylib }
           - { platform: windows, arch: x86_64, runner: windows-latest, native: win32-x64-msvc, lib: cua_sdk.dll }
           - { platform: windows, arch: arm64, runner: windows-11-arm, native: win32-arm64-msvc, lib: cua_sdk.dll }
@@ -411,13 +431,24 @@ jobs:
         shell: bash
     steps:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        with:
+          persist-credentials: false
       - uses: actions/setup-python@0b93645e9fea7318ecaed2b359559ac225c90a2b # v5.3.0
+        if: runner.environment == 'github-hosted'
         with:
           python-version: "3.12"
-      - uses: actions/download-artifact@v4
+      - name: Isolate Python and Cua state on the self-hosted Mac
+        if: runner.environment == 'self-hosted'
+        run: |
+          test "$(uname -sm)" = "Darwin arm64"
+          export PATH="/opt/homebrew/bin:$PATH"
+          python3.12 -m venv "$RUNNER_TEMP/wheel-env"
+          echo "$RUNNER_TEMP/wheel-env/bin" >> "$GITHUB_PATH"
+          echo "CUA_HOME=$RUNNER_TEMP/cua-home" >> "$GITHUB_ENV"
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
-          pattern: native-*
-          path: native
+          name: native-${{ matrix.native }}
+          path: native/native-${{ matrix.native }}
       - name: Build the wheel
         working-directory: libs/cua/python
         run: |
@@ -489,7 +520,7 @@ jobs:
       # from the CLI archives (libs/cua/python/cli/build_thin_wheel.py).
       - name: Drop the bundled cua-cli wheel
         run: rm libs/cua/python/dist/cua_cli-*.whl
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: wheel-${{ matrix.platform }}-${{ matrix.arch }}
           path: libs/cua/python/dist/*.whl

@@ -231,6 +231,46 @@ def test_sdk_registries_publish_only_from_trycua_cua() -> None:
     assert all('"${flags[@]}"' in line for line in npm.splitlines() if 'npm publish "' in line)
 
 
+@pytest.mark.parametrize(
+    ("repository", "ref", "approval", "expected"),
+    [
+        ("atoz-project/cua", "refs/tags/cua-sdk-v1.2.3", "a" * 40, ["self-hosted", "macOS", "ARM64"]),
+        ("atoz-project/cua", "refs/tags/cua-sdk-v1.2.3", "", "macos-15"),
+        ("atoz-project/cua", "refs/tags/cua-sdk-v1.2.3", "b" * 40, "macos-15"),
+        ("atoz-project/cua", "refs/heads/custom-dev", "a" * 40, "macos-15"),
+        ("atoz-project/cua", "refs/tags/other-v1", "a" * 40, "macos-15"),
+        ("trycua/cua", "refs/tags/cua-sdk-v1.2.3", "a" * 40, "macos-15"),
+    ],
+)
+def test_sdk_macos_wheel_runner(tmp_path, repository, ref, approval, expected):
+    job = step("cd-cua-sdk.yml", "version", "Select the macOS ARM64 wheel runner")
+    output = tmp_path / "output"
+    subprocess.run(
+        ["bash", "-eo", "pipefail", "-c", job["run"]],
+        env={
+            "GITHUB_REPOSITORY": repository,
+            "GITHUB_REF": ref,
+            "GITHUB_SHA": "a" * 40,
+            "APPROVED_SHA": approval,
+            "GITHUB_OUTPUT": str(output),
+        },
+        check=True,
+    )
+    assert json.loads(output.read_text().removeprefix("runner=")) == expected
+
+
+def test_only_the_arm64_wheel_uses_the_approved_mac():
+    jobs = workflow("cd-cua-sdk.yml")["jobs"]
+    wheel = jobs["wheels"]
+    assert jobs["version"]["outputs"]["macos_arm64_wheel"] == "${{ steps.wheel.outputs.runner }}"
+    assert wheel["runs-on"] == "${{ matrix.runner }}"
+    selected = "${{ fromJSON(needs.version.outputs.macos_arm64_wheel) }}"
+    matrix = wheel["strategy"]["matrix"]["include"]
+    assert [row["native"] for row in matrix if row["runner"] == selected] == ["darwin-arm64"]
+    assert all(row["runner"] != selected for row in jobs["native"]["strategy"]["matrix"]["include"])
+    assert jobs["publish"]["runs-on"] == "ubuntu-latest"
+
+
 def test_sdk_signing_fails_closed_only_on_trycua_cua() -> None:
     native = workflow("cd-cua-sdk.yml")["jobs"]["native"]
     assert native["env"]["REQUIRE_SIGNING"] == (
