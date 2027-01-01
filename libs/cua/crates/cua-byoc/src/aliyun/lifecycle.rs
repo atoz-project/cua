@@ -315,8 +315,24 @@ impl AliyunEcs {
         let Some(described) = self.describe_instance_raw(conn, r).await? else {
             return Ok(None);
         };
+        Self::check_ownership(&described, r, owner, verb)?;
+        Ok(Some(described))
+    }
+
+    fn check_ownership(
+        described: &InstanceDescription,
+        r: &Resource,
+        owner: &str,
+        verb: &str,
+    ) -> Result<()> {
         if !model::is_ours(&described.tags, owner) {
             return Err(Self::refuse_unowned(verb, r, owner));
+        }
+        if r.failed_create_request_conflicts(&described.tags) {
+            return Err(Error::Cloud(format!(
+                "aliyun-ecs: refusing to {verb} instance {} (creation request tag does not match)",
+                r.id
+            )));
         }
         if let Some(expected_machine) = r.machine_id() {
             let actual_machine = described
@@ -334,7 +350,7 @@ impl AliyunEcs {
                 )));
             }
         }
-        Ok(Some(described))
+        Ok(())
     }
 
     async fn stop_owned_instance(
@@ -578,25 +594,22 @@ impl AliyunEcs {
         })
     }
 
-    async fn decommission_without_delete(
+    // ECS accepts whole minutes at least 30 minutes in the future. Never
+    // postpone a release that is already closer than this safety margin.
+    async fn tighten_auto_release(
         &self,
         conn: &Connection,
         r: &Resource,
         owned: &InstanceDescription,
-        denial: &str,
-    ) -> Result<SweepDelete> {
-        self.stop_owned_instance(conn, r, &owned.state, true)
-            .await?;
-        let region = effective_region(conn, r);
-        let profile_hint = self.profile_hint(conn);
-        let ecs_ep = self.ecs_endpoint(region);
-        let now = model::now();
-        if owned.cloud_auto_release.is_none_or(|ts| ts > now + 1920) {
-            let release_ts = ((now + 1920) / 60) * 60;
+    ) -> Result<()> {
+        let region = require_instance_region(r)?;
+        let deadline = model::now() + 32 * 60;
+        if owned.cloud_auto_release.is_none_or(|ts| ts > deadline) {
+            let release_ts = (deadline / 60) * 60;
             let release_time = model::rfc3339(release_ts);
             let (m_status, m_body) = self
                 .call_raw(
-                    &ecs_ep,
+                    &self.ecs_endpoint(region),
                     "POST",
                     "ModifyInstanceAutoReleaseTime",
                     ECS_API_VERSION,
@@ -605,7 +618,7 @@ impl AliyunEcs {
                         ("InstanceId".into(), r.id.clone()),
                         ("AutoReleaseTime".into(), release_time),
                     ],
-                    profile_hint,
+                    self.profile_hint(conn),
                 )
                 .await?;
             if !m_status.is_success() {
@@ -621,7 +634,7 @@ impl AliyunEcs {
                     tracing::warn!(
                         instance_id = %r.id,
                         auto_release = existing_ts,
-                        "ecs:DeleteInstance and ecs:ModifyInstanceAutoReleaseTime denied; instance stopped (StopCharging) and relies on existing AutoReleaseTime"
+                        "ecs:ModifyInstanceAutoReleaseTime denied, relying on existing AutoReleaseTime"
                     );
                 } else {
                     return Err(map_api_error(
@@ -633,6 +646,22 @@ impl AliyunEcs {
                 }
             }
         }
+        Ok(())
+    }
+
+    async fn decommission_without_delete(
+        &self,
+        conn: &Connection,
+        r: &Resource,
+        owned: &InstanceDescription,
+        denial: &str,
+    ) -> Result<SweepDelete> {
+        self.stop_owned_instance(conn, r, &owned.state, true)
+            .await?;
+        self.tighten_auto_release(conn, r, owned).await?;
+        let region = effective_region(conn, r);
+        let profile_hint = self.profile_hint(conn);
+        let ecs_ep = self.ecs_endpoint(region);
         match self
             .call_raw(
                 &ecs_ep,
@@ -765,6 +794,29 @@ impl AliyunEcs {
                     return self
                         .decommission_without_delete(conn, r, &owned, &denial)
                         .await;
+                }
+                // An initializing VM may refuse both deletion and stopping. Arm
+                // a cloud-side release independently of guest boot, the daemon,
+                // and the caller's lifetime. Leave the instance eligible for
+                // DeleteInstance retries until ECS confirms its absence.
+                if code == "IncorrectInstanceStatus.Initializing" && r.is_failed_create() {
+                    // Keep the delete error retryable on an inconclusive read.
+                    // A verified ownership conflict, however, ends rollback.
+                    let release = match self.describe_instance_raw(conn, r).await {
+                        Ok(None) => return Ok(SweepDelete::Deleted),
+                        Ok(Some(current)) => {
+                            Self::check_ownership(&current, r, owner, "schedule automatic release of")?;
+                            self.tighten_auto_release(conn, r, &current).await
+                        }
+                        Err(e) => Err(e),
+                    };
+                    if let Err(e) = release {
+                        let mut refusal = map_api_error("DeleteInstance", ECS_API_VERSION, status, &body);
+                        if let Error::Cloud(message) = &mut refusal {
+                            message.push_str(&format!(". Could not schedule automatic release: {e}"));
+                        }
+                        return Err(refusal);
+                    }
                 }
                 return Err(map_api_error(
                     "DeleteInstance",

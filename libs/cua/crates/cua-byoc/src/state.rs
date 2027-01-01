@@ -667,11 +667,38 @@ impl Store {
     /// record. A new record gets the agent this process runs for, else
     /// `user`; a record made before cua knew who started machines stays
     /// without one (unknown), so an older home is written back unchanged.
-    pub fn record(&self, mut r: Resource) -> std::io::Result<()> {
+    pub fn record(&self, r: Resource) -> std::io::Result<()> {
+        self.record_inner(r, None).map(|_| ())
+    }
+
+    /// Retain a failed allocation only if its original binding still applies.
+    /// A sweep may have deleted or rebound it while ECS requests were in flight.
+    pub(crate) fn record_rollback(
+        &self,
+        original: &Resource,
+        failed: Resource,
+    ) -> std::io::Result<bool> {
+        self.record_inner(failed, Some(original))
+    }
+
+    fn record_inner(&self, mut r: Resource, rollback: Option<&Resource>) -> std::io::Result<bool> {
         let provider = r.provider.clone();
-        self.update(|s| {
+        let recorded = self.update(|s| {
             let earlier: Vec<&Resource> =
                 s.resources.iter().filter(|x| x.same_identity(&r)).collect();
+            if let Some(original) = rollback
+                && (earlier.iter().any(|x| {
+                    !x.same_creation(original)
+                        || (!x.is_failed_create() && x.state != original.state)
+                }) || (earlier.is_empty() && original.is_failed_create())
+                    || s.confirmed_deleted.iter().any(|d| {
+                        d.provider == r.provider
+                            && d.resource_type == r.resource_type
+                            && d.id == r.id
+                    }))
+            {
+                return false;
+            }
             let started_by = earlier
                 .iter()
                 .find_map(|x| x.extra.get(crate::model::STARTED_BY).cloned());
@@ -696,9 +723,12 @@ impl Store {
             }
             s.resources.retain(|x| !x.same_identity(&r));
             s.resources.push(r);
+            true
         })?;
-        self.share_spend(&provider);
-        Ok(())
+        if recorded {
+            self.share_spend(&provider);
+        }
+        Ok(recorded)
     }
 
     /// Atomically replaces a uniquely verified empty-ID `pending` record with
@@ -1023,61 +1053,89 @@ impl Store {
         r: &Resource,
         verified_account: &str,
     ) -> std::io::Result<()> {
+        let Some(entry) = Self::deletion_entry(r, verified_account) else {
+            return Ok(());
+        };
+        self.update(|s| self.mark_confirmed_deleted_in(s, entry))
+    }
+
+    /// Commit absence and retire the failed row under the same lock, only
+    /// while it still belongs to this rollback.
+    pub(crate) fn finish_rollback(&self, r: &Resource, account: &str) -> std::io::Result<bool> {
+        let removed = self.update(|s| {
+            if !s
+                .resources
+                .iter()
+                .any(|x| x.is_failed_create() && x.same_creation(r))
+            {
+                return false;
+            }
+            if let Some(entry) = Self::deletion_entry(r, account) {
+                self.mark_confirmed_deleted_in(s, entry);
+            }
+            self.forget_in(s, r);
+            true
+        })?;
+        if removed {
+            self.share_spend(&r.provider);
+        }
+        Ok(removed)
+    }
+
+    fn deletion_entry(r: &Resource, verified_account: &str) -> Option<ConfirmedDeletion> {
         if r.provider != "aliyun-ecs"
             || r.resource_type != "instance"
             || r.id.trim().is_empty()
             || r.region.trim().is_empty()
         {
-            return Ok(());
+            return None;
         }
         let account = r.account_id().filter(|a| !a.is_empty()).or_else(|| {
             let a = verified_account.trim();
             (!a.is_empty()).then_some(a)
-        });
-        let Some(account) = account else {
-            return Ok(());
-        };
-        let entry = ConfirmedDeletion {
+        })?;
+        Some(ConfirmedDeletion {
             provider: r.provider.clone(),
             resource_type: r.resource_type.clone(),
             id: r.id.clone(),
             region: r.region.trim().to_string(),
             account: account.to_string(),
             confirmed_at: crate::model::now(),
-        };
-        self.update(|s| {
-            let pinned =
-                self.referenced_sandbox_targets(&s.sandbox_state_dirs, &s.sandbox_state_dirs_raw);
-            s.confirmed_deleted.retain(|d| {
-                !(d.provider == entry.provider
-                    && (d.resource_type.is_empty() || d.resource_type == entry.resource_type)
-                    && d.id == entry.id)
-            });
-            s.confirmed_deleted.push(entry);
-            // Bound unpinned entries per provider while keeping entries that
-            // still have a local sandbox state file awaiting cleanup.
-            let mut unpinned_per_provider: std::collections::BTreeMap<String, usize> =
-                std::collections::BTreeMap::new();
-            let mut keep_flags = vec![false; s.confirmed_deleted.len()];
-            for (idx, d) in s.confirmed_deleted.iter().enumerate().rev() {
-                let is_pinned = pinned.contains(&(d.provider.clone(), d.id.clone()));
-                if is_pinned {
+        })
+    }
+
+    fn mark_confirmed_deleted_in(&self, s: &mut State, entry: ConfirmedDeletion) {
+        let pinned =
+            self.referenced_sandbox_targets(&s.sandbox_state_dirs, &s.sandbox_state_dirs_raw);
+        s.confirmed_deleted.retain(|d| {
+            !(d.provider == entry.provider
+                && (d.resource_type.is_empty() || d.resource_type == entry.resource_type)
+                && d.id == entry.id)
+        });
+        s.confirmed_deleted.push(entry);
+        // Bound unpinned entries per provider while keeping entries that
+        // still have a local sandbox state file awaiting cleanup.
+        let mut unpinned_per_provider: std::collections::BTreeMap<String, usize> =
+            std::collections::BTreeMap::new();
+        let mut keep_flags = vec![false; s.confirmed_deleted.len()];
+        for (idx, d) in s.confirmed_deleted.iter().enumerate().rev() {
+            let is_pinned = pinned.contains(&(d.provider.clone(), d.id.clone()));
+            if is_pinned {
+                keep_flags[idx] = true;
+            } else {
+                let count = unpinned_per_provider.entry(d.provider.clone()).or_default();
+                if *count < MAX_CONFIRMED_DELETED {
+                    *count += 1;
                     keep_flags[idx] = true;
-                } else {
-                    let count = unpinned_per_provider.entry(d.provider.clone()).or_default();
-                    if *count < MAX_CONFIRMED_DELETED {
-                        *count += 1;
-                        keep_flags[idx] = true;
-                    }
                 }
             }
-            let mut idx = 0;
-            s.confirmed_deleted.retain(|_| {
-                let keep = keep_flags[idx];
-                idx += 1;
-                keep
-            });
-        })
+        }
+        let mut idx = 0;
+        s.confirmed_deleted.retain(|_| {
+            let keep = keep_flags[idx];
+            idx += 1;
+            keep
+        });
     }
 
     /// Returns a provenance [`Resource`] if `(provider, resource_type, id)` was
@@ -1130,6 +1188,10 @@ impl Store {
     }
 
     fn forget_quietly(&self, r: &Resource) -> std::io::Result<()> {
+        self.update(|s| self.forget_in(s, r))
+    }
+
+    fn forget_in(&self, s: &mut State, r: &Resource) {
         let is_concrete_aliyun_instance =
             r.provider == "aliyun-ecs" && r.resource_type == "instance" && !r.id.is_empty();
         let matches = |x: &Resource| {
@@ -1139,33 +1201,26 @@ impl Store {
                 x.same_identity(r)
             }
         };
-        self.update(|s| {
-            let t = crate::model::now();
-            let gone: Vec<Resource> = s
-                .resources
-                .iter()
-                .filter(|x| matches(x))
-                .cloned()
-                .collect();
-            s.resources.retain(|x| !matches(x));
-            for g in gone.iter().filter(|g| !g.pending()) {
-                // Its run, for `cloud_cost` (a record, not a gate).
-                if let Some(u) = crate::usage::Usage::of(g, t)
-                    && let Err(e) = self.usage.append(&u)
-                {
-                    tracing::warn!(path = %self.usage.path().display(), "cloud usage not written: {e}");
-                }
-                let cost = crate::limits::cost_this_month(g, t);
-                if cost > 0.0 {
-                    let month = crate::limits::month_key(t);
-                    let e = s.spent.entry(g.provider.clone()).or_default();
-                    if e.month != month {
-                        *e = Spent { month, usd: 0.0 };
-                    }
-                    e.usd += cost;
-                }
+        let t = crate::model::now();
+        let gone: Vec<Resource> = s.resources.iter().filter(|x| matches(x)).cloned().collect();
+        s.resources.retain(|x| !matches(x));
+        for g in gone.iter().filter(|g| !g.pending()) {
+            // Its run, for `cloud_cost` (a record, not a gate).
+            if let Some(u) = crate::usage::Usage::of(g, t)
+                && let Err(e) = self.usage.append(&u)
+            {
+                tracing::warn!(path = %self.usage.path().display(), "cloud usage not written: {e}");
             }
-        })
+            let cost = crate::limits::cost_this_month(g, t);
+            if cost > 0.0 {
+                let month = crate::limits::month_key(t);
+                let e = s.spent.entry(g.provider.clone()).or_default();
+                if e.month != month {
+                    *e = Spent { month, usd: 0.0 };
+                }
+                e.usd += cost;
+            }
+        }
     }
 
     /// The estimated US dollars machines Cua created on `provider` cost

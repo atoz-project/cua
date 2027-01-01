@@ -807,6 +807,47 @@ async fn failed_create_rollback_without_ttl_remains_sweep_deletable_after_refres
         .find(|r| r.id == rollback.id)
         .unwrap();
     assert_eq!(retained.state, "failed");
+
+    // No delayed rollback is running after a RAM denial. Once permissions
+    // recover, the daemon must be able to arm a release using the saved
+    // record alone, even if ECS still refuses immediate deletion.
+    {
+        let mut f = fix.s.lock().unwrap();
+        f.forbidden_actions.remove("ecs:DeleteInstance");
+        f.forbidden_actions
+            .remove("ecs:ModifyInstanceAutoReleaseTime");
+        f.delete_instance_error = Some((
+            403,
+            "IncorrectInstanceStatus.Initializing".into(),
+            "instance is initializing".into(),
+        ));
+        let inst = f.instances.get_mut(&retained.id).unwrap();
+        assert!(inst.auto_release_time.is_none());
+        inst.status = "Starting".into();
+    }
+    fix.clouds().auto_sweep().await.unwrap();
+    assert!(
+        fix.s.lock().unwrap().instances[&retained.id]
+            .auto_release_time
+            .is_some()
+    );
+    assert!(
+        store
+            .resources()
+            .unwrap()
+            .iter()
+            .any(|r| r.id == retained.id)
+    );
+    // Simulate ECS honoring AutoReleaseTime while no SDK worker is alive.
+    fix.s.lock().unwrap().instances.remove(&retained.id);
+    fix.clouds().auto_sweep().await.unwrap();
+    assert!(
+        !store
+            .resources()
+            .unwrap()
+            .iter()
+            .any(|r| r.id == retained.id)
+    );
 }
 
 #[tokio::test]
@@ -5687,6 +5728,10 @@ async fn r6_relay_provenance_queue_local_binding_and_persistence_recovery() {
         }
     }
 }
+
+#[path = "aliyun_vminit_and_lifecycle/failed_create.rs"]
+mod failed_create;
+
 #[tokio::test]
 async fn failed_create_reports_allocated_origin_and_initializing_rollback_converges() {
     let _env_lock = ENV_LOCK.lock().await;
@@ -5718,6 +5763,9 @@ async fn failed_create_reports_allocated_origin_and_initializing_rollback_conver
     assert_eq!(record.state, "failed");
     assert_eq!(record.region, "cn-hangzhou");
     let message = err.to_string();
+    let release = &record.extra["auto_release_time"];
+    assert!(release <= &model::rfc3339(model::now() + 32 * 60));
+    assert!(message.contains(release));
     assert!(
         message.contains("stopped before its sandbox came online")
             && !message.contains("instance is initializing"),

@@ -251,15 +251,16 @@ pub(crate) fn map_api_error(
     }
 }
 
-/// Only ECS's transient post-create initialization rejection is safe to retry
-/// from create rollback. Other status errors and all non-delete failures are final.
-pub(crate) fn is_retryable_rollback_delete_error(error: &Error) -> bool {
+/// Only an initialization rejection starts retries. If a later exact read
+/// fails, retry the ownership check before doing any more cloud writes.
+pub(crate) fn is_retryable_rollback_delete_error(error: &Error, after_initializing: bool) -> bool {
     let Error::Cloud(message) = error else {
         return false;
     };
     message
         .strip_prefix("aliyun-ecs: DeleteInstance: IncorrectInstanceStatus.Initializing")
         .is_some_and(|rest| rest.starts_with(':'))
+        || (after_initializing && message.starts_with("aliyun-ecs: DescribeInstances"))
 }
 
 pub(crate) fn state_of(s: &str) -> String {

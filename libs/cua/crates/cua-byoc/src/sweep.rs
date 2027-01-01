@@ -19,7 +19,8 @@
 //!   when the cloud was asked in the record's own region ([`in_scope`]):
 //!   a listing covers one connection's region, so a record from another
 //!   region (an elastic host placed elsewhere) is "not seen", never "gone".
-//!   The automatic sweep never forgets a record at all.
+//!   The automatic sweep only retires a missing failed ECS creation after
+//!   verifying its concrete ID is absent and no sandbox binds it.
 //! - Dry run by default: nothing is deleted.
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -108,6 +109,9 @@ fn aliyun_concrete_origin_conflict(
         return Some(format!(
             "recorded machine ID {rec_machine} conflicts with cloud tag {cloud_machine}: not deleted, record kept"
         ));
+    }
+    if rec.failed_create_request_conflicts(&cloud.tags) {
+        return Some("creation request tag does not match: not deleted, record kept".into());
     }
     None
 }
@@ -331,7 +335,7 @@ pub struct SweepOpts<'a> {
     /// `auto-sweep`, `disconnect`).
     pub actor: &'a str,
     /// May forget the record of a resource the cloud confirms is gone.
-    /// The automatic sweep never does.
+    /// The automatic sweep only completes verified failed ECS rollbacks.
     pub forget_missing: bool,
 }
 
@@ -721,19 +725,16 @@ pub async fn sweep_provider(
                 }
             }
             let effective_rec = upgraded_pending.as_ref().or(matched_rec);
-            let mut delete_target = r.clone();
-            if is_aliyun_instance(r)
-                && let Some(rec) = effective_rec
-            {
-                if let Some(acc) = rec.account_id() {
-                    delete_target
-                        .extra
-                        .insert(model::RESOURCE_ACCOUNT.into(), acc.to_string());
+            // A multi-zone claim shares one pending record. Use that record's
+            // origin and cleanup intent for each verified ID, but only retire
+            // the pending record once the whole group is gone.
+            let origin = effective_rec.or_else(|| multi_pending_idx.map(|idx| &records[idx]));
+            let delete_target = match origin {
+                Some(rec) if is_aliyun_instance(r) => {
+                    crate::provider::merge_refreshed_record(rec, r.clone())
                 }
-                if !rec.region.trim().is_empty() {
-                    delete_target.region = rec.region.clone();
-                }
-            }
+                _ => r.clone(),
+            };
             match provider
                 .delete_in_sweep(listing_conn, &delete_target, &owner)
                 .await
@@ -950,14 +951,39 @@ pub async fn sweep_provider(
             }
         };
         let mut w = rec.wire(t);
+        // ECS may have honored AutoReleaseTime after the original runtime
+        // exited. Only a verified absence can complete that failed create.
+        let released = actor == AUTO_ACTOR
+            && matches!(outcome, MissingOutcome::ConfirmedAbsent)
+            && is_aliyun_instance(rec)
+            && !rec.id.is_empty()
+            && rec.is_failed_create()
+            && rec.create_request_id().is_some()
+            && matches!(
+                store.is_id_bound_by_other_sandbox(&rec.provider, &rec.id, ""),
+                Ok(false)
+            );
         match outcome {
-            MissingOutcome::ConfirmedAbsent | MissingOutcome::Unowned if forget_missing => {
+            MissingOutcome::ConfirmedAbsent | MissingOutcome::Unowned
+                if forget_missing || released =>
+            {
                 let is_absent = matches!(outcome, MissingOutcome::ConfirmedAbsent);
                 if !dry_run {
-                    if is_absent {
-                        let _ = store.mark_confirmed_deleted(rec, &conn.account);
-                    }
-                    if store.forget(rec).is_ok()
+                    let forgotten = if released {
+                        if !store
+                            .finish_rollback(rec, &conn.account)
+                            .map_err(cua_sandbox_core::Error::Io)?
+                        {
+                            continue;
+                        }
+                        true
+                    } else {
+                        if is_absent {
+                            let _ = store.mark_confirmed_deleted(rec, &conn.account);
+                        }
+                        store.forget(rec).is_ok()
+                    };
+                    if forgotten
                         && is_absent
                         && !rec.machine.is_empty()
                         && !rec.has_untrusted_relay_machine()

@@ -8,6 +8,9 @@
 //! and rollback of everything a failed create made. The cloud's own calls
 //! are its [`CloudApi`].
 
+mod rollback;
+use rollback::Rollback;
+
 use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -293,12 +296,19 @@ impl CloudSandboxes {
         }) else {
             return false;
         };
+        if rec.failed_create_request_conflicts(&fresh.tags) {
+            return false;
+        }
         if let (Some(rec_m), Some(fresh_m)) = (rec.machine_id(), fresh.machine_id())
             && rec_m != fresh_m
         {
             return false;
         }
         let updated = merge_refreshed_record(rec, fresh);
+        if rec.is_failed_create() && rec.provider == "aliyun-ecs" && rec.resource_type == "instance"
+        {
+            return self.store.record_rollback(rec, updated).unwrap_or(false);
+        }
         if let Err(e) = self.store.record(updated) {
             tracing::warn!(resource = %rec.id, "could not save refreshed resource: {e}");
             return false;
@@ -386,63 +396,6 @@ impl CloudSandboxes {
         }
     }
 
-    /// Returns `(durably_settled, confirmed_deleted)`.
-    async fn rollback_delete_concrete(
-        &self,
-        scoped: &Connection,
-        owner: &str,
-        r: &Resource,
-    ) -> (bool, bool) {
-        let mut result = self.api.delete(scoped, r, owner).await;
-        let mut retry = 1;
-        while let Err(e) = &result {
-            if !retryable_rollback_delete_error(self.api.name(), &r.resource_type, e) {
-                break;
-            }
-            let Some(wait) = crate::api::retry_backoff(retry) else {
-                break;
-            };
-            tracing::info!(
-                resource = %r.id,
-                retry,
-                delay_ms = wait.as_millis(),
-                "transient Aliyun initialization during rollback; retrying delete"
-            );
-            tokio::time::sleep(wait).await;
-            result = self.api.delete(scoped, r, owner).await;
-            retry += 1;
-        }
-        match result {
-            Ok(()) => {
-                let _ = self.store.mark_confirmed_deleted(r, &scoped.account);
-                let forgotten = self.store.forget(r).is_ok();
-                self.store.audit(audit::of_resource(
-                    "resource_deleted",
-                    r,
-                    "rollback",
-                    "ok",
-                    "the create failed",
-                ));
-                (forgotten, true)
-            }
-            Err(e) => {
-                self.store.audit(audit::of_resource(
-                    "resource_deleted",
-                    r,
-                    "rollback",
-                    "failed",
-                    &e.to_string(),
-                ));
-                tracing::warn!(resource = %r.id, "rollback left it for the sweeper: {e}");
-                let mut failed = r.clone();
-                failed.set_failed_create(None);
-                let recorded = self.refresh_record(scoped, owner, &failed).await
-                    || self.store.record(failed).is_ok();
-                (recorded, false)
-            }
-        }
-    }
-
     fn retain_pending_rollback(
         &self,
         r: &Resource,
@@ -474,7 +427,7 @@ impl CloudSandboxes {
         owner: &str,
         made: &[Resource],
         machine: &str,
-    ) -> bool {
+    ) -> Rollback {
         let mut all_settled = true;
         let mut all_deleted = true;
         for r in made {
@@ -521,7 +474,7 @@ impl CloudSandboxes {
                             all_deleted = false;
                             continue;
                         }
-                        let (settled, deleted) =
+                        let Rollback { settled, deleted } =
                             self.rollback_delete_concrete(&scoped, owner, &found).await;
                         all_settled &= settled;
                         all_deleted &= deleted;
@@ -580,7 +533,7 @@ impl CloudSandboxes {
                                 all_deleted_group = false;
                                 continue;
                             }
-                            let (settled, deleted) = self
+                            let Rollback { settled, deleted } = self
                                 .rollback_delete_concrete(&scoped, owner, &concrete)
                                 .await;
                             all_settled_group &= settled;
@@ -608,14 +561,18 @@ impl CloudSandboxes {
                 }
                 continue;
             }
-            let (settled, deleted) = self.rollback_delete_concrete(&scoped, owner, r).await;
+            let Rollback { settled, deleted } =
+                self.rollback_delete_concrete(&scoped, owner, r).await;
             all_settled &= settled;
             all_deleted &= deleted;
         }
         if all_deleted && !machine.is_empty() {
             self.forget_connection_machine(conn, machine).await;
         }
-        all_settled
+        Rollback {
+            settled: all_settled,
+            deleted: all_deleted,
+        }
     }
 
     /// Rolls back the allocated primary instance returned by `provision` after a
@@ -632,16 +589,15 @@ impl CloudSandboxes {
         pending: &Resource,
         made: &[Resource],
         machine: &str,
-    ) {
-        if made.is_empty() {
-            let _ = self
-                .rollback(conn, owner, std::slice::from_ref(pending), machine)
-                .await;
-            return;
-        }
-        if self.rollback(conn, owner, &made[..1], machine).await {
+    ) -> Rollback {
+        let target = made.first().unwrap_or(pending);
+        let outcome = self
+            .rollback(conn, owner, std::slice::from_ref(target), machine)
+            .await;
+        if !made.is_empty() && outcome.settled {
             let _ = self.store.forget(pending);
         }
+        outcome
     }
 
     /// Reads `r`'s boot log (bounded, never failing), keeps the filtered
@@ -683,18 +639,6 @@ impl CloudSandboxes {
             });
         Some(bootlog::summary(path.as_deref(), &lines))
     }
-}
-
-#[cfg(feature = "aliyun-ecs")]
-fn retryable_rollback_delete_error(api_name: &str, resource_type: &str, error: &Error) -> bool {
-    api_name == "aliyun-ecs"
-        && resource_type == "instance"
-        && crate::aliyun::client::is_retryable_rollback_delete_error(error)
-}
-
-#[cfg(not(feature = "aliyun-ecs"))]
-fn retryable_rollback_delete_error(_api_name: &str, _resource_type: &str, _error: &Error) -> bool {
-    false
 }
 
 /// A state a machine does not come back from on its own.
@@ -1341,13 +1285,27 @@ impl cua_sandbox_core::Provider for CloudSandboxes {
                 .collect::<Vec<_>>()
                 .join(",")
         };
-        let origin = format!(
-            "allocated {} instance {} in region {} (account {})",
-            self.api.name(),
-            concrete_ids,
-            rec.region,
-            conn.account
-        );
+        let origin = |rollback: Rollback| {
+            let mut message = format!(
+                "allocated {} instance {} in region {} (account {})",
+                self.api.name(),
+                concrete_ids,
+                rec.region,
+                conn.account
+            );
+            if self.api.name() == "aliyun-ecs" && !rollback.deleted {
+                message.push_str("\nECS deletion is unconfirmed. ");
+                if let Some(retained) = all.first().and_then(|r| self.rollback_record(r))
+                    && let Some(at) = retained.extra.get(detail::AUTO_RELEASE_TIME)
+                {
+                    message.push_str(&format!("Last observed AutoReleaseTime: {at}. "));
+                } else {
+                    message.push_str("No automatic release was confirmed. Charges may continue. ");
+                }
+                message.push_str("Check `cua cloud sweep aliyun-ecs`.");
+            }
+            message
+        };
         let persisted = (|| -> std::io::Result<()> {
             for (i, r) in all.iter().enumerate() {
                 if i == 0 && r.provider == "aliyun-ecs" && r.resource_type == "instance" {
@@ -1373,9 +1331,10 @@ impl cua_sandbox_core::Provider for CloudSandboxes {
                 "failed",
                 &format!("could not persist allocated resource {}: {e}", rec.id),
             ));
-            self.rollback_allocated(&conn, &owner, &pending_rec, &all, &machine)
+            let rollback = self
+                .rollback_allocated(&conn, &owner, &pending_rec, &all, &machine)
                 .await;
-            return Err(with_allocation_origin(Self::io(e), &origin));
+            return Err(with_allocation_origin(Self::io(e), &origin(rollback)));
         }
         let budget = spec.timeout.max(ONLINE_WAIT);
         let first_stopped_grace =
@@ -1416,7 +1375,8 @@ impl cua_sandbox_core::Provider for CloudSandboxes {
                 .keep_boot_log(&conn, all.first().unwrap_or(&rec), &secrets)
                 .await;
             let rollback_started = tokio::time::Instant::now();
-            self.rollback_allocated(&conn, &owner, &pending_rec, &all, &machine)
+            let rollback = self
+                .rollback_allocated(&conn, &owner, &pending_rec, &all, &machine)
                 .await;
             log_complete(
                 outcome,
@@ -1424,13 +1384,17 @@ impl cua_sandbox_core::Provider for CloudSandboxes {
                 Some(wait_online_ms),
                 Some(rollback_started.elapsed()),
             );
-            return Err(with_allocation_origin(with_evidence(e, evidence), &origin));
+            return Err(with_allocation_origin(
+                with_evidence(e, evidence),
+                &origin(rollback),
+            ));
         }
         rec.state = "running".into();
         if let Err(e) = self.store.record(rec.clone()) {
-            self.rollback_allocated(&conn, &owner, &pending_rec, &all, &machine)
+            let rollback = self
+                .rollback_allocated(&conn, &owner, &pending_rec, &all, &machine)
                 .await;
-            return Err(with_allocation_origin(Self::io(e), &origin));
+            return Err(with_allocation_origin(Self::io(e), &origin(rollback)));
         }
         self.store.audit(audit::of_resource(
             "resource_confirmed",
@@ -2188,7 +2152,7 @@ mod tests {
             "transient-env-secret",
         )
         .unwrap();
-        assert!(sb.rollback(&conn, "owner", &[r], "m-test").await);
+        assert!(sb.rollback(&conn, "owner", &[r], "m-test").await.settled);
         assert_eq!(api.delete_calls(), 2);
         assert!(sb.store.resources().unwrap().is_empty());
         assert!(
@@ -2198,15 +2162,21 @@ mod tests {
             "confirmed rollback deletion must remove Static Relay env_token"
         );
 
-        // Persistent Initializing exhausts the existing three-retry budget. The
-        // failed-create record and connection identity remain for a later sweep.
+        // Persistent Initializing outlasts the immediate retries. The last
+        // background attempt must still observe absence after auto-release.
         let home = tempfile::tempdir().unwrap();
         let api = Arc::new(ScriptedDescribeApi::with_delete_outcomes(
             "aliyun-ecs",
-            (0..4).map(|_| Err(initializing_delete_error())).collect(),
+            (0..15).map(|_| Err(initializing_delete_error())).collect(),
         ));
         let sb = test_sandboxes(api.clone(), home.path());
-        let r = test_instance("i-persistent");
+        let mut conn = conn;
+        conn.account = "account".into();
+        sb.store.connect(conn.clone()).unwrap();
+        let owner = sb.store.owner_id().unwrap();
+        let mut r = test_instance("i-persistent");
+        r.extra
+            .insert(model::RESOURCE_ACCOUNT.into(), conn.account.clone());
         sb.store.record(r.clone()).unwrap();
         crate::relay::save_env_token(
             Some(home.path()),
@@ -2216,8 +2186,9 @@ mod tests {
         )
         .unwrap();
         assert!(
-            sb.rollback(&conn, "owner", std::slice::from_ref(&r), "m-test")
+            sb.rollback(&conn, &owner, std::slice::from_ref(&r), "m-test")
                 .await
+                .settled
         );
         assert_eq!(api.delete_calls(), 4);
         let retained = sb.store.resources().unwrap();
@@ -2228,6 +2199,17 @@ mod tests {
             crate::relay::load_env_token(Some(home.path()), "aliyun-ecs", "m-test").unwrap(),
             Some("persistent-env-secret".into()),
             "unverified rollback deletion must retain Static Relay env_token"
+        );
+        tokio::time::sleep(Duration::from_secs(32 * 60)).await;
+        assert_eq!(api.delete_calls(), 15);
+        assert_eq!(sb.store.resources().unwrap().len(), 1);
+        tokio::time::sleep(Duration::from_secs(4 * 60)).await;
+        assert_eq!(api.delete_calls(), 16);
+        assert!(sb.store.resources().unwrap().is_empty());
+        assert!(
+            crate::relay::load_env_token(Some(home.path()), "aliyun-ecs", "m-test")
+                .unwrap()
+                .is_none()
         );
 
         // A different IncorrectInstanceStatus code is not Initializing and is
@@ -2250,6 +2232,7 @@ mod tests {
         assert!(
             sb.rollback(&conn, "owner", &[test_instance("i-final")], "m-test")
                 .await
+                .settled
         );
         assert_eq!(api.delete_calls(), 1);
         assert_eq!(

@@ -621,6 +621,27 @@ impl Resource {
         self.state == "failed" || self.extra.get(FAILED_CREATE).map(String::as_str) == Some("true")
     }
 
+    /// A retained rollback must never follow a cloud ID to a new binding.
+    pub(crate) fn same_creation(&self, other: &Self) -> bool {
+        self.same_identity(other)
+            && self.account_id() == other.account_id()
+            && self.region == other.region
+            && self.sandbox == other.sandbox
+            && self.machine_id() == other.machine_id()
+            && self.create_request_id() == other.create_request_id()
+    }
+
+    /// A failed ECS create with a known request ID can only be retried
+    /// against a cloud instance that still carries that request's tag.
+    pub(crate) fn failed_create_request_conflicts(&self, tags: &BTreeMap<String, String>) -> bool {
+        self.provider == "aliyun-ecs"
+            && self.resource_type == "instance"
+            && self.is_failed_create()
+            && self.create_request_id().is_some_and(|expected| {
+                tags.get(CREATE_REQUEST_TAG).map(String::as_str) != Some(expected)
+            })
+    }
+
     /// Marks this record as requiring failed-create cleanup without erasing
     /// any observed cloud state.
     pub(crate) fn mark_failed_create(&mut self) {

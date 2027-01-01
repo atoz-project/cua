@@ -472,12 +472,20 @@ its disk.
     Cloud Assistant continue to function normally.
   - **Billing and release**: `PostPaid` with `StoppedMode=StopCharging` and
     native ECS `AutoReleaseTime` (`--ttl-hours`, default `8`), plus an in-guest
-    TTL shutdown timer. If `RunInstances` fails or times out, Cua reads
-    `GetInstanceConsoleOutput` (redacted, saved under
-    `~/.cua/cloud/boot-logs/<id>.log`) and deletes the instance; if
-    `ecs:DeleteInstance` is denied by a RAM/organization policy, Cua stops the
-    instance (`StopCharging`) and tightens `AutoReleaseTime` to the shortest
-    platform window (~31 minutes ahead).
+    TTL shutdown timer. If the sandbox fails to come online after allocation,
+    Cua saves any available redacted console output under
+    `~/.cua/cloud/boot-logs/<id>.log` and attempts to delete the instance.
+    If ECS is still initializing, Cua requests automatic release in about
+    31 minutes, even for a failed create with TTL set to zero. An earlier
+    release time stays in place. The runtime retries deletion in the
+    background for about 35 minutes while it remains running, including a
+    final check after the requested release time. The daemon can also
+    retry during its regular sweep. If you see an unconfirmed
+    deletion, check the reported instance ID and release time in ECS or
+    preview cleanup with `cua cloud sweep aliyun-ecs`. Charges can continue
+    until release. If a RAM or organization policy denies `ecs:DeleteInstance`,
+    Cua stops the instance (`StopCharging`) and tightens `AutoReleaseTime`
+    to about 31 minutes ahead.
   - **Windows Server and custom Windows 10 and Windows 11 images**:
     - Official Alibaba Cloud Windows Server desktop images (excluding headless
       `wincore` / Server Core images, preferring `win2025`, `win2022`, then
