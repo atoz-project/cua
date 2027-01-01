@@ -441,9 +441,16 @@ jobs:
         if: runner.environment == 'self-hosted'
         run: |
           test "$(uname -sm)" = "Darwin arm64"
-          export PATH="/opt/homebrew/bin:$PATH"
-          python3.12 -m venv "$RUNNER_TEMP/wheel-env"
+          # A runner service may only see Apple's system Python. Keep the
+          # interpreter in this job instead of installing into /Library.
+          cd "$RUNNER_TEMP"
+          curl -fsSL --retry 3 -o python.tar.gz \
+            'https://github.com/astral-sh/python-build-standalone/releases/download/20261215/cpython-3.12.16%2B20261215-aarch64-apple-darwin-install_only.tar.gz'
+          echo '8f49cf65aeaf5f9e412ba809c8fd298bdd062e51995dcbe68fc566d70495ead4  python.tar.gz' | shasum -a 256 -c -
+          tar -xzf python.tar.gz
+          ./python/bin/python3 -m venv "$RUNNER_TEMP/wheel-env"
           echo "$RUNNER_TEMP/wheel-env/bin" >> "$GITHUB_PATH"
+          echo "PIP_CACHE_DIR=$RUNNER_TEMP/pip-cache" >> "$GITHUB_ENV"
           echo "CUA_HOME=$RUNNER_TEMP/cua-home" >> "$GITHUB_ENV"
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
